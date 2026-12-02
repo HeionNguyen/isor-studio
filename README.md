@@ -1,0 +1,48 @@
+# `isor-studio` — Native macOS Agentic DAW
+
+> **Local-First Symbolic & DSP Music Workstation powered by Rust, GPUI (`Metal`), `CoreAudio`, CLAP/VST3 & Multi-Agent ACP Harnesses.**
+> Giấy phép: **GNU GPL v3.0 or later (`GPL-3.0-or-later`)**
+
+---
+
+## 1. Tầm nhìn Dự án
+
+**`isor-studio`** là một **DAW Agent (Agentic Digital Audio Workstation)** chạy bản địa trên **macOS**, được thiết kế dành riêng cho **người dùng không chuyên và bán chuyên âm nhạc**.
+
+Thay vì tạo ra một file âm thanh trộn sẵn kiểu "hộp đen" khó chỉnh sửa như các nền tảng AI đám mây (Suno AI), `isor-studio` sử dụng đội ngũ **4 AI Agent Phòng thu (`Studio Crew`: `@producer` · `@composer` · `@sound` · `@mixer`)** kết nối qua chuẩn mở **ACP (Agent Client Protocol)** để kiến tạo dự án âm nhạc **có cấu trúc thật** (Song Sections, Chord Track, MIDI có Groove/Humanize, Automation, Built-in Core Rack, cùng kho Sample cục bộ và plugin **CLAP / VST3** bên ngoài) — cho phép nghe thử đối chiếu **A/B Musical Diff** và chỉnh sửa linh hoạt từng nốt nhạc, từng nhạc cụ.
+
+---
+
+## 2. Đặc tính Cốt lõi (Khóa phạm vi MVP)
+
+- **Glass-Box Symbolic + Local DSP:** AI sáng tác thông qua ngôn ngữ ký hiệu âm nhạc `IsorScore` (tự động áp dụng *Groove Templates*, *Micro-timing* và *Velocity Humanization* chống tiếng MIDI thô cứng), chạy 100% DSP cục bộ trên `CoreAudio` độ trễ thấp.
+- **Built-in Core Rack (Mở App Có Tiếng Ngay):** Đóng gói sẵn 4 nhạc cụ nội bộ (`IsorDrum` 16-pad, `IsorKeys` multi-sampler hỗ trợ tập con `.sfz`, `IsorPoly` 16-voice synth, `IsorLoop` BPM player) và 5 hiệu ứng thiết yếu (`4-Band Parametric EQ`, `Sidechain Compressor`, `Tape Saturation`, `Chorus/Delay`, `Lush Reverb`) kèm gói *Starter Sample Pack*.
+- **Khai thác CLAP & VST3 Cách ly An toàn:** Hosting plugin **CLAP** và **VST3** bên ngoài trong tiến trình sandbox riêng (`isor-plugin-bridge`) qua Shared Memory — plugin lỗi không bao giờ làm sập DAW.
+- **Kiến trúc Multi-Agent `Studio Crew` ("1 Phòng Thu — 2 Chế độ Gọi"):**
+  - *Chế độ Tự nhiên (cho người mới):* Chat bình thường không cần `@`, `@producer` tự xử lý nhanh (`<2s` Fast-Path) hoặc điều phối song song `@composer` + `@sound` và kiểm định âm học tự động qua `@mixer` (`isor-analysis` đo LUFS, True-Peak, xung đột dải tần).
+  - *Chế độ Chuyên sâu (cho người bán chuyên):* Gõ trực tiếp `@composer`, `@sound`, `@mixer` (1-hop bypass) để tinh chỉnh tức thì từng khía cạnh.
+- **BYO-Harness qua Chuẩn Mở `ACP`:** Tận dụng trực tiếp các CLI Harness mạnh nhất sẵn có trên máy người dùng (`antigravity-cli` / `agy acp`, `codex`, `claude-code`) kết hợp máy chủ `isor-mcp` và `isor-cli` nội bộ.
+- **Định dạng Thư mục Mở `<name>.isor/`:** Lưu trữ dưới dạng thư mục văn bản thân thiện với Git và Diff (`session.toml`, `scores/*.score`, `racks/*.rack.toml`, `mixer.toml`, `assets/`), phân vùng quyền ghi độc lập cho từng bot không bao giờ xung đột.
+- **Giao diện `GPUI` (`Metal` 120Hz) 1 Cửa sổ 4 Vùng:** Tối giản, mượt mà gồm *Top Transport Bar* · *Center Song-Block Linear Timeline* · *Bottom Piano Roll / 8-Knob Smart Macro Rack / Mixer* · *Right Studio Crew Chat & A/B Diff Dock*.
+
+---
+
+## 3. Bản đồ Bộ Tài liệu Chuẩn hóa (Dành cho Phát triển trên Orca Agent v6)
+
+Bộ tài liệu này được cấu trúc chuẩn hóa theo mô hình **5 Bot Local-First v6** (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`):
+
+| Tài liệu | Nội dung Chính | Đối tượng Đọc Chính |
+| :--- | :--- | :--- |
+| [`AGENTS.md`](AGENTS.md) | **Hiến pháp Kỹ thuật:** Phân vùng Crate DAG, bất biến `P0` cho Real-Time Audio & GPUI, quy tắc kiểm thử headless | Cả 5 Bot Orca (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`) |
+| [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) | Định vị sản phẩm, ranh giới trong/ngoài MVP, thiết kế chi tiết cửa sổ 4 vùng GPUI và luồng UX A/B Musical Diff | Chủ dự án, `@lead`, `@gpui` |
+| [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) | Kiến trúc kỹ thuật 14 Crates, hợp đồng `isor-protocol`, đồ thị âm thanh `CoreAudio` không khóa, Core Rack & Sandbox CLAP/VST3 | `@lead`, `@backend`, `@reviewer` |
+| [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) | Cơ chế điều phối 4 Bot `Studio Crew`, quản lý tiến trình `ACP`, bộ lọc *Musical Context Sieve* (`<20ms`) và danh mục MCP/CLI Tools | `@lead`, `@backend`, `@gpui` |
+| [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) | Đặc tả cấu trúc thư mục `<name>.isor/`, ngữ pháp `IsorScore` v1, thuật toán Groove/Humanizer và luồng Xuất/Nhập WAV/FLAC/Stems/MIDI | `@lead`, `@backend` |
+| [`docs/05-ORCA-SLICE-ROADMAP.md`](docs/05-ORCA-SLICE-ROADMAP.md) | Lộ trình 13 Vertical Slices (`Slice 00` -> `Slice 12`) chia sẵn phạm vi công việc & tiêu chí nghiệm thu cho từng PR trên Orca | Chủ dự án, `@lead` |
+| [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) | Hướng dẫn thiết lập môi trường macOS (`sccache`, worktrees), khởi tạo bộ nhớ 5 lớp cho 5 Bot và câu lệnh mở màn trên Orca | Chủ dự án, `@hygiene`, `@reviewer` |
+
+---
+
+## 4. Giấy phép
+
+Dự án được phát hành dưới giấy phép **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — xem chi tiết tại [`LICENSE`](LICENSE).

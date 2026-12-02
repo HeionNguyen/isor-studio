@@ -1,0 +1,21 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Orca & Local Agent Ephemeral Symlinks / Caches
+.agents/
+.claude/
+.isor-cache/
+*.isor/.isor-cache/
+
+# IDE & Environment
+.idea/
+.vscode/
+*.swp
+.env
+.env.local

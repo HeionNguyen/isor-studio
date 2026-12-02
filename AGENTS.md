@@ -1,0 +1,63 @@
+# `isor-studio` — Constitutional Repository Rules (`AGENTS.md`)
+
+`isor-studio` is a local-first, native macOS Agentic DAW (`GPL-3.0-or-later`) built in **Rust + GPUI (`Metal`) + `CoreAudio`** and orchestrated at runtime by a 4-role ACP Studio Crew (`@producer`, `@composer`, `@sound`, `@mixer`) operating over open `<name>.isor/` project folders.
+
+All automated agents (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`) MUST enforce the disjoint crate boundaries and `P0` invariants below.
+
+---
+
+## 1. Disjoint Workspace Crate Partition (Strict DAG — Zero Cycles)
+
+| Owner Bot | Tier | Workspace Crate Paths | Allowed Internal Dependencies | Forbidden Dependencies (`P0` Violation) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`@lead`** | `<shared-crates>` | `crates/isor-core`, `crates/isor-protocol` | `isor-protocol` -> `isor-core` only | `gpui`, `cpal`, `midir`, `clack-host`, `vst3`, `rusqlite`, `tokio` process/IO |
+| **`@lead`** | `<binary-glue>` | `crates/isor-app` *(thin wiring `main.rs` <= 150 lines, touched at `@lead` integration)* | Workspace crates needed to boot app | Business logic, DSP math, or custom UI layout trees |
+| **`@backend`** | `<backend-crates>` | `crates/isor-session`, `crates/isor-score`, `crates/isor-engine`, `crates/isor-plugin-host`, `crates/isor-plugin-bridge`, `crates/isor-catalog`, `crates/isor-analysis`, `crates/isor-harness`, `crates/isor-cli` | `isor-core`, `isor-protocol`, and acyclic peer `<backend-crates>` per `docs/02-SYSTEM-ARCHITECTURE.md` | **`gpui`**, UI crates (`isor-*-ui`, `isor-workspace`, `isor-ui-kit`) |
+| **`@gpui`** | `<ui-crates>` | `crates/isor-ui-kit`, `crates/isor-timeline-ui`, `crates/isor-mixer-ui`, `crates/isor-chat-ui`, `crates/isor-workspace` | `isor-core`, `isor-protocol`, `gpui`, and `isor-ui-kit` -> domain UI crates -> `isor-workspace` | **`cpal`**, **`midir`**, **`clack-host`**, **`vst3`**, **`rusqlite`**, or any `<backend-crates>` |
+
+- **Boundary rule:** `<ui-crates>` communicate with `<backend-crates>` **exclusively** through traits, bounded channels, and immutable `Arc` snapshots/telemetry types defined in `crates/isor-protocol`.
+
+---
+
+## 2. Hard Real-Time Audio Invariants (`P0` Audit Blockers)
+
+Applies to `crates/isor-engine/src/rt/**` and `crates/isor-plugin-bridge/src/rt/**`:
+1. **Zero Heap Allocations or Deallocations:** Never allocate (`Box::new`, `Vec::push`, `String`, `HashMap`) or drop the final `Arc`/`Box` on the audio callback thread. Reclaim retired `CompiledGraph` and buffer nodes exclusively via a lock-free return queue (`rtrb` / `basedrop`) drained on a non-RT collector thread.
+2. **Zero Blocking Primitives:** Never call `std::sync::{Mutex, RwLock}`, `parking_lot` blocking locks, `Condvar`, `thread::sleep`, file/socket I/O, `println!`/`tracing` syscalls, or dynamic dispatch allocations inside the RT callback. Use pre-allocated arenas, `Atomic*` (`Ordering::Acquire`/`Release`/`Relaxed`), and bounded SPSC `rtrb` ring buffers.
+3. **Mandatory Deterministic Verification:** Every `isor-engine` DSP/graph slice MUST pass an offline bounce unit/integration test guarded by `assert_no_alloc` (zero audio hardware required in CI/`rust-gate.sh`).
+4. **Out-of-Process Third-Party Plugins:** CLAP and VST3 plugins execute inside `isor-plugin-bridge` over POSIX shared memory (`shm_open` + `mmap`). A hung or crashed plugin worker MUST auto-bypass cleanly without stalling the CoreAudio callback or crashing the main process.
+
+---
+
+## 3. GPUI & macOS Desktop UI Invariants (`P0` Audit Blockers)
+
+Applies to all `<ui-crates>`:
+1. **Foreground Thread Purity:** Never perform disk I/O, `.isor/` TOML/score parsing, SQLite queries, IPC socket waits, or subprocess operations on the GPUI foreground thread. Dispatch all I/O and heavy work onto `cx.background_executor()`.
+2. **Zero Entity-Tree Thrashing at 120Hz:** Do NOT emit GPUI entity notifications (`cx.notify()`) on every audio buffer for playhead position or Peak/RMS meters. Poll lock-free `AtomicU64` playhead sample counters and `rtrb` meter snapshots directly inside animation-frame custom `Element` paint passes.
+3. **Floating Plugin Windows Only:** Never embed third-party C++/Cocoa VST3/CLAP `NSView` surfaces inline inside GPUI layout trees. Host native plugin editors strictly in separate floating child OS windows managed via `isor-plugin-bridge`, while rendering the 8-Knob Smart Macro Rack natively in GPUI.
+4. **Headless Testability:** Every `<ui-crates>` slice MUST verify state transitions, actions, and layout state via deterministic `#[gpui::test]` tests driven by mock `isor-protocol` backends (keep OS desktop windows closed during `rust-gate.sh`).
+
+---
+
+## 4. Production Rust, Concurrency & ACP Harness Invariants
+
+1. **Zero Panics in Production Code:** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and `dbg!()` are strictly forbidden in non-test `*.rs` files (enforced automatically by `review-pack.sh`). Return typed `thiserror` / protocol `Result` errors.
+2. **Async Lock Hygiene & Bounded Queues:** Never hold synchronous `Mutex`/`RwLock` guards across `.await` points. All inter-task channels (`tokio::sync::mpsc`, `async_channel`, `rtrb`) MUST have explicit capacity bounds and clean cancellation/shutdown handling.
+3. **ACP Subprocess Lifecycle (`crates/isor-harness`):**
+   - MVP supports external **ACP CLI Harnesses only** (`antigravity-cli` / `agy acp`, `codex`, `claude-code`) behind the extensible `AgentProvider` trait.
+   - Launch ACP sessions with `mcpServers` restricted strictly to the embedded `isor-mcp` server.
+   - Never invoke blocking interactive form RPCs; translate agent questions into non-blocking UI Quick-Choice events in `isor-protocol`.
+   - Enforce process-group cleanup (`kill_on_drop` + explicit session release) so zero orphan CLI/plugin processes survive session close or app exit.
+4. **Disjoint `.isor/` File Ownership at Runtime:** Enforce runtime write guards in `isor-mcp` / `isor-cli` so `@producer` writes only `session.toml`, `@composer` writes only `scores/*.score`, `@sound` writes only `racks/*.rack.toml`, and `@mixer` writes only `mixer.toml`.
+
+---
+
+## 5. Authoritative Documentation Map (Read on Demand Only)
+
+Do not scan `docs/` blindly; open only the specification relevant to your active slice `contract.md`:
+- [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
+- [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
+- [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) — 4-Bot Studio Crew (`1 Room — 2 Modes`), ACP pool lifecycle, `<20ms` Musical Context Sieve, scoped MCP/CLI tools.
+- [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) — `<name>.isor/` TOML schemas, `IsorScore` symbolic grammar, Groove/Humanizer engine, WAV/FLAC/Stem/MIDI I/O.
+- [`docs/05-ORCA-SLICE-ROADMAP.md`](docs/05-ORCA-SLICE-ROADMAP.md) — Ordered vertical slices (`Slice 00` – `Slice 12`) partitioned for `@lead`, `@backend`, and `@gpui`.
+- [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) — macOS Cargo/sccache setup, 5-bot memory seeds, DAW `review-pack.sh` rules, and Orca kickoff prompts.

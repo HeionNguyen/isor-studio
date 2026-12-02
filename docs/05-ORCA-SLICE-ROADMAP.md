@@ -1,0 +1,101 @@
+# 05 — Lộ trình 13 Vertical Slices Chuẩn hóa cho Đội 5 Bot Orca v6
+
+Tài liệu này chia nhỏ toàn bộ quá trình xây dựng `isor-studio` (từ repo trắng đến hoàn tất MVP trên macOS) thành **13 lát cắt dọc (`Slice 00` – `Slice 12`)**. Mỗi lát cắt được thiết kế vừa khít **1 Pull Request** trong quy trình:
+`@lead` (khóa `SHA_BASE` + `contract.md` + `wm-*.md`) -> `@backend` & `@gpui` (chạy song song trên worktree tách biệt) -> `@lead` (`git merge --no-ff` + `rust-gate.sh workspace`) -> `@reviewer` (`review-pack.sh`) -> `PR`.
+
+---
+
+## Giai đoạn M0 — Khởi tạo Nền móng Workspace & Hợp đồng Lõi
+
+### `Slice 00` (`feat/workspace-bootstrap`) — Khung 14 Crates & Hợp đồng Cốt lõi
+- **Thực hiện:** Chỉ `@lead` (tạo khung workspace lần đầu để khóa `manifest_sha256` cho `context-sieve.sh`) -> `@reviewer`.
+- **Phạm vi:**
+  - Tạo gốc `Cargo.toml` với `[workspace.members]` đủ 14 crates rỗng đúng DAG trong [`AGENTS.md`](../AGENTS.md), khóa phiên bản `[workspace.dependencies]` (`gpui`, `cpal`, `midir`, `rtrb`, `symphonia`, `rubato`, `fundsp`, `rusqlite`, `serde`, `toml`, `thiserror`, `tokio`, `async-channel`, `assert_no_alloc`).
+  - Cài đặt đầy đủ kiểu dữ liệu nền tảng trong `crates/isor-core` (`Tick`, `BarBeat`, `SamplePos`, `TempoMap`, `Pitch`, `Scale`, `TrackId`, `RevisionId`) kèm unit tests chuyển đổi thời gian chính xác tuyệt đối.
+  - Định nghĩa khung trait `StudioBackendHandle`, `RealtimeTelemetryReader`, `SessionViewSnapshot` và `MockStudioBackend` cơ sở trong `crates/isor-protocol`.
+- **Cổng nghiệm thu:** `rust-gate.sh workspace` xanh 100%; `context-sieve.sh topology` xuất bảng phân vùng sạch.
+
+---
+
+## Giai đoạn M1 — Core DAW Skeleton & Built-in Sound (Chạy Độc lập Chưa Cần AI)
+
+### `Slice 01` (`feat/isor-session-and-shell`) — Lưu trữ `.isor/`, Undo/Redo & Khung 4 Vùng GPUI
+- **`@lead`:** Khóa `ProjectCommand` (CRUD Track, Section, Chord, Undo/Redo, A/B Slot) và cấu trúc TOML DTOs trong `isor-protocol`.
+- **`@backend` (`isor-session`):** Cây trạng thái bất biến `Arc`, ngăn xếp `Undo/Redo`, nhánh `PreviewRevision`, đọc/ghi nguyên tử thư mục `<name>.isor/` (`session.toml`, `mixer.toml`).
+- **`@gpui` (`isor-ui-kit`, `isor-workspace`):** Hệ thống bảng màu phòng thu tối (Dark Metal Theme), các điều khiển cơ bản (Button, Knob, Fader, Meter) và khung bố cục **1 cửa sổ 4 vùng** kèm phím tắt `Space`, `Cmd+Z`, `Cmd+E`, `Cmd+J` kiểm thử qua `#[gpui::test]`.
+- **Cổng nghiệm thu:** Test round-trip đọc/ghi `.isor/` không sai lệch byte; `#[gpui::test]` xác minh đóng/mở ngăn kéo và hoàn tác trạng thái.
+
+### `Slice 02` (`feat/isor-score-compiler`) — Trình Biên dịch `IsorScore v1` & Piano Roll GPUI
+- **`@lead`:** Khóa AST trung gian `CompiledMidiClip`, `ScoreDiagnostic` và các thao tác sửa nốt trong `isor-protocol`.
+- **`@backend` (`isor-score`, `isor-session`):** Bộ phân tích cú pháp 3 chế độ (`grid`, `voicing`, `notes`), kiểm tra `Scale-Lock`, và bộ tạo *Groove + ChaCha8 Humanizer* ra xung `960 PPQ`.
+- **`@gpui` (`isor-timeline-ui`):** Hiển thị **Song-Block Ruler**, **Chord Track**, các MIDI Clip trên Timeline và tab **Scale-Locked Piano Roll** (vẽ/kéo/xóa nốt, cột Velocity).
+- **Cổng nghiệm thu:** Cùng một `seed` sinh ra luồng MIDI giống hệt 100%; lỗi cú pháp trả về đúng dòng/cột; Piano Roll vượt qua bộ test tương tác headless.
+
+### `Slice 03` (`feat/rt-engine-and-transport`) — Đồ thị `CoreAudio` Không Khóa & Đồng bộ Playhead 120Hz
+- **`@lead`:** Khóa giao thức `EngineTelemetrySnapshot` và sự kiện MIDI thời gian thực trong `isor-protocol`.
+- **`@backend` (`isor-engine`):** Bộ biên dịch `CompiledGraph` + luồng thu gom rác nền + đầu ra `CoreAudio` (`cpal`) + đầu vào `CoreMIDI` (`midir`) + chế độ `OfflineBounce` kèm chốt chặn `assert_no_alloc`; tích hợp bộ tạo âm kiểm thử cơ bản và vi chuyển mượt `64-sample crossfade` khi đổi đồ thị A/B.
+- **`@gpui` (`isor-timeline-ui`, `isor-workspace`):** Thanh **Zone 1 Transport Bar** hoạt động thật, chế độ đàn bàn phím chữ Mac (`Cmd+K`), và lớp phủ **Playhead + Peak Meters** đọc trực tiếp `AtomicU64` không gây giật cây `Entity`.
+- **Cổng nghiệm thu:** Bài test `OfflineBounce` bọc `assert_no_alloc` xanh tuyệt đối (`0` cấp phát heap); kiểm tra vi chuyển đồ thị A/B không có gai biên độ (*discontinuity spike*).
+
+### `Slice 04` (`feat/builtin-core-rack`) — Bộ 4 Nhạc cụ + 5 FX Nội bộ & Bàn trộn Mixer
+- **`@lead`:** Khóa lược đồ tham số `CoreRackSpec`, `MacroBinding` và định tuyến `Sidechain` trong `isor-protocol`.
+- **`@backend` (`isor-engine`):** Cài đặt 4 nhạc cụ (`IsorDrum` có choke group, `IsorKeys` đọc tập con `.sfz`, `IsorPoly` 16-voice, `IsorLoop`) và 5 FX (`ParametricEq4`, `SidechainComp`, `TapeSaturator`, `ChorusDelay`, `LushReverb`).
+- **`@gpui` (`isor-mixer-ui`):** Tab **8-Knob Smart Macro Rack & Device Chain** và tab **Mixer Console** (Faders, Pan, Mute/Solo, chọn nguồn Sidechain).
+- **`@lead` (Tích hợp):** Nối dây `crates/isor-app` để bản dựng macOS đầu tiên mở lên phát được bản nhạc mẫu đầy đủ âm sắc!
+- **Cổng nghiệm thu:** Mọi thiết bị Core Rack vượt qua bài test `assert_no_alloc` + kiểm tra không sinh giá trị `NaN`/`Inf` khi vặn cực đại tham số.
+
+### `Slice 05` (`feat/audio-import-waveforms-export`) — Nhập Audio, Waveform Mipmaps & Xuất WAV/FLAC/Stems/MIDI
+- **`@lead`:** Khóa tiến trình `ImportJob`, `ExportJob`, và cấu trúc `WaveformMipmap` chia sẻ qua `Arc` trong `isor-protocol`.
+- **`@backend` (`isor-session`, `isor-engine`):** Giải mã `.wav`/`.flac`/`.mp3` (`symphonia`) + lấy mẫu lại (`rubato`) vào `assets/sha256-*`; sinh tháp Mipmap đa độ phân giải; nhập/xuất `.mid` (`midly`); xuất Offline Master WAV/FLAC và Multitrack Stems WAV.
+- **`@gpui` (`isor-timeline-ui`, `isor-workspace`):** Kéo thả file âm thanh lên Timeline, vẽ sóng âm Mipmap bằng GPU mượt ở mọi mức zoom, và hộp thoại `Export` (`Cmd+Shift+E`) có thanh tiến trình.
+- **Cổng nghiệm thu:** Xuất Offline một dự án 4 rãnh ra Stems rồi cộng lại khớp pha mẫu âm thanh với bản Master Bounce (`sai số < 1e-6`).
+
+---
+
+## Giai đoạn M2 — Đột phá Tầng Agentic (`Studio Crew` + `ACP` + `Musical Diff`)
+
+### `Slice 06` (`feat/musical-sieve-and-mcp-tools`) — Bộ lọc `Musical Context Sieve` & Máy chủ `isor-mcp` / `isor-cli`
+- **`@lead`:** Khóa toàn bộ 18 schema công cụ MCP/CLI phân quyền theo 4 vai trò trong `isor-protocol`.
+- **`@backend` (`isor-harness`, `isor-cli`):** Cài đặt bộ lọc tất định `Musical Context Sieve` (`<20ms`, `<= 400 tokens`), máy chủ nhúng `rmcp` cưỡng chế quyền ghi file độc quyền trên nhánh `preview_state`, và nhị phân `isor-cli` giao tiếp qua Unix Domain Socket.
+- **`@gpui` (`isor-chat-ui`):** Khung hiển thị các thẻ **Action Pills** tương tác (bấm vào thẻ dời vùng chọn tới đúng ô nhịp) và thanh **Sticky Musical Diff A/B Bar** (`A <-> B`, `Accept`, `Revert`).
+- **Cổng nghiệm thu:** Kiểm thử bảo mật phân quyền xác nhận `@composer` bị từ chối tức thì nếu cố gọi tool của `@sound` hoặc ghi vào `mixer.toml`; thời gian chạy Sieve trên dự án 32 rãnh `< 5ms`.
+
+### `Slice 07` (`feat/acp-pool-and-studio-crew`) — Hồ Tiến trình `ACP` & Điều phối 4 Bot `Studio Crew`
+- **`@lead`:** Khóa máy trạng thái `CrewTurnEvent`, cấu hình chọn CLI Harness (`agy acp`, `codex`, `claude-code`) và thẻ `QuickChoice` không chặn trong `isor-protocol`.
+- **`@backend` (`isor-harness`):** Cài đặt `AcpCliProvider` qua `agent-client-protocol`, hồ quản lý tiến trình (giữ ấm `@producer`, khởi chạy lười & thu hồi `idle_ttl` cho `@composer`/`@sound`/`@mixer`, chống tiến trình mồ côi), bộ phân tích bàn giao cột 1 `AST-Safe` và 3 luồng (*Fast-Path*, *Parallel Crew*, *Direct `@bot` 1-Hop*).
+- **`@gpui` (`isor-chat-ui`, `isor-workspace`):** Hoàn thiện **Zone 4 Studio Crew Dock** (menu chọn Harness, gợi ý gõ `@bot`, luồng hội thoại trực tiếp, thẻ lựa chọn nhanh `Quick-Choice Chips`).
+- **Cổng nghiệm thu:** Kiểm thử tích hợp với một tiến trình `mock-acp-agent` giả lập đầy đủ chu trình `@producer` -> song song `@composer` + `@sound` -> `@mixer` -> bấm `Accept` hoặc `Revert` sạch sẽ 100%.
+
+### `Slice 08` (`feat/acoustic-analyzer-closed-loop`) — Đôi tai Kiểm định Âm học Tự động cho `@mixer`
+- **`@lead`:** Khóa cấu trúc `AcousticReport` (`LUFS`, `TruePeak`, `LowEndMasking`) và cờ cảnh báo trên thanh Diff trong `isor-protocol`.
+- **`@backend` (`isor-analysis`, `isor-harness`):** Thuật toán đo độ to chuẩn EBU R128 (`LUFS`), True-Peak oversampled 4x, phân tích FFT phát hiện chồng lấn dải trầm `40–160Hz`, tích hợp vào tool `analysis.bounce_metrics` và tự động chèn `[ACOUSTIC_ALERTS]` vào `Musical Context Sieve`.
+- **`@gpui` (`isor-chat-ui`, `isor-mixer-ui`):** Hiển thị huy hiệu chênh lệch `LUFS / dBTP` ngay trên thanh `Musical Diff A/B Bar` và cảnh báo trực quan khi có rãnh bị vỡ tiếng.
+- **Cổng nghiệm thu:** Kiểm thử tín hiệu chuẩn xác nhận sai số đo `LUFS` nằm trong `+-0.2 LU` so với sóng kiểm chuẩn EBU và phát hiện chính xác hai sóng sin `60Hz` đè nhau.
+
+---
+
+## Giai đoạn M3 — Hệ sinh thái Mở rộng Đè bẹp Suno (`Catalog` + `CLAP/VST3 Sandbox`)
+
+### `Slice 09` (`feat/semantic-sample-catalog`) — Lập chỉ mục Kho Sample Cục bộ (`SQLite FTS5`)
+- **`@lead`:** Khóa DTO quản lý thư mục Sample người dùng và kết quả tìm kiếm `SampleMatch` trong `isor-protocol`.
+- **`@backend` (`isor-catalog`, `isor-harness`):** Trình quét nền đa luồng trích xuất BPM, cao độ gốc, LUFS, độ sáng phổ tần, phân loại nhạc cụ lưu vào SQLite WAL + FTS5; nối dây vào tool `catalog.search_samples` của `@sound`.
+- **`@gpui` (`isor-workspace`, `isor-mixer-ui`):** Hộp thoại quản lý thư mục Sample cục bộ, trình duyệt nghe thử nhanh Sample và kéo thả vào pad của `IsorDrum`.
+- **Cổng nghiệm thu:** Truy vấn tìm kiếm FTS5 trên tập dữ liệu giả lập `10.000` bản ghi trả về Top-8 kết quả dưới `5ms`.
+
+### `Slice 10` (`feat/clap-out-of-process-sandbox`) — Sandbox Tiến trình Rời cho Plugin `CLAP` (`clack-host`)
+- **`@lead`:** Khóa giao thức điều khiển Plugin Host, `PluginDescriptor` và trạng thái lỗi `PluginFault` trong `isor-protocol`.
+- **`@backend` (`isor-plugin-host`, `isor-plugin-bridge`, `isor-engine`, `isor-catalog`):** Quét thư mục `/Library/Audio/Plug-Ins/CLAP` & `~/Library/Audio/Plug-Ins/CLAP`; thiết lập vòng đệm âm thanh Shared Memory (`shm_open` + `mmap`); tích hợp `clack-host` trong tiến trình con; cơ chế tự động Dry-Bypass khi tiến trình con bị `SIGSEGV`/timeout và tính bù trễ `PDC`.
+- **`@gpui` (`isor-mixer-ui`):** Hộp chọn nạp plugin `CLAP` vào rãnh, tự động đồng bộ 8 núm Macro, nút `[Open Plugin Window]` mở cửa sổ nổi macOS và nút `[Reload]` khi plugin crash.
+- **Cổng nghiệm thu:** Bài test cố tình kích hoạt `std::process::abort()` trong một plugin giả lập bên trong `isor-plugin-bridge` chứng minh `isor-engine` không rơi 1 khung mẫu âm thanh nào và khôi phục lại plugin thành công sau khi bấm `Reload`!
+
+### `Slice 11` (`feat/vst3-hosting-and-automation`) — Mở rộng Hỗ trợ `VST3` & Đường cong Automation
+- **`@lead`:** Khóa kiểu dữ liệu `AutomationLane` và mở rộng định danh `PluginFormat::Vst3` trong `isor-protocol`.
+- **`@backend` (`isor-plugin-bridge`, `isor-session`, `isor-engine`):** Bổ sung backend nạp `.vst3` vào chung kiến trúc `isor-plugin-bridge`; cài đặt nội suy mẫu chính xác cho các đường cong `Automation` của cả Mixer lẫn tham số Plugin/Macro.
+- **`@gpui` (`isor-timeline-ui`):** Lớp vẽ và chỉnh sửa điểm neo đường cong `Automation` trực tiếp trên các rãnh của Timeline.
+- **Cổng nghiệm thu:** Quét, nạp, tự động hóa tham số và đóng gói trạng thái dự án `.isor/` với plugin VST3 giả lập vượt qua toàn bộ bài test headless.
+
+### `Slice 12` (`feat/starter-pack-and-onboarding-polish`) — Đóng gói `.app` macOS, Starter Pack & Trải nghiệm 3 Phút Đầu
+- **`@lead`:** Khóa kịch bản đóng gói `isor-studio.app` (chứa cả `isor-studio`, `isor-plugin-bridge`, `isor-cli` và thư mục `Resources/starter-pack/`).
+- **`@backend` (`isor-session`, `isor-harness`):** Tích hợp tự động dò tìm đường dẫn các CLI Harness (`agy`, `codex`, `claude`) đã cài trên máy Mac, kiểm tra phiên bản (`agy >= 1.5.15`), và tạo sẵn 3 dự án mẫu đa thể loại (Lo-Fi R&B, Synthwave, Indie Pop).
+- **`@gpui` (`isor-workspace`, `isor-chat-ui`):** Màn hình chào mừng 1 bước (*Welcome Check*: xác nhận thiết bị `CoreAudio`, chọn CLI Harness mặc định, nút bấm tạo bài hát đầu tiên với gợi ý mẫu).
+- **Cổng nghiệm thu:** Toàn bộ workspace vượt qua `rust-gate.sh workspace` với `0` cảnh báo; đóng gói thành công bundle `isor-studio.app` hoàn chỉnh trên macOS.
