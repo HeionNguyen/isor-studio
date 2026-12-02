@@ -52,12 +52,14 @@ Applies to all `<ui-crates>`:
 
 ---
 
-## 5. Authoritative Documentation Map (Read on Demand Only)
+## 5. Authoritative Documentation & Reference Map (On-Demand Closed Loop)
 
-Do not scan `docs/` blindly; open only the specification relevant to your active slice `contract.md`:
+Open only the specification or verified reference sheet needed for your active slice `contract.md` (if an external crate reference is missing under `docs/refs/`, trigger the `needs_lead: reference_gap` loop):
+- [`docs/refs/gpui-0.2.2.md`](docs/refs/gpui-0.2.2.md) — Verified `gpui = "0.2.2"` API signatures (`Render`, `Element` `inspector_id`/`source_location`, Rust 2024 `Context::spawn`, `#[gpui::test]` `VisualTestContext`).
+- [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary & Hard Real-Time Audio procedural checks (auto-invoked by `review-pack.sh`).
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
 - [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) — 4-Bot Studio Crew (`1 Room — 2 Modes`), ACP pool lifecycle, `<20ms` Musical Context Sieve, scoped MCP/CLI tools.
 - [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) — `<name>.isor/` TOML schemas, `IsorScore` symbolic grammar, Groove/Humanizer engine, WAV/FLAC/Stem/MIDI I/O.
 - [`docs/05-ORCA-SLICE-ROADMAP.md`](docs/05-ORCA-SLICE-ROADMAP.md) — Ordered vertical slices (`Slice 00` – `Slice 12`) partitioned for `@lead`, `@backend`, and `@gpui`.
-- [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) — macOS Cargo/sccache setup, 5-bot memory seeds, DAW `review-pack.sh` rules, and Orca kickoff prompts.
+- [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) — macOS Cargo/sccache setup, 5-bot memory seeds, and Orca kickoff prompts.
