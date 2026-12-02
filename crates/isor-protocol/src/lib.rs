@@ -9,6 +9,7 @@ pub mod telemetry;
 
 use std::sync::Arc;
 
+pub use async_channel;
 pub use commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
