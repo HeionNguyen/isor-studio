@@ -1,0 +1,17 @@
+[package]
+name = "isor-plugin-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "isor-plugin-bridge"
+path = "src/main.rs"
+
+[dependencies]
+isor-core = { workspace = true }
+isor-protocol = { workspace = true }
+rtrb = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

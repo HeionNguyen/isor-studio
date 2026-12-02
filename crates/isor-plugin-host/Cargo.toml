@@ -1,0 +1,13 @@
+[package]
+name = "isor-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+isor-core = { workspace = true }
+isor-protocol = { workspace = true }
+rtrb = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

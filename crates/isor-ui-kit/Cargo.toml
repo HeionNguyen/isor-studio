@@ -1,0 +1,16 @@
+[package]
+name = "isor-ui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gpui = { workspace = true }
+isor-core = { workspace = true }
+isor-protocol = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

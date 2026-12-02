@@ -1,0 +1,19 @@
+[package]
+name = "isor-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "isor-studio"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { workspace = true }
+isor-core = { workspace = true }
+isor-harness = { workspace = true }
+isor-protocol = { workspace = true }
+isor-workspace = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
