@@ -1,0 +1,167 @@
+# Verified Crate Reference: `gpui` v`0.2.2` (Rust 2024 Edition)
+
+Authoritative API signatures extracted directly from the workspace-locked `gpui = "0.2.2"` crate (`Cargo.lock`). Read this file instead of scanning `~/.cargo/registry`.
+
+---
+
+## 1. Core Types & Unified Context Model (`gpui 0.2.2` vs `0.1`)
+
+- `App` replaces old `AppContext` struct; `AppContext` is now a trait implemented by `App`, `Context<'a, T>`, `AsyncApp`, `TestAppContext`, and `VisualTestContext`.
+- `Entity<T>` replaces old `Model<T>` / `View<T>`. Any `Entity<V>` where `V: Render` is a View.
+- `Context<'a, T>` dereferences (`Deref`/`DerefMut`) directly to `App`. Window-specific operations live on `&mut Window` (passed alongside `&mut Context<Self>`).
+
+```rust
+use gpui::prelude::*;
+use gpui::{
+    App, AsyncApp, Bounds, Context, Element, ElementId, Entity, FocusHandle, Focusable,
+    Global, GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId,
+    Pixels, Render, RenderOnce, SharedString, Subscription, Task, TestAppContext,
+    VisualTestContext, WeakEntity, Window, actions, div, fill, point, px, rgb, rgba, size,
+};
+```
+
+---
+
+## 2. Stateful Views (`Render`) & Stateless Components (`RenderOnce`)
+
+```rust
+pub trait Render: 'static + Sized {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement;
+}
+
+#[derive(IntoElement)]
+pub struct PillButton {
+    id: ElementId,
+    label: SharedString,
+}
+
+impl RenderOnce for PillButton {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div().id(self.id).child(self.label)
+    }
+}
+```
+
+---
+
+## 3. Custom GPU Primitives (`Element` — Note `source_location` & `inspector_id`!)
+
+In `gpui 0.2.2`, `Element` requires `source_location` and passes `inspector_id: Option<&InspectorElementId>` to all 3 lifecycle phases:
+
+```rust
+pub trait Element: 'static + IntoElement {
+    type RequestLayoutState: 'static;
+    type PrepaintState: 'static;
+
+    fn id(&self) -> Option<ElementId>;
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState);
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState;
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    );
+}
+```
+- Quad painting inside `paint`: `window.paint_quad(fill(bounds, rgb(0x1E222A)));`
+
+---
+
+## 4. Entity Read/Update, Event Listeners & Rust 2024 Async `spawn`
+
+- **Creating & Mutating Entities:**
+  ```rust
+  let entity: Entity<MyState> = cx.new(|cx: &mut Context<MyState>| MyState::new(cx));
+  let val = entity.read_with(cx, |state: &MyState, _app: &App| state.bpm);
+  entity.update(cx, |state: &mut MyState, cx: &mut Context<MyState>| {
+      state.bpm = 124.0;
+      cx.notify();
+  });
+  ```
+- **View Action / Click Listeners (`cx.listener`):**
+  ```rust
+  div()
+      .track_focus(&self.focus_handle)
+      .on_action(cx.listener(|this: &mut Self, _act: &TogglePlay, window: &mut Window, cx: &mut Context<Self>| {
+          this.toggle_play(window, cx);
+      }))
+  ```
+- **Async Background/Foreground Tasks (`Context::spawn` uses Rust 2024 `AsyncFnOnce`!):**
+  ```rust
+  // Signature: pub fn spawn<AsyncFn, R>(&self, f: AsyncFn) -> Task<R>
+  // where AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncApp) -> R + 'static
+  let rx = backend.subscribe_events();
+  let task: Task<()> = cx.spawn(async move |weak_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+      while let Ok(evt) = rx.recv().await {
+          let ok = weak_this.update(cx, |this, cx| {
+              this.apply_backend_event(evt);
+              cx.notify();
+          });
+          if ok.is_err() {
+              break;
+          }
+      }
+  });
+  // Store `task` in a struct field (dropping `Task<T>` cancels it unless `.detach()` is called).
+  ```
+- **Pure Compute / Blocking Offload:** `let job = cx.background_spawn(async move { /* heavy I/O */ });`
+
+---
+
+## 5. Actions, Keybindings & Headless `#[gpui::test]`
+
+- **Defining & Binding Actions:**
+  ```rust
+  actions!(isor_workspace, [TogglePlay, Undo, Redo, ToggleBottomDrawer, FocusChat]);
+  cx.bind_keys([
+      KeyBinding::new("space", TogglePlay, Some("WorkspaceShell")),
+      KeyBinding::new("cmd-e", ToggleBottomDrawer, Some("WorkspaceShell")),
+  ]);
+  ```
+- **Deterministic Headless Tests (`TestPlatform` — opens zero OS windows!):**
+  ```rust
+  #[cfg(test)]
+  mod tests {
+      use super::*;
+      use gpui::{TestAppContext, VisualTestContext};
+
+      #[gpui::test]
+      fn shell_toggles_drawers_and_dispatches_play(cx: &mut TestAppContext) {
+          cx.update(|app| register_keybindings(app));
+          let (view, cx): (Entity<WorkspaceShell>, &mut VisualTestContext) =
+              cx.add_window_view(|window, cx| WorkspaceShell::new(mock_backend, window, cx));
+
+          cx.dispatch_action(ToggleBottomDrawer);
+          cx.run_until_parked();
+
+          let is_open = view.read_with(cx, |shell, _| shell.is_bottom_drawer_open());
+          assert!(!is_open);
+      }
+  }
+  ```
+  *(Note: Never call `entity.as_mut(cx)` on `TestAppContext` — it panics by design; always use `entity.update(cx, ...)` or `entity.read_with(cx, ...)`).*
