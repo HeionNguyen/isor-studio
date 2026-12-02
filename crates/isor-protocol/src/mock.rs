@@ -221,7 +221,7 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.snapshot.transport.bpm = *bpm;
             }
             ProjectCommand::SetTimeSignature(ts) => {
-                TimeSignature::new(ts.numerator, ts.denominator)?;
+                TimeSignature::new(ts.numerator(), ts.denominator())?;
                 guard.snapshot.transport.time_signature = *ts;
             }
             ProjectCommand::SetScale(scale) => {

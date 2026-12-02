@@ -50,7 +50,7 @@ impl PitchClass {
 
     #[must_use]
     pub const fn transpose(self, semitones: i16) -> Self {
-        let m = ((self as i16) + semitones).rem_euclid(12) as u8;
+        let m = ((self as i32) + (semitones as i32)).rem_euclid(12) as u8;
         Self::from_semitone(m)
     }
 
@@ -107,7 +107,7 @@ impl FromStr for PitchClass {
 
 /// 7-bit MIDI note pitch (`0..=127`, scientific pitch notation `C4 = 60`, `C1 = 24`, `A4 = 69`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct Pitch(u8);
 
 impl Pitch {
@@ -118,13 +118,13 @@ impl Pitch {
 
     pub const fn from_midi(note: u8) -> Result<Self, CoreError> {
         if note > 127 {
-            return Err(CoreError::InvalidMidiNote(note as i16));
+            return Err(CoreError::InvalidMidiNote(note as i32));
         }
         Ok(Self(note))
     }
 
     pub fn from_parts(class: PitchClass, octave: i8) -> Result<Self, CoreError> {
-        let midi = (i16::from(octave) + 1) * 12 + i16::from(class.semitone());
+        let midi = (i32::from(octave) + 1) * 12 + i32::from(class.semitone());
         if !(0..=127).contains(&midi) {
             return Err(CoreError::InvalidMidiNote(midi));
         }
@@ -139,20 +139,20 @@ impl Pitch {
         }
 
         let letter = match bytes[0] {
-            b'C' | b'c' => 0_i16,
-            b'D' | b'd' => 2_i16,
-            b'E' | b'e' => 4_i16,
-            b'F' | b'f' => 5_i16,
-            b'G' | b'g' => 7_i16,
-            b'A' | b'a' => 9_i16,
-            b'B' | b'b' => 11_i16,
+            b'C' | b'c' => 0_i64,
+            b'D' | b'd' => 2_i64,
+            b'E' | b'e' => 4_i64,
+            b'F' | b'f' => 5_i64,
+            b'G' | b'g' => 7_i64,
+            b'A' | b'a' => 9_i64,
+            b'B' | b'b' => 11_i64,
             _ => return Err(CoreError::InvalidPitchNotation(notation.to_owned())),
         };
 
         let (accidental, oct_start) = match bytes[1] {
-            b'#' => (1_i16, 2),
-            b'b' => (-1_i16, 2),
-            _ => (0_i16, 1),
+            b'#' => (1_i64, 2),
+            b'b' => (-1_i64, 2),
+            _ => (0_i64, 1),
         };
 
         let oct_str = s
@@ -161,15 +161,16 @@ impl Pitch {
         if oct_str.is_empty() {
             return Err(CoreError::InvalidPitchNotation(notation.to_owned()));
         }
-        let octave: i16 = oct_str
+        let octave: i32 = oct_str
             .parse()
             .map_err(|_| CoreError::InvalidPitchNotation(notation.to_owned()))?;
 
-        let midi = (octave + 1) * 12 + letter + accidental;
-        if !(0..=127).contains(&midi) {
-            return Err(CoreError::InvalidMidiNote(midi));
+        let midi_i64 = (i64::from(octave) + 1) * 12 + letter + accidental;
+        if !(0..=127).contains(&midi_i64) {
+            let clamped = midi_i64.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            return Err(CoreError::InvalidMidiNote(clamped));
         }
-        Ok(Self(midi as u8))
+        Ok(Self(midi_i64 as u8))
     }
 
     #[must_use]
@@ -188,7 +189,7 @@ impl Pitch {
     }
 
     pub const fn transpose(self, semitones: i16) -> Result<Self, CoreError> {
-        let target = (self.0 as i16) + semitones;
+        let target = (self.0 as i32) + (semitones as i32);
         if target < 0 || target > 127 {
             return Err(CoreError::InvalidMidiNote(target));
         }
@@ -199,6 +200,20 @@ impl Pitch {
     #[must_use]
     pub fn frequency_hz(self) -> f64 {
         440.0 * 2.0_f64.powf((f64::from(self.0) - 69.0) / 12.0)
+    }
+}
+
+impl TryFrom<u8> for Pitch {
+    type Error = CoreError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_midi(value)
+    }
+}
+
+impl From<Pitch> for u8 {
+    fn from(pitch: Pitch) -> Self {
+        pitch.0
     }
 }
 

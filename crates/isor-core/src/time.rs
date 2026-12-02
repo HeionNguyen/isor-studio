@@ -7,6 +7,9 @@ use crate::error::CoreError;
 /// Canonical pulses-per-quarter-note resolution (`960 PPQ`).
 pub const DEFAULT_PPQ: u32 = 960;
 
+/// Upper bound on PPQ to prevent integer overflow across beat/bar tick arithmetic.
+pub const MAX_PPQ: u32 = 384_000;
+
 /// Canonical studio sample rate on macOS CoreAudio (`48,000 Hz`).
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
@@ -107,16 +110,30 @@ impl SamplePos {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(CoreError::InvalidSeconds(seconds));
         }
-        let samples = (seconds * f64::from(sample_rate)).round() as u64;
+        let raw = (seconds * f64::from(sample_rate)).round();
+        let samples = if raw >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            raw as u64
+        };
         Ok(Self(samples))
     }
 }
 
-/// Musical meter signature (`numerator / denominator`, e.g. `4/4`, `3/4`, `6/8`).
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+struct RawTimeSignature {
+    numerator: u8,
+    denominator: u8,
+}
+
+/// Validated musical meter signature (`numerator / denominator`, e.g. `4/4`, `3/4`, `6/8`).
+///
+/// Invariant: `numerator >= 1` and `denominator` is one of `1 | 2 | 4 | 8 | 16 | 32`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawTimeSignature", into = "RawTimeSignature")]
 pub struct TimeSignature {
-    pub numerator: u8,
-    pub denominator: u8,
+    numerator: u8,
+    denominator: u8,
 }
 
 impl TimeSignature {
@@ -125,7 +142,7 @@ impl TimeSignature {
         denominator: 4,
     };
 
-    pub fn new(numerator: u8, denominator: u8) -> Result<Self, CoreError> {
+    pub const fn new(numerator: u8, denominator: u8) -> Result<Self, CoreError> {
         let valid_den = matches!(denominator, 1 | 2 | 4 | 8 | 16 | 32);
         if numerator == 0 || !valid_den {
             return Err(CoreError::InvalidTimeSignature {
@@ -139,16 +156,49 @@ impl TimeSignature {
         })
     }
 
+    #[must_use]
+    pub const fn numerator(self) -> u8 {
+        self.numerator
+    }
+
+    #[must_use]
+    pub const fn denominator(self) -> u8 {
+        self.denominator
+    }
+
     /// Ticks in one meter beat (denominator note value) at `ppq` ticks per quarter note.
     #[must_use]
     pub const fn ticks_per_beat(self, ppq: u32) -> u32 {
-        (ppq * 4) / (self.denominator as u32)
+        let num = (ppq as u64).saturating_mul(4);
+        let beat_ticks = num / (self.denominator as u64);
+        if beat_ticks > (u32::MAX as u64) {
+            u32::MAX
+        } else {
+            beat_ticks as u32
+        }
     }
 
     /// Ticks in one full bar at `ppq` ticks per quarter note.
     #[must_use]
     pub const fn ticks_per_bar(self, ppq: u32) -> u64 {
-        (self.ticks_per_beat(ppq) as u64) * (self.numerator as u64)
+        (self.ticks_per_beat(ppq) as u64).saturating_mul(self.numerator as u64)
+    }
+}
+
+impl TryFrom<RawTimeSignature> for TimeSignature {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimeSignature) -> Result<Self, Self::Error> {
+        Self::new(raw.numerator, raw.denominator)
+    }
+}
+
+impl From<TimeSignature> for RawTimeSignature {
+    fn from(ts: TimeSignature) -> Self {
+        Self {
+            numerator: ts.numerator,
+            denominator: ts.denominator,
+        }
     }
 }
 
@@ -226,13 +276,26 @@ struct CompiledSegment {
     time_signature: TimeSignature,
 }
 
-/// Exact bidirectional converter between [`Tick`], [`BarBeat`], seconds, and [`SamplePos`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct RawTempoMap {
+    ppq: u32,
+    sample_rate: u32,
+    points: Vec<TempoPoint>,
+}
+
+/// Exact bidirectional converter between [`Tick`], [`BarBeat`], seconds, and [`SamplePos`].
+///
+/// Invariants (enforced across all constructors and `Deserialize`):
+/// - `8 <= ppq <= MAX_PPQ` and `ppq % 8 == 0`
+/// - `sample_rate > 0`
+/// - `points` is non-empty, strictly sorted by `tick`, anchored at `tick == 0, bar == 1`,
+///   bar-aligned across meter changes, and `segments` is precompiled (`0` heap allocations per query).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "RawTempoMap", into = "RawTempoMap")]
 pub struct TempoMap {
     ppq: u32,
     sample_rate: u32,
     points: Vec<TempoPoint>,
-    #[serde(skip)]
     segments: Vec<CompiledSegment>,
 }
 
@@ -241,6 +304,24 @@ impl PartialEq for TempoMap {
         self.ppq == other.ppq
             && self.sample_rate == other.sample_rate
             && self.points == other.points
+    }
+}
+
+impl TryFrom<RawTempoMap> for TempoMap {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTempoMap) -> Result<Self, Self::Error> {
+        Self::from_points(raw.ppq, raw.sample_rate, raw.points)
+    }
+}
+
+impl From<TempoMap> for RawTempoMap {
+    fn from(map: TempoMap) -> Self {
+        Self {
+            ppq: map.ppq,
+            sample_rate: map.sample_rate,
+            points: map.points,
+        }
     }
 }
 
@@ -253,6 +334,7 @@ impl TempoMap {
     ) -> Result<Self, CoreError> {
         Self::validate_globals(ppq, sample_rate)?;
         Self::validate_bpm(bpm)?;
+        TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
         let points = vec![TempoPoint {
             tick: Tick::ZERO,
             bar: 1,
@@ -275,28 +357,38 @@ impl TempoMap {
     ) -> Result<Self, CoreError> {
         Self::validate_globals(ppq, sample_rate)?;
         if points.is_empty() {
-            return Self::new(DEFAULT_BPM, TimeSignature::COMMON_4_4, ppq, sample_rate);
+            return Err(CoreError::EmptyTempoMap);
         }
+
+        for pt in &points {
+            Self::validate_bpm(pt.bpm)?;
+            TimeSignature::new(pt.time_signature.numerator(), pt.time_signature.denominator())?;
+        }
+
         points.sort_by_key(|p| p.tick);
-        if points[0].tick != Tick::ZERO || points[0].bar != 1 {
+
+        if points[0].tick != Tick::ZERO {
             return Err(CoreError::InvalidBarBeat {
                 bar: points[0].bar,
                 beat: 1,
-                sub_tick: points[0].tick.as_u64() as u32,
-                max_beat: points[0].time_signature.numerator,
+                sub_tick: points[0].tick.as_u64().min(u64::from(u32::MAX)) as u32,
+                max_beat: points[0].time_signature.numerator(),
                 ticks_per_beat: points[0].time_signature.ticks_per_beat(ppq),
+            });
+        }
+        if points[0].bar != 1 {
+            return Err(CoreError::InvalidTempoPointBar {
+                tick: points[0].tick,
+                expected_bar: 1,
+                actual_bar: points[0].bar,
             });
         }
 
         let mut normalized: Vec<TempoPoint> = Vec::with_capacity(points.len());
         for pt in points {
-            Self::validate_bpm(pt.bpm)?;
-            TimeSignature::new(pt.time_signature.numerator, pt.time_signature.denominator)?;
-            if let Some(prev) = normalized.last_mut() {
+            if let Some(prev) = normalized.last() {
                 if pt.tick == prev.tick {
-                    prev.bpm = pt.bpm;
-                    prev.time_signature = pt.time_signature;
-                    continue;
+                    return Err(CoreError::DuplicateTempoPointTick(pt.tick));
                 }
                 let delta_ticks = pt.tick.as_u64() - prev.tick.as_u64();
                 let prev_bar_ticks = prev.time_signature.ticks_per_bar(ppq);
@@ -304,22 +396,30 @@ impl TempoMap {
                     return Err(CoreError::InvalidBarBeat {
                         bar: pt.bar,
                         beat: 1,
-                        sub_tick: (delta_ticks % prev_bar_ticks) as u32,
-                        max_beat: prev.time_signature.numerator,
+                        sub_tick: (delta_ticks % prev_bar_ticks).min(u64::from(u32::MAX)) as u32,
+                        max_beat: prev.time_signature.numerator(),
                         ticks_per_beat: prev.time_signature.ticks_per_beat(ppq),
                     });
                 }
-                let bars_elapsed = (delta_ticks / prev_bar_ticks) as u32;
-                let expected_bar = prev.bar.saturating_add(bars_elapsed);
-                normalized.push(TempoPoint {
-                    tick: pt.tick,
-                    bar: expected_bar,
-                    bpm: pt.bpm,
-                    time_signature: pt.time_signature,
-                });
-            } else {
-                normalized.push(pt);
+                let bars_elapsed =
+                    (delta_ticks / prev_bar_ticks).min(u64::from(u32::MAX)) as u32;
+                let expected_bar = prev
+                    .bar
+                    .checked_add(bars_elapsed)
+                    .ok_or(CoreError::InvalidTempoPointBar {
+                        tick: pt.tick,
+                        expected_bar: u32::MAX,
+                        actual_bar: pt.bar,
+                    })?;
+                if pt.bar != expected_bar {
+                    return Err(CoreError::InvalidTempoPointBar {
+                        tick: pt.tick,
+                        expected_bar,
+                        actual_bar: pt.bar,
+                    });
+                }
             }
+            normalized.push(pt);
         }
 
         let segments = Self::compile_segments(ppq, &normalized);
@@ -332,7 +432,7 @@ impl TempoMap {
     }
 
     fn validate_globals(ppq: u32, sample_rate: u32) -> Result<(), CoreError> {
-        if ppq == 0 || !ppq.is_multiple_of(8) {
+        if ppq == 0 || ppq > MAX_PPQ || !ppq.is_multiple_of(8) {
             return Err(CoreError::InvalidPpq(ppq));
         }
         if sample_rate == 0 {
@@ -368,14 +468,6 @@ impl TempoMap {
         out
     }
 
-    fn active_segments(&self) -> Vec<CompiledSegment> {
-        if self.segments.len() == self.points.len() && !self.segments.is_empty() {
-            self.segments.clone()
-        } else {
-            Self::compile_segments(self.ppq, &self.points)
-        }
-    }
-
     #[inline]
     fn ticks_duration_seconds(ticks: u64, bpm: f64, ppq: u32) -> f64 {
         (ticks as f64 * 60.0) / (bpm * f64::from(ppq))
@@ -398,30 +490,33 @@ impl TempoMap {
 
     #[must_use]
     pub fn bpm_at(&self, tick: Tick) -> f64 {
-        let segs = self.active_segments();
-        let idx = segs.partition_point(|s| s.start_tick <= tick.as_u64());
-        segs[idx.saturating_sub(1)].bpm
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_tick <= tick.as_u64());
+        self.segments[idx.saturating_sub(1)].bpm
     }
 
     #[must_use]
     pub fn time_signature_at(&self, tick: Tick) -> TimeSignature {
-        let segs = self.active_segments();
-        let idx = segs.partition_point(|s| s.start_tick <= tick.as_u64());
-        segs[idx.saturating_sub(1)].time_signature
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_tick <= tick.as_u64());
+        self.segments[idx.saturating_sub(1)].time_signature
     }
 
     /// Converts an absolute [`Tick`] into a 1-indexed [`BarBeat`] using exact integer arithmetic.
     #[must_use]
     pub fn tick_to_bar_beat(&self, tick: Tick) -> BarBeat {
-        let segs = self.active_segments();
-        let idx = segs.partition_point(|s| s.start_tick <= tick.as_u64());
-        let seg = &segs[idx.saturating_sub(1)];
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_tick <= tick.as_u64());
+        let seg = &self.segments[idx.saturating_sub(1)];
 
         let rel_ticks = tick.as_u64() - seg.start_tick;
         let ticks_per_beat = u64::from(seg.time_signature.ticks_per_beat(self.ppq));
         let ticks_per_bar = seg.time_signature.ticks_per_bar(self.ppq);
 
-        let bar_offset = (rel_ticks / ticks_per_bar) as u32;
+        let bar_offset = (rel_ticks / ticks_per_bar).min(u64::from(u32::MAX)) as u32;
         let in_bar = rel_ticks % ticks_per_bar;
         let beat_offset = (in_bar / ticks_per_beat) as u8;
         let sub_tick = (in_bar % ticks_per_beat) as u32;
@@ -435,29 +530,28 @@ impl TempoMap {
 
     /// Converts a 1-indexed [`BarBeat`] into an absolute [`Tick`] using exact integer arithmetic.
     pub fn bar_beat_to_tick(&self, pos: BarBeat) -> Result<Tick, CoreError> {
-        let segs = self.active_segments();
         if pos.bar == 0 || pos.beat == 0 {
-            let ts = segs[0].time_signature;
+            let ts = self.segments[0].time_signature;
             return Err(CoreError::InvalidBarBeat {
                 bar: pos.bar,
                 beat: pos.beat,
                 sub_tick: pos.tick,
-                max_beat: ts.numerator,
+                max_beat: ts.numerator(),
                 ticks_per_beat: ts.ticks_per_beat(self.ppq),
             });
         }
 
-        let idx = segs.partition_point(|s| s.start_bar <= pos.bar);
-        let seg = &segs[idx.saturating_sub(1)];
+        let idx = self.segments.partition_point(|s| s.start_bar <= pos.bar);
+        let seg = &self.segments[idx.saturating_sub(1)];
         let ts = seg.time_signature;
         let ticks_per_beat = ts.ticks_per_beat(self.ppq);
 
-        if pos.beat > ts.numerator || pos.tick >= ticks_per_beat {
+        if pos.beat > ts.numerator() || pos.tick >= ticks_per_beat {
             return Err(CoreError::InvalidBarBeat {
                 bar: pos.bar,
                 beat: pos.beat,
                 sub_tick: pos.tick,
-                max_beat: ts.numerator,
+                max_beat: ts.numerator(),
                 ticks_per_beat,
             });
         }
@@ -466,8 +560,8 @@ impl TempoMap {
         let beat_delta = u64::from(pos.beat - 1);
         let total_ticks = seg
             .start_tick
-            .saturating_add(bar_delta * ts.ticks_per_bar(self.ppq))
-            .saturating_add(beat_delta * u64::from(ticks_per_beat))
+            .saturating_add(bar_delta.saturating_mul(ts.ticks_per_bar(self.ppq)))
+            .saturating_add(beat_delta.saturating_mul(u64::from(ticks_per_beat)))
             .saturating_add(u64::from(pos.tick));
 
         Ok(Tick(total_ticks))
@@ -476,9 +570,10 @@ impl TempoMap {
     /// Converts [`Tick`] to elapsed seconds from session start across all tempo segments.
     #[must_use]
     pub fn tick_to_seconds(&self, tick: Tick) -> f64 {
-        let segs = self.active_segments();
-        let idx = segs.partition_point(|s| s.start_tick <= tick.as_u64());
-        let seg = &segs[idx.saturating_sub(1)];
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_tick <= tick.as_u64());
+        let seg = &self.segments[idx.saturating_sub(1)];
         let dticks = tick.as_u64() - seg.start_tick;
         seg.start_seconds + Self::ticks_duration_seconds(dticks, seg.bpm, self.ppq)
     }
@@ -489,11 +584,17 @@ impl TempoMap {
         if !seconds.is_finite() || seconds <= 0.0 {
             return Tick::ZERO;
         }
-        let segs = self.active_segments();
-        let idx = segs.partition_point(|s| s.start_seconds <= seconds);
-        let seg = &segs[idx.saturating_sub(1)];
+        let idx = self
+            .segments
+            .partition_point(|s| s.start_seconds <= seconds);
+        let seg = &self.segments[idx.saturating_sub(1)];
         let dsec = (seconds - seg.start_seconds).max(0.0);
-        let dticks = ((dsec * seg.bpm * f64::from(self.ppq)) / 60.0).round() as u64;
+        let raw_ticks = ((dsec * seg.bpm * f64::from(self.ppq)) / 60.0).round();
+        let dticks = if raw_ticks >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            raw_ticks as u64
+        };
         Tick(seg.start_tick.saturating_add(dticks))
     }
 
@@ -501,19 +602,24 @@ impl TempoMap {
     #[must_use]
     pub fn tick_to_sample(&self, tick: Tick) -> SamplePos {
         if self.points.len() == 1 {
-            // Exact high-precision path for single-tempo sessions when BPM is integer/hundredths.
             let bpm_centi = (self.points[0].bpm * 100.0).round();
             if (self.points[0].bpm * 100.0 - bpm_centi).abs() < 1e-9 && bpm_centi > 0.0 {
                 let num = u128::from(tick.as_u64())
-                    * u128::from(self.sample_rate)
-                    * 6_000_u128;
+                    .saturating_mul(u128::from(self.sample_rate))
+                    .saturating_mul(6_000_u128);
                 let den = (bpm_centi as u128) * u128::from(self.ppq);
-                let rounded = (num + (den / 2)) / den;
-                return SamplePos(rounded as u64);
+                let rounded = num.saturating_add(den / 2) / den;
+                return SamplePos(rounded.min(u128::from(u64::MAX)) as u64);
             }
         }
         let seconds = self.tick_to_seconds(tick);
-        SamplePos((seconds * f64::from(self.sample_rate)).round() as u64)
+        let raw = (seconds * f64::from(self.sample_rate)).round();
+        let samples = if raw >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            raw as u64
+        };
+        SamplePos(samples)
     }
 
     /// Converts [`SamplePos`] to the nearest [`Tick`] at `self.sample_rate`.
@@ -523,11 +629,11 @@ impl TempoMap {
             let bpm_centi = (self.points[0].bpm * 100.0).round();
             if (self.points[0].bpm * 100.0 - bpm_centi).abs() < 1e-9 && bpm_centi > 0.0 {
                 let num = u128::from(sample.as_u64())
-                    * (bpm_centi as u128)
-                    * u128::from(self.ppq);
+                    .saturating_mul(bpm_centi as u128)
+                    .saturating_mul(u128::from(self.ppq));
                 let den = u128::from(self.sample_rate) * 6_000_u128;
-                let rounded = (num + (den / 2)) / den;
-                return Tick(rounded as u64);
+                let rounded = num.saturating_add(den / 2) / den;
+                return Tick(rounded.min(u128::from(u64::MAX)) as u64);
             }
         }
         let seconds = sample.as_u64() as f64 / f64::from(self.sample_rate);
