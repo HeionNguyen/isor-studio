@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/isor-core",
+    "crates/isor-protocol",
+    "crates/isor-score",
+    "crates/isor-session",
+    "crates/isor-plugin-host",
+    "crates/isor-plugin-bridge",
+    "crates/isor-engine",
+    "crates/isor-catalog",
+    "crates/isor-analysis",
+    "crates/isor-harness",
+    "crates/isor-cli",
+    "crates/isor-ui-kit",
+    "crates/isor-timeline-ui",
+    "crates/isor-mixer-ui",
+    "crates/isor-chat-ui",
+    "crates/isor-workspace",
+    "crates/isor-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/HeionNguyen/isor-studio"
+
+[workspace.dependencies]
+# Internal workspace DAG
+isor-core = { path = "crates/isor-core" }
+isor-protocol = { path = "crates/isor-protocol" }
+isor-score = { path = "crates/isor-score" }
+isor-session = { path = "crates/isor-session" }
+isor-plugin-host = { path = "crates/isor-plugin-host" }
+isor-engine = { path = "crates/isor-engine" }
+isor-catalog = { path = "crates/isor-catalog" }
+isor-analysis = { path = "crates/isor-analysis" }
+isor-harness = { path = "crates/isor-harness" }
+isor-ui-kit = { path = "crates/isor-ui-kit" }
+isor-timeline-ui = { path = "crates/isor-timeline-ui" }
+isor-mixer-ui = { path = "crates/isor-mixer-ui" }
+isor-chat-ui = { path = "crates/isor-chat-ui" }
+isor-workspace = { path = "crates/isor-workspace" }
+
+# Locked external dependencies (Slice 00 baseline)
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+cpal = "0.16.0"
+midir = "0.10.3"
+rtrb = "0.4.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["pcm", "flac", "mp3", "wav"] }
+rubato = "5.1.0"
+fundsp = "0.23.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+toml = "1.2.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "fs"] }
+async-channel = "2.5.0"
+assert_no_alloc = "1.1.2"

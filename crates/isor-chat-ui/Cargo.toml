@@ -1,0 +1,18 @@
+[package]
+name = "isor-chat-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-channel = { workspace = true }
+gpui = { workspace = true }
+isor-core = { workspace = true }
+isor-protocol = { workspace = true }
+isor-ui-kit = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

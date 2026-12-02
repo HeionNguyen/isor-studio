@@ -1,0 +1,22 @@
+[package]
+name = "isor-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cpal = { workspace = true }
+fundsp = { workspace = true }
+isor-core = { workspace = true }
+isor-plugin-host = { workspace = true }
+isor-protocol = { workspace = true }
+midir = { workspace = true }
+rtrb = { workspace = true }
+rubato = { workspace = true }
+serde = { workspace = true }
+symphonia = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+assert_no_alloc = { workspace = true }
