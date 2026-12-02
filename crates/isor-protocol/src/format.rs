@@ -1,0 +1,1074 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+use isor_core::{
+    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DeviceId, MAX_BPM, MAX_PPQ, MIN_BPM, PitchClass,
+    Scale, ScaleMode, SectionId, TimeSignature, TrackId,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::snapshot::{
+    ChordEvent, MasterBusSnapshot, SidechainRoute, SongSection, TrackKind,
+};
+
+/// Canonical `.isor/` TOML schema version for MVP (`M0`–`M3`).
+pub const ISOR_SCHEMA_VERSION: u32 = 1;
+
+/// Canonical filenames and subdirectories inside a `<name>.isor/` project bundle.
+pub const SESSION_TOML_FILE: &str = "session.toml";
+pub const MIXER_TOML_FILE: &str = "mixer.toml";
+pub const SCORES_DIR: &str = "scores";
+pub const RACKS_DIR: &str = "racks";
+pub const ASSETS_DIR: &str = "assets";
+pub const CACHE_DIR: &str = ".isor-cache";
+
+/// Acoustic parameter bounds enforced across commands and `.isor/` TOML files.
+pub const MIN_GAIN_DB: f32 = -96.0;
+pub const MAX_GAIN_DB: f32 = 24.0;
+pub const MIN_CEILING_DBTP: f32 = -24.0;
+pub const MAX_CEILING_DBTP: f32 = 0.0;
+pub const MIN_HPF_HZ: f32 = 10.0;
+pub const MAX_HPF_HZ: f32 = 20_000.0;
+pub const MIN_SIDECHAIN_DB: f32 = -60.0;
+pub const MAX_SIDECHAIN_DB: f32 = 24.0;
+pub const MIN_RELEASE_MS: f32 = 1.0;
+pub const MAX_RELEASE_MS: f32 = 5_000.0;
+pub const MAX_MACRO_SLOTS: u8 = 8;
+
+/// Validation and wire-format errors for `<name>.isor/` TOML DTOs.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum FormatError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    #[error("unsupported .isor schema_version {found} (expected {ISOR_SCHEMA_VERSION})")]
+    UnsupportedSchemaVersion { found: u32 },
+
+    #[error("field '{field}' must not be empty")]
+    EmptyField { field: &'static str },
+
+    #[error("parameter '{field}' value {value} is out of valid range ({min}..={max})")]
+    OutOfRange {
+        field: &'static str,
+        value: f64,
+        min: f64,
+        max: f64,
+    },
+
+    #[error("duplicate {kind} identifier '{id}'")]
+    DuplicateId { kind: &'static str, id: String },
+
+    #[error("section '{id}' invalid bar span (bar_start={bar_start}, length_bars={length_bars})")]
+    InvalidSectionSpan {
+        id: String,
+        bar_start: u32,
+        length_bars: u32,
+    },
+
+    #[error("overlapping arrangement sections '{first}' and '{second}' at bar {bar}")]
+    OverlappingSections {
+        first: String,
+        second: String,
+        bar: u32,
+    },
+
+    #[error("invalid chord event '{raw}': {reason}")]
+    InvalidChordEvent { raw: String, reason: &'static str },
+
+    #[error("duplicate chord event at position {0}")]
+    DuplicateChordPosition(BarBeat),
+
+    #[error("unsafe or invalid relative .isor path in '{field}': '{path}'")]
+    InvalidRelativePath { field: &'static str, path: String },
+
+    #[error("track '{0}' cannot route sidechain to itself")]
+    SelfSidechain(String),
+
+    #[error("invalid macro slot {0} (must be within 1..=8 and unique)")]
+    InvalidMacroSlot(u8),
+}
+
+/// Canonicalize `-0.0` to `0.0` and round BPM to `2` decimal places (`docs/04` §1).
+#[must_use]
+pub fn round_bpm(bpm: f64) -> f64 {
+    let rounded = (bpm * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Canonicalize `-0.0` to `0.0` and round decibel/pan values to `2` decimal places (`docs/04` §1).
+#[must_use]
+pub fn round_db_f32(value: f32) -> f32 {
+    let rounded = ((f64::from(value) * 100.0).round() / 100.0) as f32;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Canonicalize `-0.0` to `0.0` and round normalized `f32` values to `4` decimal places (`docs/04` §1).
+#[must_use]
+pub fn round_norm_f32(value: f32) -> f32 {
+    let rounded = ((f64::from(value) * 10_000.0).round() / 10_000.0) as f32;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Canonicalize `-0.0` to `0.0` and round normalized `f64` values to `4` decimal places (`docs/04` §1).
+#[must_use]
+pub fn round_norm_f64(value: f64) -> f64 {
+    let rounded = (value * 10_000.0).round() / 10_000.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Validates that `raw` is a clean relative path inside `<name>.isor/` with no parent (`..`) or root components.
+pub fn validate_relative_isor_path(raw: &str, field: &'static str) -> Result<(), FormatError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw || raw.contains('\\') {
+        return Err(FormatError::InvalidRelativePath {
+            field,
+            path: raw.to_owned(),
+        });
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(FormatError::InvalidRelativePath {
+            field,
+            path: raw.to_owned(),
+        });
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => has_normal = true,
+            _ => {
+                return Err(FormatError::InvalidRelativePath {
+                    field,
+                    path: raw.to_owned(),
+                });
+            }
+        }
+    }
+    if !has_normal {
+        return Err(FormatError::InvalidRelativePath {
+            field,
+            path: raw.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_f32_range(
+    field: &'static str,
+    value: f32,
+    min: f32,
+    max: f32,
+) -> Result<(), FormatError> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(FormatError::OutOfRange {
+            field,
+            value: f64::from(value),
+            min: f64::from(min),
+            max: f64::from(max),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_f64_range(
+    field: &'static str,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> Result<(), FormatError> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(FormatError::OutOfRange {
+            field,
+            value,
+            min,
+            max,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. `session.toml` DTOs (`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md` §2.1)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawKeySignatureTomlDto {
+    root: String,
+    mode: String,
+    scale_lock: bool,
+}
+
+/// `[key_signature]` table in `session.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawKeySignatureTomlDto")]
+pub struct KeySignatureTomlDto {
+    pub root: String,
+    pub mode: ScaleMode,
+    pub scale_lock: bool,
+}
+
+impl KeySignatureTomlDto {
+    pub fn new(root: impl Into<String>, mode: ScaleMode, scale_lock: bool) -> Result<Self, FormatError> {
+        let root_str = root.into();
+        let trimmed = root_str.trim();
+        let _ = PitchClass::parse(trimmed)?;
+        Ok(Self {
+            root: trimmed.to_owned(),
+            mode,
+            scale_lock,
+        })
+    }
+
+    #[must_use]
+    pub fn from_scale(scale: Scale) -> Self {
+        Self {
+            root: scale.root.sharp_name().to_owned(),
+            mode: scale.mode,
+            scale_lock: scale.scale_lock,
+        }
+    }
+
+    pub fn to_scale(&self) -> Result<Scale, FormatError> {
+        let root = PitchClass::parse(&self.root)?;
+        Ok(Scale::new(root, self.mode, self.scale_lock))
+    }
+}
+
+impl Default for KeySignatureTomlDto {
+    fn default() -> Self {
+        Self::from_scale(Scale::default())
+    }
+}
+
+impl TryFrom<RawKeySignatureTomlDto> for KeySignatureTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawKeySignatureTomlDto) -> Result<Self, Self::Error> {
+        let mode = ScaleMode::from_name(&raw.mode)?;
+        Self::new(raw.root, mode, raw.scale_lock)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawSectionTomlDto {
+    id: SectionId,
+    name: String,
+    bar_start: u32,
+    length_bars: u32,
+    color: String,
+}
+
+/// `[[sections]]` entry in `session.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSectionTomlDto")]
+pub struct SectionTomlDto {
+    pub id: SectionId,
+    pub name: String,
+    pub bar_start: u32,
+    pub length_bars: u32,
+    pub color: String,
+}
+
+impl SectionTomlDto {
+    pub fn new(
+        id: SectionId,
+        name: impl Into<String>,
+        bar_start: u32,
+        length_bars: u32,
+        color: impl Into<String>,
+    ) -> Result<Self, FormatError> {
+        let name = name.into();
+        let color = color.into();
+        if name.trim().is_empty() {
+            return Err(FormatError::EmptyField { field: "sections.name" });
+        }
+        if color.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "sections.color",
+            });
+        }
+        if bar_start == 0
+            || length_bars == 0
+            || u64::from(bar_start).saturating_add(u64::from(length_bars)) - 1 > u64::from(u32::MAX)
+        {
+            return Err(FormatError::InvalidSectionSpan {
+                id: id.to_string(),
+                bar_start,
+                length_bars,
+            });
+        }
+        Ok(Self {
+            id,
+            name,
+            bar_start,
+            length_bars,
+            color,
+        })
+    }
+
+    #[must_use]
+    pub fn end_bar_exclusive(&self) -> u64 {
+        u64::from(self.bar_start) + u64::from(self.length_bars)
+    }
+
+    pub fn to_song_section(&self) -> Result<SongSection, FormatError> {
+        SongSection::new(
+            self.id.clone(),
+            self.name.as_str(),
+            self.bar_start,
+            self.length_bars,
+            self.color.as_str(),
+        )
+    }
+
+    #[must_use]
+    pub fn from_song_section(sec: &SongSection) -> Self {
+        Self {
+            id: sec.id.clone(),
+            name: sec.name.to_string(),
+            bar_start: sec.bar_start,
+            length_bars: sec.length_bars,
+            color: sec.color.to_string(),
+        }
+    }
+}
+
+impl TryFrom<RawSectionTomlDto> for SectionTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawSectionTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.id, raw.name, raw.bar_start, raw.length_bars, raw.color)
+    }
+}
+
+/// `[chords]` table in `session.toml` (`events = ["1.1: Fm9", ...]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChordTrackTomlDto {
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawTrackTomlDto {
+    id: TrackId,
+    name: String,
+    kind: TrackKind,
+    #[serde(default)]
+    register_hint: Option<String>,
+    #[serde(default)]
+    score_file: Option<String>,
+    #[serde(default)]
+    rack_file: Option<String>,
+}
+
+/// `[[tracks]]` entry in `session.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTrackTomlDto")]
+pub struct TrackTomlDto {
+    pub id: TrackId,
+    pub name: String,
+    pub kind: TrackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack_file: Option<String>,
+}
+
+impl TrackTomlDto {
+    pub fn new(
+        id: TrackId,
+        name: impl Into<String>,
+        kind: TrackKind,
+        register_hint: Option<String>,
+        score_file: Option<String>,
+        rack_file: Option<String>,
+    ) -> Result<Self, FormatError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "tracks.name",
+            });
+        }
+        if let Some(ref hint) = register_hint
+            && hint.trim().is_empty()
+        {
+            return Err(FormatError::EmptyField {
+                field: "tracks.register_hint",
+            });
+        }
+        if let Some(ref sf) = score_file {
+            validate_relative_isor_path(sf, "tracks.score_file")?;
+        }
+        if let Some(ref rf) = rack_file {
+            validate_relative_isor_path(rf, "tracks.rack_file")?;
+        }
+        Ok(Self {
+            id,
+            name,
+            kind,
+            register_hint,
+            score_file,
+            rack_file,
+        })
+    }
+}
+
+impl TryFrom<RawTrackTomlDto> for TrackTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawTrackTomlDto) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.id,
+            raw.name,
+            raw.kind,
+            raw.register_hint,
+            raw.score_file,
+            raw.rack_file,
+        )
+    }
+}
+
+fn default_ppq() -> u32 {
+    DEFAULT_PPQ
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawSessionTomlDto {
+    schema_version: u32,
+    title: String,
+    bpm: f64,
+    time_signature: [u8; 2],
+    #[serde(default = "default_ppq")]
+    ppq: u32,
+    key_signature: KeySignatureTomlDto,
+    #[serde(default)]
+    sections: Vec<SectionTomlDto>,
+    #[serde(default)]
+    chords: ChordTrackTomlDto,
+    #[serde(default)]
+    tracks: Vec<TrackTomlDto>,
+}
+
+/// Validated wire DTO for `<name>.isor/session.toml` (`@producer` domain).
+///
+/// Field declaration order places scalar headers before TOML tables and array-of-tables
+/// so `toml::to_string` / `toml::to_string_pretty` always serializes deterministically.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawSessionTomlDto")]
+pub struct SessionTomlDto {
+    pub schema_version: u32,
+    pub title: String,
+    pub bpm: f64,
+    pub time_signature: [u8; 2],
+    pub ppq: u32,
+    pub key_signature: KeySignatureTomlDto,
+    pub chords: ChordTrackTomlDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<SectionTomlDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<TrackTomlDto>,
+}
+
+impl SessionTomlDto {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        title: impl Into<String>,
+        bpm: f64,
+        time_signature: TimeSignature,
+        ppq: u32,
+        key_signature: KeySignatureTomlDto,
+        sections: Vec<SectionTomlDto>,
+        chords: ChordTrackTomlDto,
+        tracks: Vec<TrackTomlDto>,
+    ) -> Result<Self, FormatError> {
+        let mut dto = Self {
+            schema_version: ISOR_SCHEMA_VERSION,
+            title: title.into(),
+            bpm,
+            time_signature: [time_signature.numerator(), time_signature.denominator()],
+            ppq,
+            key_signature,
+            chords,
+            sections,
+            tracks,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+
+    pub fn parsed_time_signature(&self) -> Result<TimeSignature, FormatError> {
+        Ok(TimeSignature::new(
+            self.time_signature[0],
+            self.time_signature[1],
+        )?)
+    }
+
+    pub fn parsed_chords(&self) -> Result<Vec<ChordEvent>, FormatError> {
+        let ts = self.parsed_time_signature()?;
+        let ticks_per_beat = ts.ticks_per_beat(self.ppq);
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(self.chords.events.len());
+        for raw in &self.chords.events {
+            let ev = ChordEvent::parse_wire(raw)?;
+            if ev.position.beat > ts.numerator() || ev.position.tick >= ticks_per_beat {
+                return Err(FormatError::Core(CoreError::InvalidBarBeat {
+                    bar: ev.position.bar,
+                    beat: ev.position.beat,
+                    sub_tick: ev.position.tick,
+                    max_beat: ts.numerator(),
+                    ticks_per_beat,
+                }));
+            }
+            if !seen.insert(ev.position) {
+                return Err(FormatError::DuplicateChordPosition(ev.position));
+            }
+            out.push(ev);
+        }
+        out.sort_by_key(|c| c.position);
+        Ok(out)
+    }
+
+    /// Validates all cross-field invariants and normalizes ordering & float precision for `0`-byte-drift TOML output.
+    pub fn validate_and_normalize(&mut self) -> Result<(), FormatError> {
+        if self.schema_version != ISOR_SCHEMA_VERSION {
+            return Err(FormatError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        if self.title.trim().is_empty() {
+            return Err(FormatError::EmptyField { field: "title" });
+        }
+        validate_f64_range("bpm", self.bpm, MIN_BPM, MAX_BPM)?;
+        self.bpm = round_bpm(self.bpm);
+
+        let _ts = self.parsed_time_signature()?;
+        if self.ppq == 0 || self.ppq > MAX_PPQ || !self.ppq.is_multiple_of(8) {
+            return Err(FormatError::Core(CoreError::InvalidPpq(self.ppq)));
+        }
+        let _ = self.key_signature.to_scale()?;
+
+        let mut sec_ids = BTreeSet::new();
+        for sec in &self.sections {
+            SectionTomlDto::new(
+                sec.id.clone(),
+                sec.name.clone(),
+                sec.bar_start,
+                sec.length_bars,
+                sec.color.clone(),
+            )?;
+            if !sec_ids.insert(sec.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "SectionId",
+                    id: sec.id.to_string(),
+                });
+            }
+        }
+        self.sections.sort_by_key(|s| s.bar_start);
+        for pair in self.sections.windows(2) {
+            if pair[0].end_bar_exclusive() > u64::from(pair[1].bar_start) {
+                return Err(FormatError::OverlappingSections {
+                    first: pair[0].id.to_string(),
+                    second: pair[1].id.to_string(),
+                    bar: pair[1].bar_start,
+                });
+            }
+        }
+
+        let parsed_chords = self.parsed_chords()?;
+        self.chords.events = parsed_chords.iter().map(ChordEvent::to_wire_string).collect();
+
+        let mut trk_ids = BTreeSet::new();
+        for trk in &self.tracks {
+            TrackTomlDto::new(
+                trk.id.clone(),
+                trk.name.clone(),
+                trk.kind,
+                trk.register_hint.clone(),
+                trk.score_file.clone(),
+                trk.rack_file.clone(),
+            )?;
+            if !trk_ids.insert(trk.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "TrackId",
+                    id: trk.id.to_string(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for SessionTomlDto {
+    fn default() -> Self {
+        Self {
+            schema_version: ISOR_SCHEMA_VERSION,
+            title: "Untitled Session".to_owned(),
+            bpm: DEFAULT_BPM,
+            time_signature: [4, 4],
+            ppq: DEFAULT_PPQ,
+            key_signature: KeySignatureTomlDto::default(),
+            chords: ChordTrackTomlDto::default(),
+            sections: Vec::new(),
+            tracks: Vec::new(),
+        }
+    }
+}
+
+impl TryFrom<RawSessionTomlDto> for SessionTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawSessionTomlDto) -> Result<Self, Self::Error> {
+        let mut dto = Self {
+            schema_version: raw.schema_version,
+            title: raw.title,
+            bpm: raw.bpm,
+            time_signature: raw.time_signature,
+            ppq: raw.ppq,
+            key_signature: raw.key_signature,
+            chords: raw.chords,
+            sections: raw.sections,
+            tracks: raw.tracks,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `mixer.toml` DTOs (`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md` §2.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, Deserialize)]
+struct RawMasterBusTomlDto {
+    gain_db: f32,
+    limiter_ceiling_dbtp: f32,
+}
+
+/// `[master]` table in `mixer.toml`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMasterBusTomlDto")]
+pub struct MasterBusTomlDto {
+    pub gain_db: f32,
+    pub limiter_ceiling_dbtp: f32,
+}
+
+impl MasterBusTomlDto {
+    pub fn new(gain_db: f32, limiter_ceiling_dbtp: f32) -> Result<Self, FormatError> {
+        validate_f32_range("master.gain_db", gain_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
+        validate_f32_range(
+            "master.limiter_ceiling_dbtp",
+            limiter_ceiling_dbtp,
+            MIN_CEILING_DBTP,
+            MAX_CEILING_DBTP,
+        )?;
+        Ok(Self {
+            gain_db: round_db_f32(gain_db),
+            limiter_ceiling_dbtp: round_db_f32(limiter_ceiling_dbtp),
+        })
+    }
+
+    #[must_use]
+    pub const fn to_snapshot(self) -> MasterBusSnapshot {
+        MasterBusSnapshot {
+            gain_db: self.gain_db,
+            limiter_ceiling_dbtp: self.limiter_ceiling_dbtp,
+        }
+    }
+
+    pub fn from_snapshot(snap: MasterBusSnapshot) -> Result<Self, FormatError> {
+        Self::new(snap.gain_db, snap.limiter_ceiling_dbtp)
+    }
+}
+
+impl Default for MasterBusTomlDto {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            limiter_ceiling_dbtp: -1.0,
+        }
+    }
+}
+
+impl TryFrom<RawMasterBusTomlDto> for MasterBusTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMasterBusTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.gain_db, raw.limiter_ceiling_dbtp)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawSidechainSourceTomlDto {
+    track_id: TrackId,
+    amount_db: f32,
+    release_ms: f32,
+}
+
+/// Inline `sidechain_source = { track_id = "...", amount_db = ..., release_ms = ... }` in `mixer.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawSidechainSourceTomlDto")]
+pub struct SidechainSourceTomlDto {
+    pub track_id: TrackId,
+    pub amount_db: f32,
+    pub release_ms: f32,
+}
+
+impl SidechainSourceTomlDto {
+    pub fn new(track_id: TrackId, amount_db: f32, release_ms: f32) -> Result<Self, FormatError> {
+        validate_f32_range(
+            "sidechain_source.amount_db",
+            amount_db,
+            MIN_SIDECHAIN_DB,
+            MAX_SIDECHAIN_DB,
+        )?;
+        validate_f32_range(
+            "sidechain_source.release_ms",
+            release_ms,
+            MIN_RELEASE_MS,
+            MAX_RELEASE_MS,
+        )?;
+        Ok(Self {
+            track_id,
+            amount_db: round_db_f32(amount_db),
+            release_ms: round_db_f32(release_ms),
+        })
+    }
+
+    #[must_use]
+    pub fn to_route(&self) -> SidechainRoute {
+        SidechainRoute {
+            source_track_id: self.track_id.clone(),
+            amount_db: self.amount_db,
+            release_ms: self.release_ms,
+        }
+    }
+
+    pub fn from_route(route: &SidechainRoute) -> Result<Self, FormatError> {
+        Self::new(
+            route.source_track_id.clone(),
+            route.amount_db,
+            route.release_ms,
+        )
+    }
+}
+
+impl TryFrom<RawSidechainSourceTomlDto> for SidechainSourceTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawSidechainSourceTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.track_id, raw.amount_db, raw.release_ms)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawMixerStripTomlDto {
+    track_id: TrackId,
+    gain_db: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    #[serde(default)]
+    hpf_hz: Option<f32>,
+    #[serde(default)]
+    sidechain_source: Option<SidechainSourceTomlDto>,
+}
+
+/// `[[strips]]` entry in `mixer.toml`.
+///
+/// Note: `sidechain_source` is placed last so scalar fields always precede nested tables in TOML output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMixerStripTomlDto")]
+pub struct MixerStripTomlDto {
+    pub track_id: TrackId,
+    pub gain_db: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hpf_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain_source: Option<SidechainSourceTomlDto>,
+}
+
+impl MixerStripTomlDto {
+    pub fn new(
+        track_id: TrackId,
+        gain_db: f32,
+        pan: f32,
+        mute: bool,
+        solo: bool,
+        hpf_hz: Option<f32>,
+        sidechain_source: Option<SidechainSourceTomlDto>,
+    ) -> Result<Self, FormatError> {
+        validate_f32_range("strips.gain_db", gain_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
+        validate_f32_range("strips.pan", pan, -1.0, 1.0)?;
+        let normalized_hpf = match hpf_hz {
+            Some(hz) => {
+                validate_f32_range("strips.hpf_hz", hz, MIN_HPF_HZ, MAX_HPF_HZ)?;
+                Some(round_db_f32(hz))
+            }
+            None => None,
+        };
+        if let Some(ref sc) = sidechain_source
+            && sc.track_id == track_id
+        {
+            return Err(FormatError::SelfSidechain(track_id.to_string()));
+        }
+        Ok(Self {
+            track_id,
+            gain_db: round_db_f32(gain_db),
+            pan: round_db_f32(pan),
+            mute,
+            solo,
+            hpf_hz: normalized_hpf,
+            sidechain_source,
+        })
+    }
+}
+
+impl TryFrom<RawMixerStripTomlDto> for MixerStripTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMixerStripTomlDto) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.track_id,
+            raw.gain_db,
+            raw.pan,
+            raw.mute,
+            raw.solo,
+            raw.hpf_hz,
+            raw.sidechain_source,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawMixerTomlDto {
+    schema_version: u32,
+    #[serde(default)]
+    master: MasterBusTomlDto,
+    #[serde(default)]
+    strips: Vec<MixerStripTomlDto>,
+}
+
+/// Validated wire DTO for `<name>.isor/mixer.toml` (`@mixer` domain).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMixerTomlDto")]
+pub struct MixerTomlDto {
+    pub schema_version: u32,
+    pub master: MasterBusTomlDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strips: Vec<MixerStripTomlDto>,
+}
+
+impl MixerTomlDto {
+    pub fn new(master: MasterBusTomlDto, strips: Vec<MixerStripTomlDto>) -> Result<Self, FormatError> {
+        let mut dto = Self {
+            schema_version: ISOR_SCHEMA_VERSION,
+            master,
+            strips,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+
+    pub fn validate_and_normalize(&mut self) -> Result<(), FormatError> {
+        if self.schema_version != ISOR_SCHEMA_VERSION {
+            return Err(FormatError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        self.master = MasterBusTomlDto::new(self.master.gain_db, self.master.limiter_ceiling_dbtp)?;
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(self.strips.len());
+        for s in &self.strips {
+            if !seen.insert(s.track_id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "MixerStrip.track_id",
+                    id: s.track_id.to_string(),
+                });
+            }
+            normalized.push(MixerStripTomlDto::new(
+                s.track_id.clone(),
+                s.gain_db,
+                s.pan,
+                s.mute,
+                s.solo,
+                s.hpf_hz,
+                s.sidechain_source.clone(),
+            )?);
+        }
+        self.strips = normalized;
+        Ok(())
+    }
+}
+
+impl Default for MixerTomlDto {
+    fn default() -> Self {
+        Self {
+            schema_version: ISOR_SCHEMA_VERSION,
+            master: MasterBusTomlDto::default(),
+            strips: Vec::new(),
+        }
+    }
+}
+
+impl TryFrom<RawMixerTomlDto> for MixerTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMixerTomlDto) -> Result<Self, Self::Error> {
+        let mut dto = Self {
+            schema_version: raw.schema_version,
+            master: raw.master,
+            strips: raw.strips,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `racks/<track_id>.rack.toml` DTOs (`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md` §2.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstrumentTomlDto {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxDeviceTomlDto {
+    pub id: DeviceId,
+    pub kind: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MacroTargetTomlDto {
+    pub device: String,
+    pub param: String,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MacroSlotTomlDto {
+    pub slot: u8,
+    pub label: String,
+    pub value: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<MacroTargetTomlDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawRackTomlDto {
+    schema_version: u32,
+    track_id: TrackId,
+    instrument: InstrumentTomlDto,
+    #[serde(default)]
+    fx_chain: Vec<FxDeviceTomlDto>,
+    #[serde(default)]
+    macros: Vec<MacroSlotTomlDto>,
+}
+
+/// Validated wire DTO for `<name>.isor/racks/<track_id>.rack.toml` (`@sound` domain).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawRackTomlDto")]
+pub struct RackTomlDto {
+    pub schema_version: u32,
+    pub track_id: TrackId,
+    pub instrument: InstrumentTomlDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_chain: Vec<FxDeviceTomlDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<MacroSlotTomlDto>,
+}
+
+impl RackTomlDto {
+    pub fn validate_and_normalize(&mut self) -> Result<(), FormatError> {
+        if self.schema_version != ISOR_SCHEMA_VERSION {
+            return Err(FormatError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        if self.instrument.kind.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "instrument.kind",
+            });
+        }
+        for val in self.instrument.params.values_mut() {
+            validate_f64_range("instrument.params", *val, -1_000_000.0, 1_000_000.0)?;
+            *val = round_norm_f64(*val);
+        }
+        let mut fx_ids = BTreeSet::new();
+        for fx in &mut self.fx_chain {
+            if fx.kind.trim().is_empty() {
+                return Err(FormatError::EmptyField {
+                    field: "fx_chain.kind",
+                });
+            }
+            if !fx_ids.insert(fx.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "DeviceId",
+                    id: fx.id.to_string(),
+                });
+            }
+            for val in fx.params.values_mut() {
+                validate_f64_range("fx_chain.params", *val, -1_000_000.0, 1_000_000.0)?;
+                *val = round_norm_f64(*val);
+            }
+        }
+        let mut slots = BTreeSet::new();
+        for mac in &mut self.macros {
+            if mac.slot == 0 || mac.slot > MAX_MACRO_SLOTS || !slots.insert(mac.slot) {
+                return Err(FormatError::InvalidMacroSlot(mac.slot));
+            }
+            if mac.label.trim().is_empty() {
+                return Err(FormatError::EmptyField {
+                    field: "macros.label",
+                });
+            }
+            validate_f64_range("macros.value", mac.value, 0.0, 1.0)?;
+            mac.value = round_norm_f64(mac.value);
+            for target in &mut mac.targets {
+                if target.device.trim().is_empty() || target.param.trim().is_empty() {
+                    return Err(FormatError::EmptyField {
+                        field: "macros.targets",
+                    });
+                }
+                validate_f64_range("macros.targets.min", target.min, -1_000_000.0, 1_000_000.0)?;
+                validate_f64_range("macros.targets.max", target.max, -1_000_000.0, 1_000_000.0)?;
+                target.min = round_norm_f64(target.min);
+                target.max = round_norm_f64(target.max);
+            }
+        }
+        self.macros.sort_by_key(|m| m.slot);
+        Ok(())
+    }
+}
+
+impl TryFrom<RawRackTomlDto> for RackTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawRackTomlDto) -> Result<Self, Self::Error> {
+        let mut dto = Self {
+            schema_version: raw.schema_version,
+            track_id: raw.track_id,
+            instrument: raw.instrument,
+            fx_chain: raw.fx_chain,
+            macros: raw.macros,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+}

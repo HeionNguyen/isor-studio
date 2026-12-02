@@ -1,7 +1,8 @@
-//! Shared immutable UI/Backend wire snapshots, bounded command/event protocols,
-//! lock-free telemetry traits, and `MockStudioBackend` for headless verification.
+//! Shared immutable UI/Backend wire snapshots, `.isor/` TOML DTOs, bounded command/event
+//! protocols, lock-free telemetry traits, and `MockStudioBackend` for headless verification.
 
 pub mod commands;
+pub mod format;
 pub mod mock;
 pub mod snapshot;
 pub mod telemetry;
@@ -9,13 +10,22 @@ pub mod telemetry;
 use std::sync::Arc;
 
 pub use commands::{
-    BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, ProjectCommand,
-    ProtocolError, TurnId,
+    BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
+};
+pub use format::{
+    ASSETS_DIR, CACHE_DIR, ChordTrackTomlDto, FormatError, FxDeviceTomlDto, ISOR_SCHEMA_VERSION,
+    InstrumentTomlDto, KeySignatureTomlDto, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ,
+    MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ,
+    MIN_RELEASE_MS, MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto, MacroTargetTomlDto,
+    MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto, SCORES_DIR,
+    SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto, TrackTomlDto,
+    round_bpm, round_db_f32, round_norm_f32, round_norm_f64, validate_relative_isor_path,
 };
 pub use mock::{MOCK_MAX_TRACK_METERS, MockStudioBackend, MockTelemetry};
 pub use snapshot::{
-    AbSlot, ChordEvent, LoopRange, MusicalDiffSummary, SessionViewSnapshot, SongSection,
-    TrackKind, TrackSnapshot, TransportMeta,
+    AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
+    SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
 };
 pub use telemetry::{RealtimeTelemetryReader, StereoPeakRms};
 
