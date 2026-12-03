@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use isor_protocol::{
     BackendEvent, CrewChatRequest, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
-    StudioBackendHandle, TurnId,
+    StudioBackendHandle, TurnId, async_channel,
 };
 
 /// Bounded FIFO queue capacity for background command/chat dispatch.

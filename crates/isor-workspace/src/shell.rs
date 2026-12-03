@@ -4,13 +4,13 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, CursorStyle, Element, ElementId, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    Pixels, SharedString, Style, StyleRefinement, Styled, Task, Window, div, fill, point, px,
-    size,
+    Pixels, SharedString, Style, StyleRefinement, Styled, Subscription, Task, Window, div, fill,
+    point, px, size,
 };
 use isor_core::{PitchClass, SamplePos, Scale, TrackId};
 use isor_protocol::{
     AbSlot, BackendEvent, CrewChatRequest, CrewRole, ProjectCommand, RealtimeTelemetryReader,
-    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot,
+    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot, async_channel,
 };
 use isor_ui_kit::{
     Fader, FaderChangeEvent, NormalizedValue, PeakMeter, RotaryKnob, StudioButton,
@@ -52,20 +52,19 @@ impl TimelinePlayheadOverlay {
         ppq: u32,
         pixels_per_bar: f32,
     ) -> Self {
-        let mut style = StyleRefinement::default();
-        style.position = Some(gpui::Position::Absolute);
-        style.inset.top = Some(px(0.0).into());
-        style.inset.bottom = Some(px(0.0).into());
-        style.inset.left = Some(px(0.0).into());
-        style.inset.right = Some(px(0.0).into());
         Self {
             telemetry,
             bpm,
             ticks_per_bar: ticks_per_bar.max(1),
             ppq: ppq.max(8),
             pixels_per_bar,
-            style,
+            style: StyleRefinement::default(),
         }
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right_0()
     }
 }
 
@@ -173,6 +172,7 @@ pub struct IsorWorkspace {
     last_error: Option<String>,
     workspace_focus: FocusHandle,
     chat_input_focus: FocusHandle,
+    _focus_subscriptions: [Subscription; 2],
     _dispatch_task: Task<()>,
     _event_task: Task<()>,
 }
@@ -258,6 +258,12 @@ impl IsorWorkspace {
 
         let workspace_focus = cx.focus_handle();
         let chat_input_focus = cx.focus_handle();
+        let on_chat_focus = cx.on_focus(&chat_input_focus, window, |_, _, cx| {
+            cx.notify();
+        });
+        let on_chat_blur = cx.on_blur(&chat_input_focus, window, |_, _, cx| {
+            cx.notify();
+        });
         workspace_focus.focus(window);
 
         let selected_track_id = initial_snapshot.tracks.first().map(|t| t.id.clone());
@@ -275,6 +281,7 @@ impl IsorWorkspace {
             last_error: None,
             workspace_focus,
             chat_input_focus,
+            _focus_subscriptions: [on_chat_focus, on_chat_blur],
             _dispatch_task: dispatch_task,
             _event_task: event_task,
         }
@@ -860,12 +867,11 @@ impl IsorWorkspace {
     ) -> AnyElement {
         let total_bars = compute_timeline_bar_span(&self.snapshot);
         let px_per_bar = self.layout.pixels_per_bar;
-        let ticks_per_bar = u64::from(
-            self.snapshot
-                .transport
-                .time_signature
-                .ticks_per_bar(self.snapshot.transport.ppq),
-        );
+        let ticks_per_bar = self
+            .snapshot
+            .transport
+            .time_signature
+            .ticks_per_bar(self.snapshot.transport.ppq);
 
         let section_blocks: Vec<_> = if self.snapshot.sections.is_empty() {
             vec![
@@ -1935,11 +1941,16 @@ impl Focusable for IsorWorkspace {
 impl Render for IsorWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = StudioTheme::global_or_default(cx);
-        let root_context = if self.snapshot.has_pending_preview {
-            format!("{KEY_CONTEXT_WORKSPACE} {KEY_CONTEXT_PENDING_PREVIEW}")
-        } else {
-            KEY_CONTEXT_WORKSPACE.to_owned()
-        };
+        let chat_focused = self.chat_input_focus.is_focused(window);
+        let mut root_context = String::from(KEY_CONTEXT_WORKSPACE);
+        if self.snapshot.has_pending_preview {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_PENDING_PREVIEW);
+        }
+        if chat_focused {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_CHAT_INPUT);
+        }
 
         let top_bar = self.render_zone1_top_bar(&theme, cx);
         let timeline = self.render_zone2_timeline(&theme, cx);
