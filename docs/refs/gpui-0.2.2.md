@@ -165,3 +165,14 @@ pub trait Element: 'static + IntoElement {
   }
   ```
   *(Note: Never call `entity.as_mut(cx)` on `TestAppContext` — it panics by design; always use `entity.update(cx, ...)` or `entity.read_with(cx, ...)`).*
+
+---
+
+## 6. Discovered Quirks & Production Patterns
+
+- **Negated `KeyBinding` Context Predicates Across Focus Ancestors (`Slice 01`):**
+  In `gpui = "0.2.2"`, a `KeyBinding` predicate such as `"IsorWorkspace && !ChatInput"` is evaluated per depth up the focus stack. Even when a child input carries `.key_context("ChatInput")`, an outer ancestor carrying only `.key_context("IsorWorkspace")` still satisfies `"IsorWorkspace && !ChatInput"` and consumes keys like `Space` or `Esc` before the child's `on_key_down` runs.
+  - **Verified Pattern:** Subscribe to `cx.on_focus(&input_focus, window, |_, _, cx| cx.notify())` and `cx.on_blur(&input_focus, window, |_, _, cx| cx.notify())` (storing both `Subscription` handles on the view), and include `"ChatInput"` in the root workspace `.key_context(...)` string whenever `input_focus.is_focused(window)` is `true`.
+
+- **Monotonic `RevisionId` Guard on `StudioBackendHandle::subscribe_events()` (`Slice 01`):**
+  `subscribe_events()` immediately enqueues the current `BackendEvent::SnapshotUpdated` on subscription while bounded channels use `async_channel::Sender::force_send` to retain the newest resting snapshot under burst load. GPUI view event loops (`apply_backend_event`) MUST guard `if next.revision_id < self.snapshot.revision_id { return; }` before replacing `self.snapshot` so an initial queued snapshot never regresses a newer state already installed on the view.

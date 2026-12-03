@@ -50,4 +50,17 @@ fi
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
-echo "PASS [repo-gate]: DAG boundaries + RT audio invariants clean."
+echo "[repo-gate] 3. Checking SnapshotUpdated ring-buffer delivery invariant (no try_send tail-drop)..."
+CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+if [[ "$CUR_BRANCH" == *-ui ]]; then
+  SYNC_SCAN_PATHS=(crates/isor-core/src crates/isor-protocol/src crates/isor-ui-kit/src crates/isor-timeline-ui/src crates/isor-mixer-ui/src crates/isor-chat-ui/src crates/isor-workspace/src)
+else
+  SYNC_SCAN_PATHS=(crates/*/src)
+fi
+TAIL_DROP="$(grep -rnE 'try_send\([^)]*(SnapshotUpdated|event)' "${SYNC_SCAN_PATHS[@]}" 2>/dev/null || true)"
+if [[ -n "$TAIL_DROP" ]]; then
+  echo "FAIL [DAW-SYNC]: Do not tail-drop BackendEvent/SnapshotUpdated with try_send; use async_channel::Sender::force_send inside state lock:"
+  echo "$TAIL_DROP"
+  exit 1
+fi
+echo "PASS [repo-gate]: DAG boundaries + RT audio + SnapshotUpdated delivery invariants clean."

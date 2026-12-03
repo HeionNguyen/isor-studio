@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use isor_core::{BarBeat, RevisionId, SamplePos, SectionId, TrackId};
 use isor_protocol::{
-    AbSlot, BackendEvent, ChordEvent, CrewChatRequest, CrewRole, LoopRange, MixerTomlDto,
-    MockStudioBackend, ProjectCommand, ProtocolError, RackTomlDto, SessionTomlDto,
-    SessionViewSnapshot, SidechainRoute, SongSection, StereoPeakRms, StudioBackendHandle,
-    TrackKind, TurnId,
+    AbSlot, BackendEvent, ChordEvent, ChordTrackTomlDto, CrewChatRequest, CrewRole,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, FxDeviceTomlDto, InstrumentTomlDto, LoopRange,
+    MacroSlotTomlDto, MacroTargetTomlDto, MixerTomlDto, MockStudioBackend, MusicalDiffSummary,
+    ProjectCommand, ProtocolError, RackTomlDto, SessionTomlDto, SessionViewSnapshot,
+    SidechainRoute, SongSection, StereoPeakRms, StudioBackendHandle, TrackKind, TransportMeta,
+    TurnId,
 };
 
 #[test]
@@ -392,4 +394,158 @@ solo = false
 sidechain_source = { track_id = "trk_bass", amount_db = -4.0, release_ms = 100.0 }
 "#;
     assert!(toml::from_str::<MixerTomlDto>(self_sidechain).is_err());
+
+    // Standalone #[serde(try_from)] validation on Rack sub-DTOs, TransportMeta, and MusicalDiffSummary
+    assert!(toml::from_str::<InstrumentTomlDto>(r#"kind = "   ""#).is_err());
+    assert!(
+        toml::from_str::<FxDeviceTomlDto>(
+            r#"
+id = "fx_eq"
+kind = ""
+enabled = true
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MacroTargetTomlDto>(
+            r#"
+device = ""
+param = "cutoff"
+min = 0.0
+max = 1.0
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MacroSlotTomlDto>(
+            r#"
+slot = 0
+label = "Warmth"
+value = 0.5
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MacroSlotTomlDto>(
+            r#"
+slot = 9
+label = "Warmth"
+value = 0.5
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MacroSlotTomlDto>(
+            r#"
+slot = 1
+label = "Warmth"
+value = 1.5
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<TransportMeta>(
+            r#"
+title = "Valid"
+bpm = 120.0
+ppq = 7
+is_playing = false
+[time_signature]
+numerator = 4
+denominator = 4
+[scale]
+root = "C"
+mode = "ionian"
+scale_lock = true
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<TransportMeta>(
+            r#"
+title = "   "
+bpm = 120.0
+ppq = 960
+is_playing = false
+[time_signature]
+numerator = 4
+denominator = 4
+[scale]
+root = "C"
+mode = "ionian"
+scale_lock = true
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MusicalDiffSummary>(
+            r#"
+base_revision = 0
+preview_revision = 1
+summary = "   "
+clipped_samples = 0
+"#
+        )
+        .is_err()
+    );
+    assert!(toml::from_str::<ChordTrackTomlDto>(r#"events = ["0.1: Cmaj7"]"#).is_err());
+}
+
+#[test]
+fn mock_force_send_retains_latest_snapshot_and_blocks_undo_during_preview()
+-> Result<(), ProtocolError> {
+    let backend = MockStudioBackend::default();
+    let rx = backend.subscribe_events();
+
+    // 1. Burst > DEFAULT_EVENT_CHANNEL_CAPACITY commands without draining `rx`:
+    // `force_send` must evict stale snapshots and retain the final revision!
+    let burst_count = DEFAULT_EVENT_CHANNEL_CAPACITY + 40;
+    for step in 0..burst_count {
+        backend.send_command(ProjectCommand::SetBpm(80.0 + (step as f64) * 0.5))?;
+    }
+
+    let mut last_snapshot = None;
+    while let Ok(evt) = rx.try_recv() {
+        if let BackendEvent::SnapshotUpdated(snap) = evt {
+            last_snapshot = Some(snap);
+        }
+    }
+    let drained_final = last_snapshot.ok_or_else(|| {
+        ProtocolError::InvalidCommand("expected at least one drained snapshot".to_owned())
+    })?;
+    assert_eq!(drained_final.revision_id, backend.snapshot().revision_id);
+    assert_eq!(drained_final.transport.bpm, backend.snapshot().transport.bpm);
+
+    // 2. While `has_pending_preview` is true, `can_undo` and `can_redo` are false,
+    // and `Undo` / `Redo` commands are rejected without mutating `OriginalA` or `PreviewB`.
+    let pre_preview_bpm = backend.snapshot().transport.bpm;
+    assert!(backend.snapshot().can_undo);
+
+    backend.send_command(ProjectCommand::BeginPreview {
+        summary: "Test preview isolation".to_owned(),
+    })?;
+    backend.send_command(ProjectCommand::SetBpm(140.0))?;
+
+    let preview_snap = backend.snapshot();
+    assert!(preview_snap.has_pending_preview);
+    assert!(!preview_snap.can_undo);
+    assert!(!preview_snap.can_redo);
+    assert!(backend.send_command(ProjectCommand::Undo).is_err());
+    assert!(backend.send_command(ProjectCommand::Redo).is_err());
+
+    // Revert restores exact pre-preview OriginalA BPM and re-exposes `can_undo`.
+    backend.send_command(ProjectCommand::RevertPreview)?;
+    let reverted = backend.snapshot();
+    assert!(!reverted.has_pending_preview);
+    assert_eq!(reverted.transport.bpm, pre_preview_bpm);
+    assert!(reverted.can_undo);
+
+    Ok(())
 }
