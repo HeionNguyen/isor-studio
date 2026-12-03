@@ -13,7 +13,7 @@ use crate::theme::StudioTheme;
 /// Normalized fader position corresponding to `0.0 dB` unity gain (`75%` travel).
 pub const UNITY_GAIN_NORMALIZED: f32 = 0.75;
 
-/// Validated decibel gain value within `[MIN_GAIN_DB, MAX_GAIN_DB]` (`-96.0..=+12.0 dB`).
+/// Validated decibel gain value within `[MIN_GAIN_DB, MAX_GAIN_DB]` (`-96.0..=+24.0 dB`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct FaderDb(f32);
@@ -74,7 +74,7 @@ impl From<FaderDb> for f32 {
     }
 }
 
-/// Converts studio gain (`-96.0..=+12.0 dB`) to perceptual normalized travel (`0.0..=1.0`, unity at `0.75`).
+/// Converts studio gain (`-96.0..=+24.0 dB`) to perceptual normalized travel (`0.0..=1.0`, unity at `0.75`).
 #[must_use]
 pub fn db_to_normalized(gain_db: f32) -> NormalizedValue {
     if !gain_db.is_finite() {
@@ -89,7 +89,7 @@ pub fn db_to_normalized(gain_db: f32) -> NormalizedValue {
     NormalizedValue::clamped(raw)
 }
 
-/// Converts normalized travel (`0.0..=1.0`) back to studio gain (`-96.0..=+12.0 dB`).
+/// Converts normalized travel (`0.0..=1.0`) back to studio gain (`-96.0..=+24.0 dB`).
 #[must_use]
 pub fn normalized_to_db(norm: NormalizedValue) -> f32 {
     let t = norm.get();
@@ -130,7 +130,7 @@ pub struct FaderChangeEvent {
 
 type FaderDbCallback = Box<dyn Fn(&FaderChangeEvent, &mut Window, &mut App) + 'static>;
 
-/// Studio channel/master fader supporting both decibel (`-96..+12 dB`) and normalized (`0.0..=1.0`) views.
+/// Studio channel/master fader supporting both decibel (`-96..+24 dB`) and normalized (`0.0..=1.0`) views.
 #[derive(IntoElement)]
 pub struct Fader {
     id: ElementId,
