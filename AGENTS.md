@@ -42,7 +42,7 @@ Applies to all `<ui-crates>`:
 ## 4. Production Rust, Concurrency & ACP Harness Invariants
 
 1. **Zero Panics in Production Code:** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and `dbg!()` are strictly forbidden in non-test `*.rs` files (enforced automatically by `review-pack.sh`). Return typed `thiserror` / protocol `Result` errors.
-2. **Async Lock Hygiene & Bounded Queues:** Never hold synchronous `Mutex`/`RwLock` guards across `.await` points. All inter-task channels (`tokio::sync::mpsc`, `async_channel`, `rtrb`) MUST have explicit capacity bounds and clean cancellation/shutdown handling.
+2. **Async Lock Hygiene & Bounded Queues:** Never hold synchronous `Mutex`/`RwLock` guards across `.await` points. All inter-task channels (`tokio::sync::mpsc`, `async_channel`, `rtrb`) MUST have explicit capacity bounds and clean cancellation/shutdown handling. State-snapshot channels (`BackendEvent::SnapshotUpdated`) MUST broadcast inside the state-mutating critical section via `async_channel::Sender::force_send` (evicting the oldest stale snapshot on overflow, never tail-dropping the newest revision via `try_send`), and UI consumers MUST ignore snapshots with `revision_id < current.revision_id`. While `has_pending_preview` is `true`, `base_state` `Undo`/`Redo` MUST be disabled (`can_undo = false`, `can_redo = false`) and rejected until `AcceptPreview` or `RevertPreview` completes.
 3. **ACP Subprocess Lifecycle (`crates/isor-harness`):**
    - MVP supports external **ACP CLI Harnesses only** (`antigravity-cli` / `agy acp`, `codex`, `claude-code`) behind the extensible `AgentProvider` trait.
    - Launch ACP sessions with `mcpServers` restricted strictly to the embedded `isor-mcp` server.

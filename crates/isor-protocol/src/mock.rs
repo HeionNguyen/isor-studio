@@ -195,12 +195,13 @@ impl MockInner {
                 clipped_samples: 0,
             })
         });
+        let has_pending_preview = self.preview_doc.is_some();
         SessionViewSnapshot {
             revision_id: self.revision_id,
             active_ab_slot: self.active_ab_slot,
-            has_pending_preview: self.preview_doc.is_some(),
-            can_undo: !self.undo_stack.is_empty(),
-            can_redo: !self.redo_stack.is_empty(),
+            has_pending_preview,
+            can_undo: !has_pending_preview && !self.undo_stack.is_empty(),
+            can_redo: !has_pending_preview && !self.redo_stack.is_empty(),
             transport: TransportMeta {
                 title: Arc::clone(&doc.title),
                 bpm: doc.bpm,
@@ -355,12 +356,9 @@ impl MockStudioBackend {
     }
 
     fn broadcast(inner: &mut MockInner, event: BackendEvent) {
-        inner.subscribers.retain(|tx| {
-            !matches!(
-                tx.try_send(event.clone()),
-                Err(async_channel::TrySendError::Closed(_))
-            )
-        });
+        inner
+            .subscribers
+            .retain(|tx| tx.force_send(event.clone()).is_ok());
     }
 }
 
@@ -822,6 +820,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.active_ab_slot = AbSlot::OriginalA;
             }
             ProjectCommand::Undo => {
+                if guard.preview_doc.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Undo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
                 if let Some(prev) = guard.undo_stack.pop_back() {
                     let current = guard.base_doc.clone();
                     guard.redo_stack.push(current);
@@ -829,6 +833,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 }
             }
             ProjectCommand::Redo => {
+                if guard.preview_doc.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Redo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
                 if let Some(next) = guard.redo_stack.pop() {
                     if guard.undo_stack.len() >= DEFAULT_MAX_UNDO_DEPTH {
                         let _ = guard.undo_stack.pop_front();
@@ -871,7 +881,7 @@ impl StudioBackendHandle for MockStudioBackend {
     fn subscribe_events(&self) -> async_channel::Receiver<BackendEvent> {
         let mut guard = lock_unpoisoned(&self.inner);
         let (tx, rx) = async_channel::bounded(guard.event_capacity);
-        let _ = tx.try_send(BackendEvent::SnapshotUpdated(guard.build_snapshot()));
+        let _ = tx.force_send(BackendEvent::SnapshotUpdated(guard.build_snapshot()));
         guard.subscribers.push(tx);
         rx
     }
