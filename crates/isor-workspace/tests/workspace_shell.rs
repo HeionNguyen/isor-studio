@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
-use isor_core::{BarBeat, PitchClass, Scale, ScaleMode, SectionId, TimeSignature, TrackId};
+use isor_core::{BarBeat, PitchClass, RevisionId, Scale, ScaleMode, SectionId, TimeSignature, TrackId};
 use isor_protocol::{
-    AbSlot, ChordEvent, CrewRole, LoopRange, MockStudioBackend, ProjectCommand,
-    SessionViewSnapshot, SongSection, StudioBackendHandle, TrackKind, TrackSnapshot,
+    AbSlot, ChordEvent, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, LoopRange, MockStudioBackend,
+    ProjectCommand, SessionViewSnapshot, SongSection, StudioBackendHandle, TrackKind,
+    TrackSnapshot,
 };
 use isor_workspace::{
     BOTTOM_DRAWER_HEIGHT_PX, CREW_DOCK_WIDTH_PX, ChatEntry, InspectorTab, IsorWorkspace,
@@ -421,4 +422,173 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
     vcx.run_until_parked();
     assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
     assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+}
+
+#[gpui::test]
+fn burst_commands_retain_latest_revision_and_ignore_stale_snapshots(cx: &mut TestAppContext) {
+    let snap = demo_populated_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx.add_window_view(
+        |window, cx| IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx),
+    );
+    vcx.run_until_parked();
+
+    // Dispatch > DEFAULT_EVENT_CHANNEL_CAPACITY (100 > 64) rapid commands before draining GPUI events.
+    let burst_count = DEFAULT_EVENT_CHANNEL_CAPACITY + 36;
+    assert!(burst_count > DEFAULT_EVENT_CHANNEL_CAPACITY);
+    for step in 1..=burst_count {
+        let target_bpm = 100.0 + (step as f64) * 0.5;
+        backend
+            .send_command(ProjectCommand::SetBpm(target_bpm))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    vcx.run_until_parked();
+
+    let latest_backend_snap = backend.snapshot();
+    assert_eq!(
+        latest_backend_snap.revision_id,
+        RevisionId::new(burst_count as u64)
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().revision_id),
+        latest_backend_snap.revision_id,
+        "workspace must converge to the final backend revision_id after a burst exceeding channel capacity"
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        150.0
+    );
+
+    // Push a stale lower-revision_id snapshot and verify the monotonic guard ignores it.
+    let mut stale_snap = demo_populated_snapshot();
+    stale_snap.revision_id = RevisionId::new(12);
+    stale_snap.transport.bpm = 88.0;
+    stale_snap.transport.title = Arc::from("Stale Regression");
+    backend.push_snapshot(stale_snap);
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().revision_id),
+        latest_backend_snap.revision_id,
+        "workspace must ignore out-of-order SnapshotUpdated events with lower revision_id"
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        150.0
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.title.to_string()),
+        "Neon Horizon"
+    );
+}
+
+#[gpui::test]
+fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext) {
+    let snap = demo_populated_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx.add_window_view(
+        |window, cx| IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx),
+    );
+    vcx.run_until_parked();
+
+    // Seed both pre-preview undo history (124 -> 130) and redo history (136 undone back to 130).
+    backend
+        .send_command(ProjectCommand::SetBpm(130.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::SetBpm(136.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
+
+    // Fork a Musical Diff preview branch and mutate PreviewB to 148.0 BPM.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Preview 148 BPM lift".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::SetBpm(148.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
+    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::PreviewB);
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 148.0);
+
+    let cmd_count_before = backend.recorded_commands().len();
+
+    // Trigger Cmd+Z, Cmd+Shift+Z, and clicks on Top Bar Undo/Redo buttons while preview is active.
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes("cmd-shift-z");
+    let undo_btn = vcx
+        .debug_bounds("top-undo-btn")
+        .unwrap_or_else(|| panic!("missing top-undo-btn"));
+    let redo_btn = vcx
+        .debug_bounds("top-redo-btn")
+        .unwrap_or_else(|| panic!("missing top-redo-btn"));
+    vcx.simulate_click(undo_btn.center(), Modifiers::none());
+    vcx.simulate_click(redo_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        backend.recorded_commands().len(),
+        cmd_count_before,
+        "Undo and Redo must not be dispatched while has_pending_preview is true"
+    );
+    assert!(view.read_with(vcx, |ws, _| ws.last_error().is_none()));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        148.0,
+        "PreviewB BPM must remain untouched"
+    );
+
+    // Inspect OriginalA before RevertPreview to confirm hidden base state was not mutated.
+    vcx.simulate_keystrokes("alt-tab");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::OriginalA);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        130.0,
+        "OriginalA BPM must remain untouched before RevertPreview"
+    );
+
+    // Trigger Cmd+Z and Cmd+Shift+Z while viewing OriginalA during pending preview as well.
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes("cmd-shift-z");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+
+    // RevertPreview restores OriginalA (130.0 BPM) and re-enables intact pre-preview Undo & Redo stacks.
+    backend
+        .send_command(ProjectCommand::RevertPreview)
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
+
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 124.0);
+
+    vcx.simulate_keystrokes("cmd-shift-z");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+
+    vcx.simulate_keystrokes("cmd-shift-z");
+    vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 136.0);
 }
