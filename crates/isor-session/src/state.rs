@@ -1,20 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use isor_core::{
     BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_PPQ, MIN_BPM,
-    Scale, SectionId, TempoMap, Tick, TimeSignature, TrackId,
+    RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick, TimeSignature, TrackId,
 };
 use isor_protocol::{
-    ChordEvent, ChordTrackTomlDto, FormatError, ISOR_SCHEMA_VERSION, KeySignatureTomlDto,
-    MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB, MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto,
-    MixerStripTomlDto, MixerTomlDto, ProtocolError, SectionTomlDto, SessionTomlDto,
+    AbSlot, ChordEvent, ChordTrackTomlDto, DEFAULT_MAX_UNDO_DEPTH, FormatError,
+    ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB,
+    MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto,
+    MusicalDiffSummary, ProjectCommand, ProtocolError, SectionTomlDto, SessionTomlDto,
     SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind,
-    TrackSnapshot, TrackTomlDto, round_bpm, round_db_f32,
+    TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
+use crate::persistence::{load_isor_folder, save_isor_folder};
 
 /// Structural-sharing per-track state stored in [`SessionState`] and shared `O(1)` with [`SessionViewSnapshot`].
 pub type TrackState = TrackSnapshot;
@@ -632,14 +635,8 @@ impl SessionState {
         f(&mut updated)?;
         updated.validate()?;
 
-        let mut list: Vec<Arc<TrackState>> = Vec::with_capacity(self.tracks.len());
-        for (i, existing) in self.tracks.iter().enumerate() {
-            if i == idx {
-                list.push(Arc::new(updated.clone()));
-            } else {
-                list.push(Arc::clone(existing));
-            }
-        }
+        let mut list: Vec<Arc<TrackState>> = self.tracks.to_vec();
+        list[idx] = Arc::new(updated);
 
         let mut next = self.clone();
         next.tracks = Arc::from(list);
@@ -938,5 +935,487 @@ impl SessionState {
         let mut next = self.clone();
         next.chords = Arc::from(list);
         Ok(next)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Atomic A/B Preview Branch & Bounded Undo/Redo SessionStore
+// ---------------------------------------------------------------------------
+
+/// Non-destructive Musical Diff preview fork (`AbSlot::PreviewB`) anchored to a base revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewBranch {
+    base_revision: RevisionId,
+    preview_revision: RevisionId,
+    summary: Arc<str>,
+    state: SessionState,
+    integrated_lufs: Option<f32>,
+    true_peak_dbtp: Option<f32>,
+    clipped_samples: u64,
+}
+
+impl PreviewBranch {
+    #[must_use]
+    pub fn new(
+        base_revision: RevisionId,
+        preview_revision: RevisionId,
+        summary: impl Into<Arc<str>>,
+        state: SessionState,
+    ) -> Self {
+        let raw = summary.into();
+        let trimmed = raw.trim();
+        let normalized_summary = if trimmed.is_empty() {
+            Arc::from("Studio Crew Preview")
+        } else if trimmed.len() == raw.len() {
+            raw
+        } else {
+            Arc::from(trimmed)
+        };
+        Self {
+            base_revision,
+            preview_revision,
+            summary: normalized_summary,
+            state,
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            clipped_samples: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn base_revision(&self) -> RevisionId {
+        self.base_revision
+    }
+
+    #[must_use]
+    pub const fn preview_revision(&self) -> RevisionId {
+        self.preview_revision
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &Arc<str> {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    #[must_use]
+    pub const fn integrated_lufs(&self) -> Option<f32> {
+        self.integrated_lufs
+    }
+
+    #[must_use]
+    pub const fn true_peak_dbtp(&self) -> Option<f32> {
+        self.true_peak_dbtp
+    }
+
+    #[must_use]
+    pub const fn clipped_samples(&self) -> u64 {
+        self.clipped_samples
+    }
+
+    #[must_use]
+    pub fn to_diff_summary(&self) -> MusicalDiffSummary {
+        MusicalDiffSummary {
+            base_revision: self.base_revision,
+            preview_revision: self.preview_revision,
+            summary: Arc::clone(&self.summary),
+            integrated_lufs: self.integrated_lufs,
+            true_peak_dbtp: self.true_peak_dbtp,
+            clipped_samples: self.clipped_samples,
+        }
+    }
+
+    pub fn set_acoustic_metrics(
+        &mut self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) {
+        self.integrated_lufs = integrated_lufs;
+        self.true_peak_dbtp = true_peak_dbtp;
+        self.clipped_samples = clipped_samples;
+    }
+}
+
+/// Control-plane document store managing [`SessionState`], bounded Undo/Redo history,
+/// and non-destructive [`PreviewBranch`] A/B switching.
+#[derive(Clone, Debug)]
+pub struct SessionStore {
+    revision_id: RevisionId,
+    base_state: SessionState,
+    preview: Option<PreviewBranch>,
+    active_ab_slot: AbSlot,
+    undo_stack: VecDeque<SessionState>,
+    redo_stack: Vec<SessionState>,
+    max_undo_depth: usize,
+    is_playing: bool,
+    loop_range: Option<LoopRange>,
+    playhead_samples: SamplePos,
+    project_path: Option<PathBuf>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new(SessionState::default())
+    }
+}
+
+impl SessionStore {
+    #[must_use]
+    pub fn new(initial_state: SessionState) -> Self {
+        Self::with_max_undo_depth(initial_state, DEFAULT_MAX_UNDO_DEPTH)
+    }
+
+    #[must_use]
+    pub fn with_max_undo_depth(initial_state: SessionState, max_undo_depth: usize) -> Self {
+        let cap = max_undo_depth.max(1);
+        Self {
+            revision_id: RevisionId::INITIAL,
+            base_state: initial_state,
+            preview: None,
+            active_ab_slot: AbSlot::OriginalA,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            max_undo_depth: cap,
+            is_playing: false,
+            loop_range: None,
+            playhead_samples: SamplePos::ZERO,
+            project_path: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn revision_id(&self) -> RevisionId {
+        self.revision_id
+    }
+
+    #[must_use]
+    pub const fn base_state(&self) -> &SessionState {
+        &self.base_state
+    }
+
+    #[must_use]
+    pub const fn preview_branch(&self) -> Option<&PreviewBranch> {
+        self.preview.as_ref()
+    }
+
+    /// Returns the currently viewed/audible [`SessionState`] according to `active_ab_slot`.
+    #[must_use]
+    pub fn active_state(&self) -> &SessionState {
+        if self.active_ab_slot == AbSlot::PreviewB
+            && let Some(ref preview) = self.preview
+        {
+            return &preview.state;
+        }
+        &self.base_state
+    }
+
+    #[must_use]
+    pub const fn active_ab_slot(&self) -> AbSlot {
+        self.active_ab_slot
+    }
+
+    #[must_use]
+    pub const fn has_pending_preview(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    #[must_use]
+    pub const fn max_undo_depth(&self) -> usize {
+        self.max_undo_depth
+    }
+
+    #[must_use]
+    pub const fn is_playing(&self) -> bool {
+        self.is_playing
+    }
+
+    #[must_use]
+    pub const fn loop_range(&self) -> Option<LoopRange> {
+        self.loop_range
+    }
+
+    #[must_use]
+    pub const fn playhead_samples(&self) -> SamplePos {
+        self.playhead_samples
+    }
+
+    #[must_use]
+    pub fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
+    }
+
+    /// Builds an `O(1)` structural-sharing [`SessionViewSnapshot`] for GPUI subscribers.
+    #[must_use]
+    pub fn snapshot(&self) -> SessionViewSnapshot {
+        let state = self.active_state();
+        let pending_diff = self
+            .preview
+            .as_ref()
+            .map(|branch| Arc::new(branch.to_diff_summary()));
+
+        SessionViewSnapshot {
+            revision_id: self.revision_id,
+            active_ab_slot: self.active_ab_slot,
+            has_pending_preview: self.preview.is_some(),
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            transport: TransportMeta {
+                title: Arc::clone(state.title()),
+                bpm: state.bpm(),
+                time_signature: state.time_signature(),
+                ppq: state.ppq(),
+                scale: state.scale(),
+                is_playing: self.is_playing,
+                loop_range: self.loop_range,
+            },
+            master: state.master(),
+            sections: Arc::clone(state.sections()),
+            chords: Arc::clone(state.chords()),
+            tracks: Arc::clone(state.tracks()),
+            pending_diff,
+        }
+    }
+
+    fn push_undo_entry(&mut self, previous_base: SessionState) {
+        if self.undo_stack.len() >= self.max_undo_depth {
+            let _ = self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(previous_base);
+    }
+
+    fn mutate_target_state<F>(&mut self, next_revision: RevisionId, f: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(&SessionState) -> Result<SessionState, ProtocolError>,
+    {
+        if self.active_ab_slot == AbSlot::PreviewB
+            && let Some(ref mut preview) = self.preview
+        {
+            let updated = f(&preview.state)?;
+            preview.state = updated;
+            preview.preview_revision = next_revision;
+            return Ok(());
+        }
+
+        let updated = f(&self.base_state)?;
+        let previous = std::mem::replace(&mut self.base_state, updated);
+        self.push_undo_entry(previous);
+        self.redo_stack.clear();
+        Ok(())
+    }
+
+    /// Installs a freshly loaded `<name>.isor/` [`SessionState`], resetting history, preview, and transport.
+    pub fn install_opened_project(
+        &mut self,
+        path: PathBuf,
+        loaded_state: SessionState,
+    ) -> SessionViewSnapshot {
+        self.base_state = loaded_state;
+        self.preview = None;
+        self.active_ab_slot = AbSlot::OriginalA;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.is_playing = false;
+        self.loop_range = None;
+        self.playhead_samples = SamplePos::ZERO;
+        self.project_path = Some(path);
+        self.revision_id = self.revision_id.next();
+        self.snapshot()
+    }
+
+    /// Records completion of an atomic `<name>.isor/` save and advances `revision_id`.
+    pub fn mark_project_saved(&mut self, path: PathBuf) -> SessionViewSnapshot {
+        self.project_path = Some(path);
+        self.revision_id = self.revision_id.next();
+        self.snapshot()
+    }
+
+    /// Applies any [`ProjectCommand`] variant atomically and returns the updated [`SessionViewSnapshot`].
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_command(&mut self, cmd: ProjectCommand) -> Result<SessionViewSnapshot, ProtocolError> {
+        let next_rev = self.revision_id.next();
+
+        match cmd {
+            ProjectCommand::SetPlaying(playing) => {
+                self.is_playing = playing;
+            }
+            ProjectCommand::Seek(pos) => {
+                self.playhead_samples = pos;
+            }
+            ProjectCommand::SetTitle(title) => {
+                self.mutate_target_state(next_rev, |s| s.with_title(&title))?;
+            }
+            ProjectCommand::SetBpm(bpm) => {
+                self.mutate_target_state(next_rev, |s| s.with_bpm(bpm))?;
+            }
+            ProjectCommand::SetTimeSignature(ts) => {
+                self.mutate_target_state(next_rev, |s| s.with_time_signature(ts))?;
+            }
+            ProjectCommand::SetScale(scale) => {
+                self.mutate_target_state(next_rev, |s| Ok(s.with_scale(scale)))?;
+            }
+            ProjectCommand::SetLoopRange(loop_range) => {
+                if let Some(ref lr) = loop_range {
+                    lr.validate()?;
+                }
+                self.loop_range = loop_range;
+            }
+            ProjectCommand::AddTrack {
+                track_id,
+                name,
+                kind,
+                register_hint,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_added_track(track_id, &name, kind, register_hint.as_deref())
+                })?;
+            }
+            ProjectCommand::RenameTrack { track_id, name } => {
+                self.mutate_target_state(next_rev, |s| s.with_renamed_track(&track_id, &name))?;
+            }
+            ProjectCommand::ReorderTrack {
+                track_id,
+                target_index,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_reordered_track(&track_id, target_index)
+                })?;
+            }
+            ProjectCommand::RemoveTrack { track_id } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_track(&track_id))?;
+            }
+            ProjectCommand::SetTrackMute { track_id, mute } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_mute(&track_id, mute))?;
+            }
+            ProjectCommand::SetTrackSolo { track_id, solo } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_solo(&track_id, solo))?;
+            }
+            ProjectCommand::SetTrackGainDb { track_id, gain_db } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_gain_db(&track_id, gain_db))?;
+            }
+            ProjectCommand::SetTrackPan { track_id, pan } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_pan(&track_id, pan))?;
+            }
+            ProjectCommand::SetTrackHpfHz { track_id, hpf_hz } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_hpf_hz(&track_id, hpf_hz))?;
+            }
+            ProjectCommand::SetTrackSidechain {
+                track_id,
+                sidechain,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_track_sidechain(&track_id, sidechain)
+                })?;
+            }
+            ProjectCommand::SetMasterGainDb(gain_db) => {
+                self.mutate_target_state(next_rev, |s| s.with_master_gain_db(gain_db))?;
+            }
+            ProjectCommand::SetMasterLimiterCeilingDbtp(ceiling) => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_master_limiter_ceiling_dbtp(ceiling)
+                })?;
+            }
+            ProjectCommand::AddSection(section) => {
+                self.mutate_target_state(next_rev, |s| s.with_added_section(section))?;
+            }
+            ProjectCommand::UpdateSection(section) => {
+                self.mutate_target_state(next_rev, |s| s.with_updated_section(section))?;
+            }
+            ProjectCommand::RemoveSection { section_id } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_section(&section_id))?;
+            }
+            ProjectCommand::SetChordEvent(chord) => {
+                self.mutate_target_state(next_rev, |s| s.with_chord_event(chord))?;
+            }
+            ProjectCommand::RemoveChordEvent { position } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_chord_event(position))?;
+            }
+            ProjectCommand::BeginPreview { summary } => {
+                if let Some(ref mut existing) = self.preview {
+                    let trimmed = summary.trim();
+                    existing.summary = if trimmed.is_empty() {
+                        Arc::from("Studio Crew Preview")
+                    } else {
+                        Arc::from(trimmed)
+                    };
+                    existing.preview_revision = next_rev;
+                } else {
+                    self.preview = Some(PreviewBranch::new(
+                        self.revision_id,
+                        next_rev,
+                        summary,
+                        self.base_state.clone(),
+                    ));
+                }
+                self.active_ab_slot = AbSlot::PreviewB;
+            }
+            ProjectCommand::SetAbSlot(slot) => {
+                self.active_ab_slot = slot;
+            }
+            ProjectCommand::ToggleAbSlot => {
+                self.active_ab_slot = self.active_ab_slot.toggle();
+            }
+            ProjectCommand::AcceptPreview => {
+                if let Some(branch) = self.preview.take() {
+                    let previous = std::mem::replace(&mut self.base_state, branch.state);
+                    self.push_undo_entry(previous);
+                    self.redo_stack.clear();
+                }
+                self.active_ab_slot = AbSlot::OriginalA;
+            }
+            ProjectCommand::RevertPreview => {
+                self.preview = None;
+                self.active_ab_slot = AbSlot::OriginalA;
+            }
+            ProjectCommand::Undo => {
+                if let Some(prev) = self.undo_stack.pop_back() {
+                    let current = std::mem::replace(&mut self.base_state, prev);
+                    self.redo_stack.push(current);
+                }
+            }
+            ProjectCommand::Redo => {
+                if let Some(next) = self.redo_stack.pop() {
+                    let current = std::mem::replace(&mut self.base_state, next);
+                    self.push_undo_entry(current);
+                }
+            }
+            ProjectCommand::OpenProject { path } => {
+                let sample_rate = self.base_state.tempo_map().sample_rate();
+                let loaded = load_isor_folder(&path, sample_rate)?;
+                return Ok(self.install_opened_project(path, loaded));
+            }
+            ProjectCommand::SaveProject { path } => {
+                save_isor_folder(&path, &self.base_state)?;
+                return Ok(self.mark_project_saved(path));
+            }
+        }
+
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
     }
 }
