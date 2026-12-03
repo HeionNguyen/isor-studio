@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# isor-studio Repository-Specific Procedural Gate (Auto-invoked by review-pack.sh v7)
+# Usage: ./scripts/repo-gate.sh [diff_range] [full_range]
+
+DIFF_RANGE="${1:-}"
+FAIL=0
+
+echo "[repo-gate] 1. Checking strict Workspace DAG boundaries (AGENTS.md §1)..."
+for ui_toml in crates/isor-ui-kit/Cargo.toml crates/isor-*-ui/Cargo.toml crates/isor-workspace/Cargo.toml; do
+  [[ -f "$ui_toml" ]] || continue
+  LEAK="$(grep -nE '^\s*(cpal|midir|clack-host|vst3|rusqlite|isor-session|isor-score|isor-engine|isor-plugin-host|isor-plugin-bridge|isor-catalog|isor-analysis|isor-harness|isor-cli)\b' "$ui_toml" || true)"
+  if [[ -n "$LEAK" ]]; then
+    echo "FAIL [DAW-DAG]: Forbidden backend/audio dependency in UI crate $ui_toml:"
+    echo "$LEAK"
+    FAIL=1
+  fi
+done
+
+for be_toml in crates/isor-core/Cargo.toml crates/isor-protocol/Cargo.toml crates/isor-session/Cargo.toml crates/isor-score/Cargo.toml crates/isor-engine/Cargo.toml crates/isor-plugin-host/Cargo.toml crates/isor-plugin-bridge/Cargo.toml crates/isor-catalog/Cargo.toml crates/isor-analysis/Cargo.toml crates/isor-harness/Cargo.toml crates/isor-cli/Cargo.toml; do
+  [[ -f "$be_toml" ]] || continue
+  LEAK="$(grep -nE '^\s*(gpui|isor-ui-kit|isor-timeline-ui|isor-mixer-ui|isor-chat-ui|isor-workspace)\b' "$be_toml" || true)"
+  if [[ -n "$LEAK" ]]; then
+    echo "FAIL [DAW-DAG]: Forbidden GPUI/UI dependency in non-UI crate $be_toml:"
+    echo "$LEAK"
+    FAIL=1
+  fi
+done
+
+if [[ -n "$DIFF_RANGE" ]]; then
+  echo "[repo-gate] 2. Checking Hard Real-Time Audio invariants on $DIFF_RANGE (AGENTS.md §2)..."
+  RT_VIOLATIONS="$(git diff -U0 "$DIFF_RANGE" -- 'crates/isor-engine/src/rt/*.rs' 'crates/isor-engine/src/rt/**/*.rs' 'crates/isor-plugin-bridge/src/rt/*.rs' 'crates/isor-plugin-bridge/src/rt/**/*.rs' 2>/dev/null | awk '
+    /^\+\+\+ b\// { file = substr($0, 7); next }
+    /^@@ / { s = $0; sub(/^.*\+/, "", s); sub(/[, ].*$/, "", s); line = s + 0; next }
+    /^\+/ && $0 !~ /^\+\+\+/ {
+      if ($0 ~ /\b(Mutex|RwLock|Condvar|Vec::new|Vec::with_capacity|Box::new|String::from|format!|println!|eprintln!|sleep)\b/) {
+        printf "%s:%d: %s\n", file, line, substr($0, 2)
+      }
+      line++
+    }
+  ')"
+  if [[ -n "$RT_VIOLATIONS" ]]; then
+    echo "FAIL [DAW-RT]: Forbidden blocking or heap-allocating primitive in RT audio path:"
+    echo "$RT_VIOLATIONS"
+    FAIL=1
+  fi
+fi
+
+if [[ "$FAIL" -ne 0 ]]; then
+  exit 1
+fi
+echo "PASS [repo-gate]: DAG boundaries + RT audio invariants clean."
