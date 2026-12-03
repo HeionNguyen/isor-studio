@@ -49,6 +49,7 @@ Applies to all `<ui-crates>`:
    - Never invoke blocking interactive form RPCs; translate agent questions into non-blocking UI Quick-Choice events in `isor-protocol`.
    - Enforce process-group cleanup (`kill_on_drop` + explicit session release) so zero orphan CLI/plugin processes survive session close or app exit.
 4. **Disjoint `.isor/` File Ownership at Runtime:** Enforce runtime write guards in `isor-mcp` / `isor-cli` so `@producer` writes only `session.toml`, `@composer` writes only `scores/*.score`, `@sound` writes only `racks/*.rack.toml`, and `@mixer` writes only `mixer.toml`.
+5. **Protocol DTO Validation & Trait Re-Exports (`crates/isor-protocol`):** Every public `Deserialize` domain struct or nested sub-DTO MUST enforce invariants via `#[serde(try_from = "Raw...")]` (never raw `#[derive(Deserialize)]`), and any external channel/wire crate exposed in public `isor-protocol` trait signatures (e.g. `pub use async_channel;`) MUST be re-exported at the crate root.
 
 ---
 
