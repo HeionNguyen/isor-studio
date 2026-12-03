@@ -1,1 +1,17 @@
 //! Immutable `Arc` session state store, Undo/Redo stack, atomic A/B preview branching, and `.isor/` folder I/O.
+
+use {isor_score as _, rubato as _, symphonia as _};
+
+pub mod backend;
+pub mod error;
+pub mod persistence;
+pub mod state;
+
+pub use backend::{
+    SESSION_MAX_TRACK_METERS, SessionBackend, SessionBackendHandle, SessionTelemetry,
+};
+pub use error::SessionError;
+pub use persistence::{
+    atomic_write_file, ensure_isor_layout, load_isor_folder, save_isor_folder,
+};
+pub use state::{PreviewBranch, SessionState, SessionStore, TrackState};
