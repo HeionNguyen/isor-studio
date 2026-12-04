@@ -1,0 +1,68 @@
+use gpui::{App, Global, KeyBinding, actions};
+
+actions!(
+    isor_workspace,
+    [
+        /// Toggles transport playback (`Space`, suppressed when `ChatInput` is focused).
+        TogglePlay,
+        /// Reverts the last committed session revision (`Cmd+Z`).
+        Undo,
+        /// Re-applies the last undone session revision (`Cmd+Shift+Z`).
+        Redo,
+        /// Collapses or expands Zone 3 Bottom Inspector Drawer (`Cmd+E`).
+        ToggleBottomDrawer,
+        /// Collapses or expands Zone 4 Right Studio Crew Dock and focuses chat when opening (`Cmd+J`).
+        ToggleCrewDock,
+        /// Ensures Zone 4 Studio Crew Dock is open and focuses the chat input (`Cmd+Shift+J`).
+        FocusChat,
+        /// Returns keyboard focus from chat input back to the timeline shell (`Escape`).
+        BlurChat,
+        /// Toggles A/B comparison slot (`Option+Tab`).
+        ToggleAbPreview,
+        /// Accepts pending AI preview branch (`Cmd+Enter`).
+        AcceptPreviewAction,
+        /// Reverts pending AI preview branch (`Escape` when not typing in chat).
+        RevertPreviewAction,
+    ]
+);
+
+/// Key context tag attached to the root [`crate::IsorWorkspace`] element.
+pub const KEY_CONTEXT_WORKSPACE: &str = "IsorWorkspace";
+
+/// Key context flag added when `snapshot.has_pending_preview` is `true`.
+pub const KEY_CONTEXT_PENDING_PREVIEW: &str = "HasPendingPreview";
+
+/// Key context tag attached to the Zone 4 Studio Crew chat input field.
+pub const KEY_CONTEXT_CHAT_INPUT: &str = "ChatInput";
+
+struct WorkspaceKeybindingsInstalled;
+
+impl Global for WorkspaceKeybindingsInstalled {}
+
+/// Registers canonical macOS `isor-studio` keybindings once per [`App`] instance.
+pub fn register_workspace_keybindings(cx: &mut App) {
+    if cx.has_global::<WorkspaceKeybindingsInstalled>() {
+        return;
+    }
+    cx.set_global(WorkspaceKeybindingsInstalled);
+    cx.bind_keys([
+        KeyBinding::new("space", TogglePlay, Some("IsorWorkspace && !ChatInput")),
+        KeyBinding::new("cmd-z", Undo, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-e", ToggleBottomDrawer, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-j", ToggleCrewDock, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-shift-j", FocusChat, Some("IsorWorkspace")),
+        KeyBinding::new("alt-tab", ToggleAbPreview, Some("IsorWorkspace")),
+        KeyBinding::new(
+            "cmd-enter",
+            AcceptPreviewAction,
+            Some("IsorWorkspace && HasPendingPreview"),
+        ),
+        KeyBinding::new(
+            "escape",
+            RevertPreviewAction,
+            Some("IsorWorkspace && HasPendingPreview && !ChatInput"),
+        ),
+        KeyBinding::new("escape", BlurChat, Some("ChatInput")),
+    ]);
+}

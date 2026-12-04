@@ -342,11 +342,35 @@ impl TryFrom<RawSectionTomlDto> for SectionTomlDto {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawChordTrackTomlDto {
+    #[serde(default)]
+    events: Vec<String>,
+}
+
 /// `[chords]` table in `session.toml` (`events = ["1.1: Fm9", ...]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawChordTrackTomlDto")]
 pub struct ChordTrackTomlDto {
     #[serde(default)]
     pub events: Vec<String>,
+}
+
+impl TryFrom<RawChordTrackTomlDto> for ChordTrackTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawChordTrackTomlDto) -> Result<Self, Self::Error> {
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(raw.events.len());
+        for entry in &raw.events {
+            let parsed = ChordEvent::parse_wire(entry)?;
+            if !seen.insert(parsed.position) {
+                return Err(FormatError::DuplicateChordPosition(parsed.position));
+            }
+            normalized.push(parsed.to_wire_string());
+        }
+        Ok(Self { events: normalized })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -935,7 +959,17 @@ impl TryFrom<RawMixerTomlDto> for MixerTomlDto {
 // 3. `racks/<track_id>.rack.toml` DTOs (`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md` §2.2)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Deserialize)]
+struct RawInstrumentTomlDto {
+    kind: String,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    params: BTreeMap<String, f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawInstrumentTomlDto")]
 pub struct InstrumentTomlDto {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -944,7 +978,61 @@ pub struct InstrumentTomlDto {
     pub params: BTreeMap<String, f64>,
 }
 
+impl InstrumentTomlDto {
+    pub fn new(
+        kind: impl Into<String>,
+        preset: Option<String>,
+        mut params: BTreeMap<String, f64>,
+    ) -> Result<Self, FormatError> {
+        let kind = kind.into();
+        if kind.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "instrument.kind",
+            });
+        }
+        if let Some(ref p) = preset
+            && p.trim().is_empty()
+        {
+            return Err(FormatError::EmptyField {
+                field: "instrument.preset",
+            });
+        }
+        for (key, val) in &mut params {
+            if key.trim().is_empty() {
+                return Err(FormatError::EmptyField {
+                    field: "instrument.params.key",
+                });
+            }
+            validate_f64_range("instrument.params", *val, -1_000_000.0, 1_000_000.0)?;
+            *val = round_norm_f64(*val);
+        }
+        Ok(Self {
+            kind,
+            preset,
+            params,
+        })
+    }
+}
+
+impl TryFrom<RawInstrumentTomlDto> for InstrumentTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawInstrumentTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.kind, raw.preset, raw.params)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawFxDeviceTomlDto {
+    id: DeviceId,
+    kind: String,
+    enabled: bool,
+    #[serde(default)]
+    params: BTreeMap<String, f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawFxDeviceTomlDto")]
 pub struct FxDeviceTomlDto {
     pub id: DeviceId,
     pub kind: String,
@@ -953,7 +1041,55 @@ pub struct FxDeviceTomlDto {
     pub params: BTreeMap<String, f64>,
 }
 
+impl FxDeviceTomlDto {
+    pub fn new(
+        id: DeviceId,
+        kind: impl Into<String>,
+        enabled: bool,
+        mut params: BTreeMap<String, f64>,
+    ) -> Result<Self, FormatError> {
+        let kind = kind.into();
+        if kind.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "fx_chain.kind",
+            });
+        }
+        for (key, val) in &mut params {
+            if key.trim().is_empty() {
+                return Err(FormatError::EmptyField {
+                    field: "fx_chain.params.key",
+                });
+            }
+            validate_f64_range("fx_chain.params", *val, -1_000_000.0, 1_000_000.0)?;
+            *val = round_norm_f64(*val);
+        }
+        Ok(Self {
+            id,
+            kind,
+            enabled,
+            params,
+        })
+    }
+}
+
+impl TryFrom<RawFxDeviceTomlDto> for FxDeviceTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawFxDeviceTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.id, raw.kind, raw.enabled, raw.params)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawMacroTargetTomlDto {
+    device: String,
+    param: String,
+    min: f64,
+    max: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMacroTargetTomlDto")]
 pub struct MacroTargetTomlDto {
     pub device: String,
     pub param: String,
@@ -961,13 +1097,94 @@ pub struct MacroTargetTomlDto {
     pub max: f64,
 }
 
+impl MacroTargetTomlDto {
+    pub fn new(
+        device: impl Into<String>,
+        param: impl Into<String>,
+        min: f64,
+        max: f64,
+    ) -> Result<Self, FormatError> {
+        let device = device.into();
+        let param = param.into();
+        if device.trim().is_empty() || param.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "macros.targets",
+            });
+        }
+        validate_f64_range("macros.targets.min", min, -1_000_000.0, 1_000_000.0)?;
+        validate_f64_range("macros.targets.max", max, -1_000_000.0, 1_000_000.0)?;
+        Ok(Self {
+            device,
+            param,
+            min: round_norm_f64(min),
+            max: round_norm_f64(max),
+        })
+    }
+}
+
+impl TryFrom<RawMacroTargetTomlDto> for MacroTargetTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMacroTargetTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.device, raw.param, raw.min, raw.max)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawMacroSlotTomlDto {
+    slot: u8,
+    label: String,
+    value: f64,
+    #[serde(default)]
+    targets: Vec<MacroTargetTomlDto>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMacroSlotTomlDto")]
 pub struct MacroSlotTomlDto {
     pub slot: u8,
     pub label: String,
     pub value: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<MacroTargetTomlDto>,
+}
+
+impl MacroSlotTomlDto {
+    pub fn new(
+        slot: u8,
+        label: impl Into<String>,
+        value: f64,
+        targets: Vec<MacroTargetTomlDto>,
+    ) -> Result<Self, FormatError> {
+        if slot == 0 || slot > MAX_MACRO_SLOTS {
+            return Err(FormatError::InvalidMacroSlot(slot));
+        }
+        let label = label.into();
+        if label.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "macros.label",
+            });
+        }
+        validate_f64_range("macros.value", value, 0.0, 1.0)?;
+        let mut validated_targets = Vec::with_capacity(targets.len());
+        for t in targets {
+            validated_targets.push(MacroTargetTomlDto::new(t.device, t.param, t.min, t.max)?);
+        }
+        Ok(Self {
+            slot,
+            label,
+            value: round_norm_f64(value),
+            targets: validated_targets,
+        })
+    }
+}
+
+impl TryFrom<RawMacroSlotTomlDto> for MacroSlotTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMacroSlotTomlDto) -> Result<Self, Self::Error> {
+        Self::new(raw.slot, raw.label, raw.value, raw.targets)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

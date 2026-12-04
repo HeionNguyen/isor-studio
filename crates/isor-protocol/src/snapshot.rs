@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use isor_core::{
-    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, RevisionId, Scale, SectionId, TimeSignature,
-    TrackId,
+    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, MAX_BPM, MAX_PPQ, MIN_BPM, RevisionId, Scale,
+    SectionId, TimeSignature, TrackId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_RELEASE_MS, MAX_SIDECHAIN_DB,
-    MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_db_f32,
-    validate_f32_range, validate_relative_isor_path,
+    MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
+    round_db_f32, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
 
 /// Active playback/view slot during non-destructive Musical Diff comparison.
@@ -78,8 +78,21 @@ impl TryFrom<RawLoopRange> for LoopRange {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct RawTransportMeta {
+    title: Arc<str>,
+    bpm: f64,
+    time_signature: TimeSignature,
+    ppq: u32,
+    scale: Scale,
+    is_playing: bool,
+    #[serde(default)]
+    loop_range: Option<LoopRange>,
+}
+
 /// Global transport & musical context metadata displayed in Zone 1 Top Bar.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawTransportMeta")]
 pub struct TransportMeta {
     pub title: Arc<str>,
     pub bpm: f64,
@@ -88,6 +101,71 @@ pub struct TransportMeta {
     pub scale: Scale,
     pub is_playing: bool,
     pub loop_range: Option<LoopRange>,
+}
+
+impl TransportMeta {
+    pub fn new(
+        title: impl Into<Arc<str>>,
+        bpm: f64,
+        time_signature: TimeSignature,
+        ppq: u32,
+        scale: Scale,
+        is_playing: bool,
+        loop_range: Option<LoopRange>,
+    ) -> Result<Self, FormatError> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "transport.title",
+            });
+        }
+        validate_f64_range("transport.bpm", bpm, MIN_BPM, MAX_BPM)?;
+        let _ = TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
+        if ppq == 0 || ppq > MAX_PPQ || !ppq.is_multiple_of(8) {
+            return Err(FormatError::Core(CoreError::InvalidPpq(ppq)));
+        }
+        if let Some(lr) = loop_range {
+            lr.validate()?;
+        }
+        Ok(Self {
+            title,
+            bpm: round_bpm(bpm),
+            time_signature,
+            ppq,
+            scale,
+            is_playing,
+            loop_range,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let _ = Self::new(
+            Arc::clone(&self.title),
+            self.bpm,
+            self.time_signature,
+            self.ppq,
+            self.scale,
+            self.is_playing,
+            self.loop_range,
+        )?;
+        Ok(())
+    }
+}
+
+impl TryFrom<RawTransportMeta> for TransportMeta {
+    type Error = FormatError;
+
+    fn try_from(raw: RawTransportMeta) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.title,
+            raw.bpm,
+            raw.time_signature,
+            raw.ppq,
+            raw.scale,
+            raw.is_playing,
+            raw.loop_range,
+        )
+    }
 }
 
 impl Default for TransportMeta {
@@ -559,8 +637,21 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct RawMusicalDiffSummary {
+    base_revision: RevisionId,
+    preview_revision: RevisionId,
+    summary: Arc<str>,
+    #[serde(default)]
+    integrated_lufs: Option<f32>,
+    #[serde(default)]
+    true_peak_dbtp: Option<f32>,
+    clipped_samples: u64,
+}
+
 /// Acoustic & structural summary displayed on the Sticky Musical Diff A/B Bar.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawMusicalDiffSummary")]
 pub struct MusicalDiffSummary {
     pub base_revision: RevisionId,
     pub preview_revision: RevisionId,
@@ -568,6 +659,40 @@ pub struct MusicalDiffSummary {
     pub integrated_lufs: Option<f32>,
     pub true_peak_dbtp: Option<f32>,
     pub clipped_samples: u64,
+}
+
+impl MusicalDiffSummary {
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.summary.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "diff.summary",
+            });
+        }
+        if let Some(lufs) = self.integrated_lufs {
+            validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
+        }
+        if let Some(tp) = self.true_peak_dbtp {
+            validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<RawMusicalDiffSummary> for MusicalDiffSummary {
+    type Error = FormatError;
+
+    fn try_from(raw: RawMusicalDiffSummary) -> Result<Self, Self::Error> {
+        let diff = Self {
+            base_revision: raw.base_revision,
+            preview_revision: raw.preview_revision,
+            summary: raw.summary,
+            integrated_lufs: raw.integrated_lufs.map(round_db_f32),
+            true_peak_dbtp: raw.true_peak_dbtp.map(round_db_f32),
+            clipped_samples: raw.clipped_samples,
+        };
+        diff.validate()?;
+        Ok(diff)
+    }
 }
 
 /// Structural-sharing (`O(1)` clone) immutable state snapshot published from Backend to GPUI.
