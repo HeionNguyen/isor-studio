@@ -12,7 +12,7 @@ use isor_protocol::{
 };
 use isor_ui_kit::StudioTheme;
 
-type ClipSelectCallback = Box<dyn Fn(&TrackId, &ClipId, &mut Window, &mut App) + 'static>;
+type ClipSelectCallback = Box<dyn Fn(&(TrackId, ClipId), &mut Window, &mut App) + 'static>;
 type TrackSelectCallback = Box<dyn Fn(&TrackId, &mut Window, &mut App) + 'static>;
 
 /// Computes `(left_px, width_px)` for a [`CompiledMidiClip`] relative to bar `1`.
@@ -239,7 +239,7 @@ impl MidiClipLane {
     #[must_use]
     pub fn on_select_clip(
         mut self,
-        handler: impl Fn(&TrackId, &ClipId, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&(TrackId, ClipId), &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_select_clip = Some(Box::new(handler));
         self
@@ -333,10 +333,8 @@ impl RenderOnce for MidiClipLane {
         if track.kind == TrackKind::Midi && !track.clips.is_empty() {
             for clip in track.clips.iter() {
                 let (left_px, width_px) = clip_horizontal_bounds_px(clip, ppb);
-                let is_clip_selected = is_track_selected
-                    && selected_clip
-                        .as_ref()
-                        .is_some_and(|sel| sel == &clip.id);
+                let is_clip_selected =
+                    is_track_selected && selected_clip.as_ref().is_some_and(|sel| sel == &clip.id);
                 let selector = midi_clip_selector(&track.id, &clip.id);
                 let badge_label = match (&clip.groove, clip.loop_bars) {
                     (Some(groove), Some(lb)) => format!("{groove} · ↻{lb}b"),
@@ -365,8 +363,7 @@ impl RenderOnce for MidiClipLane {
                         {
                             let mut loop_bar = lb;
                             while loop_bar < clip_for_canvas.length_bars {
-                                let frac =
-                                    (loop_bar as f32) / (clip_for_canvas.length_bars as f32);
+                                let frac = (loop_bar as f32) / (clip_for_canvas.length_bars as f32);
                                 let lx = ox + frac * cw;
                                 window.paint_quad(fill(
                                     Bounds::new(point(px(lx), px(oy)), size(px(1.0), px(ch))),
@@ -385,8 +382,7 @@ impl RenderOnce for MidiClipLane {
                             let usable_h = (ch - bar_h - 2.0).max(0.0);
 
                             for note in clip_for_canvas.notes.iter() {
-                                let nx =
-                                    ox + (note.start_tick.as_u64() as f32 / clip_ticks) * cw;
+                                let nx = ox + (note.start_tick.as_u64() as f32 / clip_ticks) * cw;
                                 if nx >= ox + cw {
                                     continue;
                                 }
@@ -400,10 +396,7 @@ impl RenderOnce for MidiClipLane {
                                 };
                                 let ny = oy + 1.0 + (1.0 - norm_y) * usable_h;
                                 window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(px(nx), px(ny)),
-                                        size(px(nw), px(bar_h)),
-                                    ),
+                                    Bounds::new(point(px(nx), px(ny)), size(px(nw), px(bar_h))),
                                     if is_clip_selected {
                                         theme.accent_play
                                     } else {
@@ -472,11 +465,10 @@ impl RenderOnce for MidiClipLane {
 
                 if let Some(ref cb) = shared_clip_cb {
                     let cb = Arc::clone(cb);
-                    let trk_id = track.id.clone();
-                    let clp_id = clip.id.clone();
+                    let pair = (track.id.clone(), clip.id.clone());
                     card = card.on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        cb(&trk_id, &clp_id, window, cx);
+                        cb(&pair, window, cx);
                     });
                 }
 
@@ -490,23 +482,18 @@ impl RenderOnce for MidiClipLane {
                 (None, None) => "Empty lane".to_owned(),
             };
             lane = lane.child(
-                div()
-                    .h_full()
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(theme.panel_primary)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(SharedString::from(summary)),
-                    ),
+                div().h_full().px(px(8.0)).flex().items_center().child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(theme.panel_primary)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(summary)),
+                ),
             );
         }
 

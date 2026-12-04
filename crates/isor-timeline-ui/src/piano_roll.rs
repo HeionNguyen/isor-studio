@@ -614,7 +614,8 @@ impl PianoRollState {
             return None;
         }
         let total = clip_duration_ticks.max(1) as f32;
-        let sx = f32::from(vb.origin.x) + (note.authored_start_tick.as_u64() as f32 / total) * w + 2.0;
+        let sx =
+            f32::from(vb.origin.x) + (note.authored_start_tick.as_u64() as f32 / total) * w + 2.0;
         let pad = 3.0_f32;
         let usable_h = (h - pad * 2.0).max(1.0);
         let clamped_vel = target_velocity.clamp(MIN_MIDI_VELOCITY, MAX_MIDI_VELOCITY);
@@ -791,8 +792,8 @@ impl PianoRollState {
     }
 }
 
-type CommandCallback = Box<dyn Fn(ProjectCommand, &mut Window, &mut App) + 'static>;
-type ClipSelectionCallback = Box<dyn Fn(ClipId, &mut Window, &mut App) + 'static>;
+type CommandCallback = Box<dyn Fn(&ProjectCommand, &mut Window, &mut App) + 'static>;
+type ClipSelectionCallback = Box<dyn Fn(&ClipId, &mut Window, &mut App) + 'static>;
 
 const fn short_scale_mode(mode: ScaleMode) -> &'static str {
     match mode {
@@ -850,7 +851,7 @@ impl PianoRoll {
     #[must_use]
     pub fn on_command(
         mut self,
-        handler: impl Fn(ProjectCommand, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ProjectCommand, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_command = Some(Box::new(handler));
         self
@@ -859,7 +860,7 @@ impl PianoRoll {
     #[must_use]
     pub fn on_select_clip(
         mut self,
-        handler: impl Fn(ClipId, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClipId, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_select_clip = Some(Box::new(handler));
         self
@@ -876,8 +877,7 @@ impl RenderOnce for PianoRoll {
         let ts = self.time_signature;
         let session_ppq = self.ppq;
         let shared_cmd: Option<Arc<CommandCallback>> = self.on_command.map(Arc::new);
-        let shared_sel_clip: Option<Arc<ClipSelectionCallback>> =
-            self.on_select_clip.map(Arc::new);
+        let shared_sel_clip: Option<Arc<ClipSelectionCallback>> = self.on_select_clip.map(Arc::new);
 
         state_entity.update(cx, |st, _| {
             st.sync_with_track(track.as_deref());
@@ -957,7 +957,7 @@ impl RenderOnce for PianoRoll {
                                     cx.notify();
                                 });
                                 if let Some(ref cb) = on_sel_cb {
-                                    cb(cid.clone(), window, cx);
+                                    cb(&cid, window, cx);
                                 }
                             }),
                     )
@@ -983,17 +983,14 @@ impl RenderOnce for PianoRoll {
                             cx.notify();
                         });
                         if let Some(ref scb) = sel_cb {
-                            scb(new_id, window, cx);
+                            scb(&new_id, window, cx);
                         }
                         if let Some(ref cb) = cmd_cb {
-                            cb(
-                                ProjectCommand::UpsertMidiClip {
-                                    track_id: trk_for_add.id.clone(),
-                                    clip: new_clip,
-                                },
-                                window,
-                                cx,
-                            );
+                            let cmd = ProjectCommand::UpsertMidiClip {
+                                track_id: trk_for_add.id.clone(),
+                                clip: new_clip,
+                            };
+                            cb(&cmd, window, cx);
                         }
                     }
                 })
@@ -1055,9 +1052,17 @@ impl RenderOnce for PianoRoll {
         let scale_badge_text = if is_perc || clip_mode == ScoreClipMode::Grid {
             "Drum Grid (No Snap)".to_owned()
         } else if scale.scale_lock {
-            format!("Scale Lock: {} {}", scale.root, short_scale_mode(scale.mode))
+            format!(
+                "Scale Lock: {} {}",
+                scale.root,
+                short_scale_mode(scale.mode)
+            )
         } else {
-            format!("Chromatic ({} {})", scale.root, short_scale_mode(scale.mode))
+            format!(
+                "Chromatic ({} {})",
+                scale.root,
+                short_scale_mode(scale.mode)
+            )
         };
 
         let diag_count = midi_track.score_diagnostics.len();
@@ -1072,7 +1077,8 @@ impl RenderOnce for PianoRoll {
             (_, Some(clip)) => clip.humanize.amount,
             (_, None) => 1.0,
         };
-        let humanize_pct_text = format!("Humanize {:.0}%", (displayed_humanize_amt * 100.0).round());
+        let humanize_pct_text =
+            format!("Humanize {:.0}%", (displayed_humanize_amt * 100.0).round());
 
         let hum_dec_btn = {
             let clip_opt = active_clip.clone();
@@ -1092,16 +1098,13 @@ impl RenderOnce for PianoRoll {
                             next_amt,
                             clip.humanize.seed,
                         ) {
-                            cb(
-                                ProjectCommand::SetClipGrooveHumanize {
-                                    track_id: trk_id.clone(),
-                                    clip_id: clip.id.clone(),
-                                    groove: clip.groove.as_ref().map(ToString::to_string),
-                                    humanize: spec,
-                                },
-                                window,
-                                cx,
-                            );
+                            let cmd = ProjectCommand::SetClipGrooveHumanize {
+                                track_id: trk_id.clone(),
+                                clip_id: clip.id.clone(),
+                                groove: clip.groove.as_ref().map(ToString::to_string),
+                                humanize: spec,
+                            };
+                            cb(&cmd, window, cx);
                         }
                     }
                 })
@@ -1125,16 +1128,13 @@ impl RenderOnce for PianoRoll {
                             next_amt,
                             clip.humanize.seed,
                         ) {
-                            cb(
-                                ProjectCommand::SetClipGrooveHumanize {
-                                    track_id: trk_id.clone(),
-                                    clip_id: clip.id.clone(),
-                                    groove: clip.groove.as_ref().map(ToString::to_string),
-                                    humanize: spec,
-                                },
-                                window,
-                                cx,
-                            );
+                            let cmd = ProjectCommand::SetClipGrooveHumanize {
+                                track_id: trk_id.clone(),
+                                clip_id: clip.id.clone(),
+                                groove: clip.groove.as_ref().map(ToString::to_string),
+                                humanize: spec,
+                            };
+                            cb(&cmd, window, cx);
                         }
                     }
                 })
@@ -1184,9 +1184,8 @@ impl RenderOnce for PianoRoll {
             let trk_id = midi_track.id.clone();
             let st_hum = state_entity.clone();
             let bounds_ref = Rc::clone(&hum_bounds_cell);
-            hum_slider = hum_slider.on_mouse_down(
-                MouseButton::Left,
-                move |evt: &MouseDownEvent, _, cx| {
+            hum_slider =
+                hum_slider.on_mouse_down(MouseButton::Left, move |evt: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     let amt = humanize_amount_at_x(bounds_ref.get(), evt.position.x);
                     st_hum.update(cx, |st, cx| {
@@ -1199,8 +1198,7 @@ impl RenderOnce for PianoRoll {
                         });
                         cx.notify();
                     });
-                },
-            );
+                });
         }
 
         let delete_note_btn = {
@@ -1221,15 +1219,12 @@ impl RenderOnce for PianoRoll {
                             st.select_note(None);
                             cx.notify();
                         });
-                        cb(
-                            ProjectCommand::DeleteMidiNote {
-                                track_id: trk_id.clone(),
-                                clip_id: clip.id.clone(),
-                                note_id,
-                            },
-                            window,
-                            cx,
-                        );
+                        let cmd = ProjectCommand::DeleteMidiNote {
+                            track_id: trk_id.clone(),
+                            clip_id: clip.id.clone(),
+                            note_id,
+                        };
+                        cb(&cmd, window, cx);
                     }
                 })
         };
@@ -1275,18 +1270,21 @@ impl RenderOnce for PianoRoll {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(3.0))
-                    .bg(if scale.scale_lock && !is_perc && clip_mode != ScoreClipMode::Grid {
-                        theme.panel_active
-                    } else {
-                        theme.surface_input
-                    })
+                    .bg(
+                        if scale.scale_lock && !is_perc && clip_mode != ScoreClipMode::Grid {
+                            theme.panel_active
+                        } else {
+                            theme.surface_input
+                        },
+                    )
                     .border_1()
-                    .border_color(if scale.scale_lock && !is_perc && clip_mode != ScoreClipMode::Grid
-                    {
-                        theme.accent_primary
-                    } else {
-                        theme.border_subtle
-                    })
+                    .border_color(
+                        if scale.scale_lock && !is_perc && clip_mode != ScoreClipMode::Grid {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        },
+                    )
                     .text_size(px(10.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(scale_badge_text)),
@@ -1484,10 +1482,7 @@ impl RenderOnce for PianoRoll {
                         bg,
                     ));
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(ox), px(ry + row_h - 0.5)),
-                            size(px(gw), px(0.5)),
-                        ),
+                        Bounds::new(point(px(ox), px(ry + row_h - 0.5)), size(px(gw), px(0.5))),
                         theme.border_subtle,
                     ));
                 }
@@ -1539,17 +1534,15 @@ impl RenderOnce for PianoRoll {
                         }) if *note_id == note.id => {
                             (note.pitch, start_tick.as_u64(), *preview_duration_ticks)
                         }
-                        _ => (note.pitch, note.authored_start_tick.as_u64(), note.duration_ticks),
+                        _ => (
+                            note.pitch,
+                            note.authored_start_tick.as_u64(),
+                            note.duration_ticks,
+                        ),
                     };
 
                     if let Some(nr) = note_rect_in_bounds(
-                        bounds,
-                        draw_tick,
-                        draw_dur,
-                        draw_pitch,
-                        clip_ticks,
-                        low_midi,
-                        row_count,
+                        bounds, draw_tick, draw_dur, draw_pitch, clip_ticks, low_midi, row_count,
                     ) {
                         let is_sel = selected_note_id == Some(note.id);
                         let fill_color = if is_sel {
@@ -1661,9 +1654,7 @@ impl RenderOnce for PianoRoll {
                 let start_tick = (raw_tick / step_ticks)
                     .saturating_mul(step_ticks)
                     .min(clip_ticks.saturating_sub(1));
-                let dur = step_ticks
-                    .min(clip_ticks.saturating_sub(start_tick))
-                    .max(1);
+                let dur = step_ticks.min(clip_ticks.saturating_sub(start_tick)).max(1);
                 if let (Ok(spec), Some(cb)) = (
                     MidiNoteSpec::new(
                         None,
@@ -1680,15 +1671,12 @@ impl RenderOnce for PianoRoll {
                         st.drag = None;
                         cx.notify();
                     });
-                    cb(
-                        ProjectCommand::AddMidiNote {
-                            track_id: trk_id.clone(),
-                            clip_id: clip_down.id.clone(),
-                            note: spec,
-                        },
-                        window,
-                        cx,
-                    );
+                    let cmd = ProjectCommand::AddMidiNote {
+                        track_id: trk_id.clone(),
+                        clip_id: clip_down.id.clone(),
+                        note: spec,
+                    };
+                    cb(&cmd, window, cx);
                 }
             }
         };
@@ -1727,15 +1715,12 @@ impl RenderOnce for PianoRoll {
                                 cx.notify();
                             });
                             if let Some(ref cb) = cmd_cb {
-                                cb(
-                                    ProjectCommand::DeleteMidiNote {
-                                        track_id: trk_id.clone(),
-                                        clip_id: clip_r.id.clone(),
-                                        note_id: note.id,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                let cmd = ProjectCommand::DeleteMidiNote {
+                                    track_id: trk_id.clone(),
+                                    clip_id: clip_r.id.clone(),
+                                    note_id: note.id,
+                                };
+                                cb(&cmd, window, cx);
                             }
                             return;
                         }
@@ -1866,9 +1851,7 @@ impl RenderOnce for PianoRoll {
                 for note in clip_vel.notes.iter() {
                     let sx = ox + (note.authored_start_tick.as_u64() as f32 / total_f) * vw + 2.0;
                     let dist = (mx - sx).abs();
-                    if dist <= 14.0
-                        && best.is_none_or(|(_, best_d)| dist < best_d)
-                    {
+                    if dist <= 14.0 && best.is_none_or(|(_, best_d)| dist < best_d) {
                         best = Some((note.id, dist));
                     }
                 }
@@ -1948,32 +1931,26 @@ impl RenderOnce for PianoRoll {
                     }
                 });
             })
-            .on_mouse_up(
-                MouseButton::Left,
-                move |evt: &MouseUpEvent, window, cx| {
-                    let pending_cmd = st_up.update(cx, |st, cx| {
-                        let res = st.finish_drag(Some(evt.position));
-                        cx.notify();
-                        res
-                    });
-                    if let (Some(cmd), Some(cb)) = (pending_cmd, &cmd_up) {
-                        cb(cmd, window, cx);
-                    }
-                },
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                move |evt: &MouseUpEvent, window, cx| {
-                    let pending_cmd = st_up_out.update(cx, |st, cx| {
-                        let res = st.finish_drag(Some(evt.position));
-                        cx.notify();
-                        res
-                    });
-                    if let (Some(cmd), Some(cb)) = (pending_cmd, &cmd_up_out) {
-                        cb(cmd, window, cx);
-                    }
-                },
-            )
+            .on_mouse_up(MouseButton::Left, move |evt: &MouseUpEvent, window, cx| {
+                let pending_cmd = st_up.update(cx, |st, cx| {
+                    let res = st.finish_drag(Some(evt.position));
+                    cx.notify();
+                    res
+                });
+                if let (Some(cmd), Some(cb)) = (pending_cmd, &cmd_up) {
+                    cb(&cmd, window, cx);
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |evt: &MouseUpEvent, window, cx| {
+                let pending_cmd = st_up_out.update(cx, |st, cx| {
+                    let res = st.finish_drag(Some(evt.position));
+                    cx.notify();
+                    res
+                });
+                if let (Some(cmd), Some(cb)) = (pending_cmd, &cmd_up_out) {
+                    cb(&cmd, window, cx);
+                }
+            })
             .child(toolbar)
             .child(note_grid_row)
             .child(velocity_row)

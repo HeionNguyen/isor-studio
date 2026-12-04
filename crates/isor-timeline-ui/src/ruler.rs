@@ -9,7 +9,7 @@ use isor_core::SectionId;
 use isor_protocol::{LoopRange, SongSection};
 use isor_ui_kit::{StudioTheme, parse_hex_color};
 
-type LoopToggleCallback = Box<dyn Fn(Option<LoopRange>, &mut Window, &mut App) + 'static>;
+type LoopToggleCallback = Box<dyn Fn(&Option<LoopRange>, &mut Window, &mut App) + 'static>;
 
 /// Computes `(left_px, width_px)` for an arrangement [`SongSection`] from bar `1`.
 #[must_use]
@@ -107,7 +107,7 @@ impl SongBlockRuler {
     #[must_use]
     pub fn on_loop_change(
         mut self,
-        handler: impl Fn(Option<LoopRange>, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&Option<LoopRange>, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_loop_change = Some(Box::new(handler));
         self
@@ -137,8 +137,7 @@ impl RenderOnce for SongBlockRuler {
                 if let Some(lr) = active_loop
                     && lr.enabled
                 {
-                    let loop_x =
-                        origin_x + (lr.start_bar.saturating_sub(1) as f32) * ppb;
+                    let loop_x = origin_x + (lr.start_bar.saturating_sub(1) as f32) * ppb;
                     let loop_w = (lr.end_bar.saturating_sub(lr.start_bar) as f32) * ppb;
                     let clamped_x = loop_x.max(origin_x);
                     let clamped_end = (loop_x + loop_w).min(origin_x + width);
@@ -275,7 +274,7 @@ impl RenderOnce for SongBlockRuler {
                     block = block.on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         let next_loop = toggle_section_loop_range(active_loop, &section_clone);
-                        cb(next_loop, window, cx);
+                        cb(&next_loop, window, cx);
                     });
                 }
 

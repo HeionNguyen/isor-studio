@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, Modifiers, MouseButton, Render, Subscription, Task, TestAppContext,
-    VisualTestContext, Window, div, point, px,
+    Context, Entity, Modifiers, MouseButton, Render, SharedString, Subscription, Task,
+    TestAppContext, VisualTestContext, Window, div, point, px,
 };
 use isor_core::{
     BarBeat, ClipId, DEFAULT_PPQ, NoteId, Pitch, PitchClass, Scale, ScaleMode, SectionId, Tick,
@@ -93,11 +93,7 @@ impl TimelineHarnessView {
             st.sync_with_track(trk);
             cx.notify();
         });
-        self.selected_clip_id = self
-            .piano_roll
-            .read(cx)
-            .selected_clip_id()
-            .cloned();
+        self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
         cx.notify();
     }
 }
@@ -113,18 +109,13 @@ impl Render for TimelineHarnessView {
             .as_ref()
             .and_then(|tid| self.snapshot.tracks.iter().find(|t| &t.id == tid).cloned());
 
-        let ruler = SongBlockRuler::new(
-            "test-ruler",
-            Arc::clone(&self.snapshot.sections),
-            32,
-            ppb,
-        )
-        .loop_range(self.snapshot.transport.loop_range)
-        .on_loop_change(cx.listener(|this, next_loop, _, _| {
-            let _ = this
-                .backend
-                .send_command(ProjectCommand::SetLoopRange(next_loop));
-        }));
+        let ruler = SongBlockRuler::new("test-ruler", Arc::clone(&self.snapshot.sections), 32, ppb)
+            .loop_range(self.snapshot.transport.loop_range)
+            .on_loop_change(cx.listener(|this, next_loop: &Option<LoopRange>, _, _| {
+                let _ = this
+                    .backend
+                    .send_command(ProjectCommand::SetLoopRange(*next_loop));
+            }));
 
         let chords = ChordTrackStrip::new(
             "test-chords",
@@ -149,7 +140,7 @@ impl Render for TimelineHarnessView {
                     .child(div().w(px(200.0)).h_full())
                     .child(
                         MidiClipLane::new(
-                            format!("lane-{}", trk.id),
+                            SharedString::from(format!("lane-{}", trk.id)),
                             Arc::clone(trk),
                             ts,
                             ppq,
@@ -160,18 +151,22 @@ impl Render for TimelineHarnessView {
                         .track_selected(is_trk_sel)
                         .selected_clip_id(self.selected_clip_id.clone())
                         .telemetry(self.backend.telemetry())
-                        .on_select_clip(cx.listener(|this, tid, cid, _, cx| {
-                            this.selected_track_id = Some(tid.clone());
-                            this.selected_clip_id = Some(cid.clone());
-                            this.piano_roll.update(cx, |st, cx| {
-                                st.select_clip(Some(cid.clone()));
+                        .on_select_clip(cx.listener(
+                            |this, (tid, cid): &(TrackId, ClipId), _, cx| {
+                                this.selected_track_id = Some(tid.clone());
+                                this.selected_clip_id = Some(cid.clone());
+                                this.piano_roll.update(cx, |st, cx| {
+                                    st.select_clip(Some(cid.clone()));
+                                    cx.notify();
+                                });
                                 cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                        .on_select_track(cx.listener(|this, tid, _, cx| {
-                            this.select_track(tid.clone(), cx);
-                        })),
+                            },
+                        ))
+                        .on_select_track(cx.listener(
+                            |this, tid: &TrackId, _, cx| {
+                                this.select_track(tid.clone(), cx);
+                            },
+                        )),
                     )
                     .into_any_element()
             })
@@ -185,12 +180,12 @@ impl Render for TimelineHarnessView {
             ts,
             ppq,
         )
-        .on_select_clip(cx.listener(|this, cid, _, cx| {
-            this.selected_clip_id = Some(cid);
+        .on_select_clip(cx.listener(|this, cid: &ClipId, _, cx| {
+            this.selected_clip_id = Some(cid.clone());
             cx.notify();
         }))
-        .on_command(cx.listener(|this, cmd, _, _| {
-            let _ = this.backend.send_command(cmd);
+        .on_command(cx.listener(|this, cmd: &ProjectCommand, _, _| {
+            let _ = this.backend.send_command(cmd.clone());
         }));
 
         div()
@@ -417,8 +412,18 @@ fn timeline_math_and_piano_roll_config_invariants() {
         resolve_note_draw_pitch(fs4, c_maj, false, ScoreClipMode::Grid),
         fs4
     );
-    assert!(!is_pitch_row_in_scale(fs4, c_maj, true, ScoreClipMode::Notes));
-    assert!(!is_pitch_row_in_scale(fs4, c_maj, false, ScoreClipMode::Grid));
+    assert!(!is_pitch_row_in_scale(
+        fs4,
+        c_maj,
+        true,
+        ScoreClipMode::Notes
+    ));
+    assert!(!is_pitch_row_in_scale(
+        fs4,
+        c_maj,
+        false,
+        ScoreClipMode::Grid
+    ));
 }
 
 #[gpui::test]
@@ -426,20 +431,25 @@ fn song_block_ruler_chord_track_and_midi_clip_selection(cx: &mut TestAppContext)
     let snap = build_fixture_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) = cx.add_window_view(
-        |_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx),
-    );
+    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) =
+        cx.add_window_view(|_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx));
     vcx.run_until_parked();
 
     // 1. Verify Song-Block Ruler proportional layout and LoopRange toggle on click.
-    let intro_sel = section_block_selector(&SectionId::new("sec_intro").unwrap());
-    let verse_sel = section_block_selector(&SectionId::new("sec_verse").unwrap());
+    assert_eq!(
+        section_block_selector(&SectionId::new("sec_intro").unwrap()),
+        "section-block-sec_intro"
+    );
+    assert_eq!(
+        section_block_selector(&SectionId::new("sec_verse").unwrap()),
+        "section-block-sec_verse"
+    );
     let intro_bounds = vcx
-        .debug_bounds(&intro_sel)
-        .unwrap_or_else(|| panic!("missing {intro_sel}"));
+        .debug_bounds("section-block-sec_intro")
+        .unwrap_or_else(|| panic!("missing section-block-sec_intro"));
     let verse_bounds = vcx
-        .debug_bounds(&verse_sel)
-        .unwrap_or_else(|| panic!("missing {verse_sel}"));
+        .debug_bounds("section-block-sec_verse")
+        .unwrap_or_else(|| panic!("missing section-block-sec_verse"));
     assert!(
         (f32::from(verse_bounds.origin.x) - f32::from(intro_bounds.origin.x) - 240.0).abs() < 1.0
     );
@@ -459,14 +469,17 @@ fn song_block_ruler_chord_track_and_midi_clip_selection(cx: &mut TestAppContext)
     );
 
     // 2. Verify Global Chord Track horizontal offsets match `(bar - 1 + (beat - 1) / 4) * 60.0`.
+    assert_eq!(chord_pill_selector(BarBeat::new(1, 1, 0)), "chord-pill-1.1");
+    assert_eq!(chord_pill_selector(BarBeat::new(3, 1, 0)), "chord-pill-3.1");
+    assert_eq!(chord_pill_selector(BarBeat::new(5, 3, 0)), "chord-pill-5.3");
     let c1_bounds = vcx
-        .debug_bounds(&chord_pill_selector(BarBeat::new(1, 1, 0)))
+        .debug_bounds("chord-pill-1.1")
         .unwrap_or_else(|| panic!("missing chord 1.1"));
     let c2_bounds = vcx
-        .debug_bounds(&chord_pill_selector(BarBeat::new(3, 1, 0)))
+        .debug_bounds("chord-pill-3.1")
         .unwrap_or_else(|| panic!("missing chord 3.1"));
     let c3_bounds = vcx
-        .debug_bounds(&chord_pill_selector(BarBeat::new(5, 3, 0)))
+        .debug_bounds("chord-pill-5.3")
         .unwrap_or_else(|| panic!("missing chord 5.3"));
     assert!((f32::from(c2_bounds.origin.x) - f32::from(c1_bounds.origin.x) - 120.0).abs() < 1.0);
     assert!((f32::from(c3_bounds.origin.x) - f32::from(c1_bounds.origin.x) - 270.0).abs() < 1.0);
@@ -474,10 +487,13 @@ fn song_block_ruler_chord_track_and_midi_clip_selection(cx: &mut TestAppContext)
     // 3. Verify MIDI Clip Arrangement Lane layout & click-to-select clip into Piano Roll.
     let trk_keys = TrackId::new("trk_keys").unwrap();
     let clip_verse_id = ClipId::new("clip_verse").unwrap();
-    let verse_clip_sel = midi_clip_selector(&trk_keys, &clip_verse_id);
+    assert_eq!(
+        midi_clip_selector(&trk_keys, &clip_verse_id),
+        "timeline-clip-trk_keys-clip_verse"
+    );
     let verse_clip_bounds = vcx
-        .debug_bounds(&verse_clip_sel)
-        .unwrap_or_else(|| panic!("missing {verse_clip_sel}"));
+        .debug_bounds("timeline-clip-trk_keys-clip_verse")
+        .unwrap_or_else(|| panic!("missing timeline-clip-trk_keys-clip_verse"));
 
     vcx.simulate_click(verse_clip_bounds.center(), Modifiers::none());
     vcx.run_until_parked();
@@ -494,9 +510,8 @@ fn piano_roll_add_clip_scale_lock_draw_and_percussion_exemption(cx: &mut TestApp
     let snap = build_fixture_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) = cx.add_window_view(
-        |_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx),
-    );
+    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) =
+        cx.add_window_view(|_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx));
     vcx.run_until_parked();
 
     // 1. Switch to empty MIDI track (`trk_lead` has 0 clips) and click `[+ Clip]`.
@@ -523,10 +538,11 @@ fn piano_roll_add_clip_scale_lock_draw_and_percussion_exemption(cx: &mut TestApp
     assert_eq!(lead_track.clips[0].id, created_clip_id);
     assert_eq!(lead_track.clips[0].bar_start, 1);
     assert_eq!(lead_track.clips[0].length_bars, 4);
-    assert!(
-        vcx.debug_bounds(&piano_roll_clip_pill_selector(&created_clip_id))
-            .is_some()
+    assert_eq!(
+        piano_roll_clip_pill_selector(&created_clip_id),
+        "piano-roll-clip-pill-clip_1"
     );
+    assert!(vcx.debug_bounds("piano-roll-clip-pill-clip_1").is_some());
 
     // 2. Select `1/8` grid resolution (`480` ticks at `960 PPQ`), then click out-of-scale `F#4` (`66`).
     let grid_eighth = vcx
@@ -544,7 +560,8 @@ fn piano_roll_add_clip_scale_lock_draw_and_percussion_exemption(cx: &mut TestApp
                 .grid_cell_point(fs4, Tick::new(0), 480, clip_ticks)
         })
         .unwrap_or_else(|| panic!("expected valid grid_cell_point for F#4"));
-    assert!(vcx.debug_bounds(&piano_roll_pitch_row_selector(66)).is_some());
+    assert_eq!(piano_roll_pitch_row_selector(66), "piano-roll-pitch-row-66");
+    assert!(vcx.debug_bounds("piano-roll-pitch-row-66").is_some());
 
     vcx.simulate_click(draw_pt, Modifiers::none());
     vcx.run_until_parked();
@@ -606,8 +623,7 @@ fn piano_roll_add_clip_scale_lock_draw_and_percussion_exemption(cx: &mut TestApp
         .unwrap();
     assert_eq!(updated_drums.clips[0].notes.len(), 1);
     assert_eq!(
-        updated_drums.clips[0].notes[0].pitch,
-        closed_hat,
+        updated_drums.clips[0].notes[0].pitch, closed_hat,
         "percussion/Grid clip must preserve chromatic pad pitch 42 without Scale-Lock snapping"
     );
 }
@@ -617,9 +633,8 @@ fn piano_roll_move_resize_velocity_humanize_delete_and_undo_redo(cx: &mut TestAp
     let snap = build_fixture_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) = cx.add_window_view(
-        |_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx),
-    );
+    let (view, vcx): (Entity<TimelineHarnessView>, &mut VisualTestContext) =
+        cx.add_window_view(|_window, cx| TimelineHarnessView::new(Arc::clone(&backend), snap, cx));
     vcx.run_until_parked();
 
     let trk_keys = TrackId::new("trk_keys").unwrap();
@@ -677,10 +692,7 @@ fn piano_roll_move_resize_velocity_humanize_delete_and_undo_redo(cx: &mut TestAp
                 .grid_cell_point(e4, Tick::new(960 + 960), 240, clip_ticks)
         })
         .unwrap_or_else(|| panic!("expected resize destination"));
-    let resize_release = point(
-        px(f32::from(resize_end_cell.x) - 4.0),
-        resize_grab.y,
-    );
+    let resize_release = point(px(f32::from(resize_end_cell.x) - 4.0), resize_grab.y);
 
     vcx.simulate_mouse_down(resize_grab, MouseButton::Left, Modifiers::none());
     vcx.simulate_mouse_move(resize_release, MouseButton::Left, Modifiers::none());
@@ -727,8 +739,7 @@ fn piano_roll_move_resize_velocity_humanize_delete_and_undo_redo(cx: &mut TestAp
     assert_eq!(zero_hum_clip.id, clip_intro_id);
     assert!(zero_hum_clip.humanize.amount.abs() < 1e-4);
     assert_eq!(
-        zero_hum_clip.notes[0].start_tick,
-        zero_hum_clip.notes[0].authored_start_tick,
+        zero_hum_clip.notes[0].start_tick, zero_hum_clip.notes[0].authored_start_tick,
         "0% humanize must align compiled start_tick with authored_start_tick"
     );
 

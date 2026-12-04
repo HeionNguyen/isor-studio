@@ -19,6 +19,5 @@ pub use piano_roll::{
     piano_roll_pitch_row_selector, resolve_note_draw_pitch,
 };
 pub use ruler::{
-    SongBlockRuler, section_block_selector, section_horizontal_bounds_px,
-    toggle_section_loop_range,
+    SongBlockRuler, section_block_selector, section_horizontal_bounds_px, toggle_section_loop_range,
 };

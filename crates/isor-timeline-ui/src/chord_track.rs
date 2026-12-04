@@ -153,12 +153,7 @@ impl RenderOnce for ChordTrackStrip {
             );
         } else {
             for chord in self.chords.iter() {
-                let left_px = chord_horizontal_offset_px(
-                    chord,
-                    self.time_signature,
-                    self.ppq,
-                    ppb,
-                );
+                let left_px = chord_horizontal_offset_px(chord, self.time_signature, self.ppq, ppb);
                 let selector = chord_pill_selector(chord.position);
                 lane = lane.child(
                     div()
