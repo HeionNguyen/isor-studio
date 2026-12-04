@@ -1,11 +1,12 @@
 //! Tonal Scale-Lock validator (`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md` §3.3.4).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use isor_core::{BarBeat, ClipId, Pitch, Scale, Tick, TimeSignature};
 use isor_protocol::{
-    ChordEvent, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind, ScoreDiagnosticSeverity,
-    ScoreSpan,
+    ChordEvent, CompiledMidiClip, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
+    ScoreDiagnosticSeverity, ScoreSpan,
 };
 
 use crate::chord::parse_chord_symbol;
@@ -31,12 +32,12 @@ fn bar_beat_to_session_tick(pos: BarBeat, time_signature: TimeSignature, ppq: u3
         .saturating_add(u64::from(pos.tick))
 }
 
-fn active_chord_at<'a>(
-    chords: &'a [ChordEvent],
+fn active_chord_at(
+    chords: &[ChordEvent],
     session_tick: u64,
     time_signature: TimeSignature,
     ppq: u32,
-) -> Option<&'a ChordEvent> {
+) -> Option<&ChordEvent> {
     chords
         .iter()
         .filter_map(|c| {
@@ -118,4 +119,70 @@ pub fn validate_scale_lock(
     }
 
     warnings
+}
+
+/// Evaluates Scale-Lock rules across an already-compiled [`CompiledMidiClip`] (for in-memory
+/// mutations such as `UpsertMidiClip`, note edits, or session key/chord changes).
+#[must_use]
+pub fn validate_clip_scale_lock(
+    clip: &CompiledMidiClip,
+    scale: Scale,
+    chords: &[ChordEvent],
+    time_signature: TimeSignature,
+    is_percussion: bool,
+) -> Vec<ScoreDiagnostic> {
+    if !scale.scale_lock || is_percussion || clip.mode == ScoreClipMode::Grid {
+        return Vec::new();
+    }
+    let candidates: Vec<ScaleLockNoteCandidate> = clip
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| ScaleLockNoteCandidate {
+            clip_id: clip.id.clone(),
+            clip_bar_start: clip.bar_start,
+            mode: clip.mode,
+            pitch: n.pitch,
+            authored_start_tick: n.authored_start_tick,
+            duration_ticks: n.duration_ticks,
+            span: ScoreSpan {
+                line: (idx as u32).saturating_add(1),
+                column: 1,
+                length: 1,
+            },
+        })
+        .collect();
+    validate_scale_lock(
+        &candidates,
+        scale,
+        chords,
+        time_signature,
+        clip.ppq,
+        is_percussion,
+    )
+}
+
+/// Evaluates Scale-Lock rules across a slice of `Arc`-wrapped [`CompiledMidiClip`]s.
+#[must_use]
+pub fn validate_clips_scale_lock(
+    clips: &[Arc<CompiledMidiClip>],
+    scale: Scale,
+    chords: &[ChordEvent],
+    time_signature: TimeSignature,
+    is_percussion: bool,
+) -> Vec<ScoreDiagnostic> {
+    if !scale.scale_lock || is_percussion {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for clip in clips {
+        out.extend(validate_clip_scale_lock(
+            clip,
+            scale,
+            chords,
+            time_signature,
+            is_percussion,
+        ));
+    }
+    out
 }

@@ -56,6 +56,18 @@ struct ParsedPatternNote {
     span: ScoreSpan,
 }
 
+fn is_musical_sharp(raw_line: &str, hash_idx: usize) -> bool {
+    let bytes = raw_line.as_bytes();
+    let Some(&prev) = hash_idx.checked_sub(1).and_then(|i| bytes.get(i)) else {
+        return false;
+    };
+    if matches!(prev, b'A'..=b'G' | b'a'..=b'g') {
+        return true;
+    }
+    let next = bytes.get(hash_idx + 1).copied();
+    matches!(prev, b'7' | b'9' | b'5' | b'(') && matches!(next, Some(b'5' | b'9' | b'1'))
+}
+
 fn strip_comment(raw_line: &str) -> &str {
     let mut in_quotes = false;
     let mut prev_escape = false;
@@ -70,7 +82,7 @@ fn strip_comment(raw_line: &str) -> &str {
             }
         } else if ch == '"' {
             in_quotes = true;
-        } else if ch == '#' {
+        } else if ch == '#' && !is_musical_sharp(raw_line, idx) {
             return &raw_line[..idx];
         }
     }
@@ -765,6 +777,8 @@ fn parse_clip_header(
     })
 }
 
+type BracedBodySlice<'a> = (u32, &'a str, usize, usize);
+
 /// Extracts `<mode_keyword> [res=<ratio>] {` header and collects interior lines/slices up to matching `}`.
 fn collect_braced_mode_body<'a>(
     lines: &'a [SourceLine<'a>],
@@ -772,9 +786,9 @@ fn collect_braced_mode_body<'a>(
     mode_kw: &str,
     clip_id: &ClipId,
     diagnostics: &mut Vec<ScoreDiagnostic>,
-) -> Option<(GridResolution, Vec<(u32, &'a str, usize, usize)>, usize)> {
+) -> Option<(GridResolution, Vec<BracedBodySlice<'a>>, usize)> {
     let first = lines[start_line_idx];
-    let (t_s, t_e, trimmed) = trimmed_bounds(first.code, 0);
+    let (t_s, t_e, _) = trimmed_bounds(first.code, 0);
     let after_kw_start = t_s + mode_kw.len();
     let rest = first.code.get(after_kw_start..t_e).unwrap_or("");
     let Some(open_rel) = rest.find('{') else {
@@ -1940,7 +1954,7 @@ pub fn compile_score(source: &str, ctx: &ScoreCompileContext<'_>) -> ScoreCompil
 
         let new_end_excl =
             u64::from(clip_header.bar_start) + u64::from(clip_header.length_bars);
-        if let Some((other_id, other_start, other_end)) =
+        if let Some((other_id, other_start, _)) =
             occupied_spans.iter().find(|(_, os, oe)| {
                 u64::from(clip_header.bar_start) < *oe && new_end_excl > u64::from(*os)
             })
@@ -2019,7 +2033,6 @@ pub fn compile_score(source: &str, ctx: &ScoreCompileContext<'_>) -> ScoreCompil
                         Some(clip_header.id.clone()),
                         "multiple authoring mode blocks inside single clip",
                     );
-                    b_idx = clip_body_end;
                     break;
                 }
                 clip_mode = Some(ScoreClipMode::Grid);
@@ -2054,7 +2067,6 @@ pub fn compile_score(source: &str, ctx: &ScoreCompileContext<'_>) -> ScoreCompil
                         Some(clip_header.id.clone()),
                         "multiple authoring mode blocks inside single clip",
                     );
-                    b_idx = clip_body_end;
                     break;
                 }
                 clip_mode = Some(ScoreClipMode::Voicing);
@@ -2097,7 +2109,6 @@ pub fn compile_score(source: &str, ctx: &ScoreCompileContext<'_>) -> ScoreCompil
                         Some(clip_header.id.clone()),
                         "multiple authoring mode blocks inside single clip",
                     );
-                    b_idx = clip_body_end;
                     break;
                 }
                 clip_mode = Some(ScoreClipMode::Notes);

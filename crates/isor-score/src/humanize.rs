@@ -125,6 +125,7 @@ pub struct AuthoredNoteInput {
 ///
 /// When `humanize.amount == 0.0`, `start_tick == authored_start_tick` (clamped within clip bounds)
 /// and `velocity == authored_velocity`.
+#[allow(clippy::too_many_arguments)]
 pub fn humanize_authored_notes(
     mut inputs: Vec<AuthoredNoteInput>,
     clip_bar_start: u32,

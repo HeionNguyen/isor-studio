@@ -95,7 +95,7 @@ impl ParsedChord {
                     continue;
                 }
                 let mut m = (48_u8 + self.root.semitone()).saturating_add(iv);
-                while m > MAX_MIDI && m >= 12 {
+                while m > MAX_MIDI {
                     m -= 12;
                 }
                 if m < MIN_MIDI {
