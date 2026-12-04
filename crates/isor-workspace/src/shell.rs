@@ -2,19 +2,19 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, CursorStyle, Element, ElementId, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    Pixels, SharedString, Style, StyleRefinement, Styled, Subscription, Task, Window, div, fill,
-    point, px, size,
+    AnyElement, App, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, MouseDownEvent, SharedString, Subscription, Task, Window, div, px,
 };
-use isor_core::{PitchClass, SamplePos, Scale, TrackId};
+use isor_core::{ClipId, SamplePos, Scale, TrackId};
 use isor_protocol::{
-    AbSlot, BackendEvent, CrewChatRequest, CrewRole, ProjectCommand, RealtimeTelemetryReader,
-    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot, async_channel,
+    AbSlot, BackendEvent, CrewChatRequest, CrewRole, LoopRange, ProjectCommand,
+    RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot,
+    async_channel,
 };
+use isor_timeline_ui::{ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, SongBlockRuler};
 use isor_ui_kit::{
     Fader, FaderChangeEvent, NormalizedValue, PeakMeter, RotaryKnob, StudioButton,
-    StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db, parse_hex_color,
+    StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
 };
 
 use crate::actions::{
@@ -31,133 +31,6 @@ use crate::state::{
     parse_crew_chat_request, scale_mode_label,
 };
 
-/// Lock-free custom [`Element`] painting the vertical playhead line over Zone 2 arrangement lanes.
-///
-/// Reads `playhead_samples()` and `sample_rate()` directly during [`Element::paint`] without
-/// emitting GPUI `cx.notify()` notifications.
-struct TimelinePlayheadOverlay {
-    telemetry: Arc<dyn RealtimeTelemetryReader>,
-    bpm: f64,
-    ticks_per_bar: u64,
-    ppq: u32,
-    pixels_per_bar: f32,
-    style: StyleRefinement,
-}
-
-impl TimelinePlayheadOverlay {
-    fn new(
-        telemetry: Arc<dyn RealtimeTelemetryReader>,
-        bpm: f64,
-        ticks_per_bar: u64,
-        ppq: u32,
-        pixels_per_bar: f32,
-    ) -> Self {
-        Self {
-            telemetry,
-            bpm,
-            ticks_per_bar: ticks_per_bar.max(1),
-            ppq: ppq.max(8),
-            pixels_per_bar,
-            style: StyleRefinement::default(),
-        }
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .right_0()
-    }
-}
-
-impl Styled for TimelinePlayheadOverlay {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-impl IntoElement for TimelinePlayheadOverlay {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for TimelinePlayheadOverlay {
-    type RequestLayoutState = Style;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some(ElementId::Name(SharedString::from(
-            "timeline-playhead-overlay",
-        )))
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.refine(&self.style);
-        let layout_id = window.request_layout(style.clone(), [], cx);
-        (layout_id, style)
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let samples = self.telemetry.playhead_samples();
-        let sr = self.telemetry.sample_rate().max(1);
-        let safe_bpm = if self.bpm.is_finite() && self.bpm > 0.0 {
-            self.bpm
-        } else {
-            120.0
-        };
-        let seconds = (samples as f64) / f64::from(sr);
-        let ticks = (seconds * (safe_bpm / 60.0) * f64::from(self.ppq)).max(0.0);
-        let bars_elapsed = (ticks / (self.ticks_per_bar as f64)) as f32;
-        let offset_px = bars_elapsed * self.pixels_per_bar;
-
-        let w = f32::from(bounds.size.width);
-        let h = f32::from(bounds.size.height);
-        if offset_px < 0.0 || offset_px > w || h <= 0.0 {
-            return;
-        }
-
-        let theme = StudioTheme::global_or_default(cx);
-        let line_x = f32::from(bounds.origin.x) + offset_px;
-        let top_y = f32::from(bounds.origin.y);
-        window.paint_quad(fill(
-            Bounds::new(point(px(line_x), px(top_y)), size(px(1.5), px(h))),
-            theme.accent_play,
-        ));
-    }
-}
-
 /// Single-Window 4-Zone Linear GPUI Shell for `isor-studio`.
 pub struct IsorWorkspace {
     telemetry: Arc<dyn RealtimeTelemetryReader>,
@@ -165,6 +38,8 @@ pub struct IsorWorkspace {
     snapshot: SessionViewSnapshot,
     layout: WorkspaceLayoutConfig,
     selected_track_id: Option<TrackId>,
+    selected_clip_id: Option<ClipId>,
+    piano_roll: Entity<PianoRollState>,
     macro_values: [NormalizedValue; 8],
     explicit_crew_target: Option<CrewRole>,
     chat_draft: String,
@@ -173,6 +48,7 @@ pub struct IsorWorkspace {
     workspace_focus: FocusHandle,
     chat_input_focus: FocusHandle,
     _focus_subscriptions: [Subscription; 2],
+    _piano_roll_subscription: Subscription,
     _dispatch_task: Task<()>,
     _event_task: Task<()>,
 }
@@ -212,15 +88,16 @@ impl IsorWorkspace {
         let event_rx = backend.subscribe_events();
         let (dispatch_tx, dispatch_rx) =
             async_channel::bounded::<BackendDispatchJob>(DEFAULT_COMMAND_QUEUE_CAPACITY);
-        let (error_tx, error_rx) =
-            async_channel::bounded::<String>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let (error_tx, error_rx) = async_channel::bounded::<String>(DEFAULT_COMMAND_QUEUE_CAPACITY);
 
         let bg_backend = Arc::clone(&backend);
         let dispatch_worker = cx.background_executor().spawn(async move {
             while let Ok(job) = dispatch_rx.recv().await {
                 let outcome = match job {
                     BackendDispatchJob::Command(cmd) => bg_backend.send_command(cmd),
-                    BackendDispatchJob::ChatTurn(req) => bg_backend.submit_chat_turn(req).map(|_| ()),
+                    BackendDispatchJob::ChatTurn(req) => {
+                        bg_backend.submit_chat_turn(req).map(|_| ())
+                    }
                 };
                 if let Err(err) = outcome {
                     let _ = error_tx.try_send(err.to_string());
@@ -267,6 +144,19 @@ impl IsorWorkspace {
         workspace_focus.focus(window);
 
         let selected_track_id = initial_snapshot.tracks.first().map(|t| t.id.clone());
+        let initial_track_ref = selected_track_id
+            .as_ref()
+            .and_then(|tid| initial_snapshot.tracks.iter().find(|t| &t.id == tid))
+            .map(Arc::as_ref);
+        let piano_roll = cx.new(|_| {
+            let mut state = PianoRollState::default();
+            state.sync_with_track(initial_track_ref);
+            state
+        });
+        let selected_clip_id = piano_roll.read(cx).selected_clip_id().cloned();
+        let piano_roll_sub = cx.observe(&piano_roll, |_, _, cx| {
+            cx.notify();
+        });
 
         Self {
             telemetry,
@@ -274,6 +164,8 @@ impl IsorWorkspace {
             snapshot: initial_snapshot,
             layout: WorkspaceLayoutConfig::default(),
             selected_track_id,
+            selected_clip_id,
+            piano_roll,
             macro_values: [NormalizedValue::HALF; 8],
             explicit_crew_target: None,
             chat_draft: String::new(),
@@ -282,6 +174,7 @@ impl IsorWorkspace {
             workspace_focus,
             chat_input_focus,
             _focus_subscriptions: [on_chat_focus, on_chat_blur],
+            _piano_roll_subscription: piano_roll_sub,
             _dispatch_task: dispatch_task,
             _event_task: event_task,
         }
@@ -334,8 +227,55 @@ impl IsorWorkspace {
     pub fn select_track(&mut self, track_id: Option<TrackId>, cx: &mut Context<Self>) {
         if self.selected_track_id != track_id {
             self.selected_track_id = track_id;
+            let active_track = self
+                .selected_track_id
+                .as_ref()
+                .and_then(|tid| self.snapshot.tracks.iter().find(|t| &t.id == tid))
+                .map(Arc::as_ref);
+            self.piano_roll.update(cx, |st, _| {
+                st.select_clip(None);
+                st.sync_with_track(active_track);
+            });
+            self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
             cx.notify();
         }
+    }
+
+    #[must_use]
+    pub fn selected_clip_id(&self) -> Option<&ClipId> {
+        self.selected_clip_id.as_ref()
+    }
+
+    #[must_use]
+    pub fn piano_roll_state(&self) -> &Entity<PianoRollState> {
+        &self.piano_roll
+    }
+
+    /// Selects `(track_id, clip_id)` and optionally opens Zone 3 Tab 1 (`PianoRoll`).
+    pub fn select_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        open_piano_roll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_track_id = Some(track_id.clone());
+        self.selected_clip_id = Some(clip_id.clone());
+        let active_track = self
+            .snapshot
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(Arc::as_ref);
+        self.piano_roll.update(cx, |st, _| {
+            st.select_clip(Some(clip_id));
+            st.sync_with_track(active_track);
+        });
+        if open_piano_roll {
+            self.layout.bottom_drawer_open = true;
+            self.layout.active_inspector_tab = InspectorTab::PianoRoll;
+        }
+        cx.notify();
     }
 
     #[must_use]
@@ -446,7 +386,21 @@ impl IsorWorkspace {
                     .is_some_and(|sel| next.tracks.iter().any(|t| &t.id == sel));
                 if !selected_exists {
                     self.selected_track_id = next.tracks.first().map(|t| t.id.clone());
+                    self.selected_clip_id = None;
                 }
+                let active_track = self
+                    .selected_track_id
+                    .as_ref()
+                    .and_then(|sel| next.tracks.iter().find(|t| &t.id == sel))
+                    .map(Arc::as_ref);
+                let desired_clip = self.selected_clip_id.clone();
+                self.piano_roll.update(cx, |st, _| {
+                    if desired_clip.is_some() {
+                        st.select_clip(desired_clip);
+                    }
+                    st.sync_with_track(active_track);
+                });
+                self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
                 self.snapshot = next;
             }
             BackendEvent::TurnStarted { turn_id, role } => {
@@ -529,12 +483,7 @@ impl IsorWorkspace {
         cx.notify();
     }
 
-    fn on_focus_chat_action(
-        &mut self,
-        _: &FocusChat,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_focus_chat_action(&mut self, _: &FocusChat, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_chat_input(window, cx);
     }
 
@@ -620,11 +569,7 @@ impl IsorWorkspace {
     // --- Zone Renderers ---
 
     #[allow(clippy::too_many_lines)]
-    fn render_zone1_top_bar(
-        &self,
-        theme: &StudioTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_zone1_top_bar(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
         let transport = &self.snapshot.transport;
         let (_, bbt_clock, wall_clock) = format_playhead_clocks(
             self.telemetry.playhead_samples(),
@@ -694,9 +639,11 @@ impl IsorWorkspace {
                         .variant(StudioButtonVariant::Play)
                         .active(transport.is_playing)
                         .debug_selector("transport-play-toggle")
-                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                            ws.toggle_play_command(cx);
-                        })),
+                        .on_click(cx.listener(
+                            |ws, _: &ClickEvent, _, cx| {
+                                ws.toggle_play_command(cx);
+                            },
+                        )),
                     )
                     .child(
                         StudioButton::new("transport-rewind-btn", "|<")
@@ -784,8 +731,7 @@ impl IsorWorkspace {
                             .size(StudioButtonSize::Compact)
                             .active(scale.scale_lock)
                             .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                                let flipped =
-                                    Scale::new(scale.root, scale.mode, !scale.scale_lock);
+                                let flipped = Scale::new(scale.root, scale.mode, !scale.scale_lock);
                                 ws.dispatch_project_command(ProjectCommand::SetScale(flipped), cx);
                             })),
                     ),
@@ -866,97 +812,33 @@ impl IsorWorkspace {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_zone2_timeline(
-        &self,
-        theme: &StudioTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_zone2_timeline(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
         let total_bars = compute_timeline_bar_span(&self.snapshot);
         let px_per_bar = self.layout.pixels_per_bar;
-        let ticks_per_bar = self
-            .snapshot
-            .transport
-            .time_signature
-            .ticks_per_bar(self.snapshot.transport.ppq);
+        let ts = self.snapshot.transport.time_signature;
+        let ppq = self.snapshot.transport.ppq;
 
-        let section_blocks: Vec<_> = if self.snapshot.sections.is_empty() {
-            vec![
-                div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(format!(
-                        "1..{total_bars} bars (No arrangement sections)"
-                    )))
-                    .into_any_element(),
-            ]
-        } else {
-            self.snapshot
-                .sections
-                .iter()
-                .map(|section| {
-                    let accent =
-                        parse_hex_color(&section.color).unwrap_or(theme.accent_primary);
-                    let width_px = (section.length_bars as f32 * px_per_bar).max(56.0);
-                    div()
-                        .w(px(width_px))
-                        .h(px(22.0))
-                        .px(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(theme.panel_secondary)
-                        .border_1()
-                        .border_color(accent)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_primary)
-                                .child(SharedString::from(section.name.to_string())),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(theme.text_secondary)
-                                .child(SharedString::from(format!("{}b", section.length_bars))),
-                        )
-                        .into_any_element()
-                })
-                .collect()
-        };
+        let ruler = SongBlockRuler::new(
+            "timeline-section-ruler",
+            Arc::clone(&self.snapshot.sections),
+            total_bars,
+            px_per_bar,
+        )
+        .header_width_px(TRACK_HEADER_WIDTH_PX)
+        .loop_range(self.snapshot.transport.loop_range)
+        .on_loop_change(cx.listener(|ws, next_loop: &Option<LoopRange>, _, cx| {
+            ws.dispatch_project_command(ProjectCommand::SetLoopRange(*next_loop), cx);
+        }));
 
-        let chord_pills: Vec<_> = if self.snapshot.chords.is_empty() {
-            vec![
-                div()
-                    .px(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child("No global chords")
-                    .into_any_element(),
-            ]
-        } else {
-            self.snapshot
-                .chords
-                .iter()
-                .map(|chord| {
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .text_size(px(11.0))
-                        .text_color(theme.accent_loop)
-                        .child(SharedString::from(chord.to_wire_string()))
-                        .into_any_element()
-                })
-                .collect()
-        };
+        let chord_strip = ChordTrackStrip::new(
+            "timeline-chord-strip",
+            Arc::clone(&self.snapshot.chords),
+            ts,
+            ppq,
+            total_bars,
+            px_per_bar,
+        )
+        .header_width_px(TRACK_HEADER_WIDTH_PX);
 
         let track_rows: Vec<_> = if self.snapshot.tracks.is_empty() {
             vec![
@@ -972,7 +854,7 @@ impl IsorWorkspace {
                 .tracks
                 .iter()
                 .enumerate()
-                .map(|(idx, track)| self.render_track_row(idx, track, ticks_per_bar, theme, cx))
+                .map(|(idx, track)| self.render_track_row(idx, track, total_bars, theme, cx))
                 .collect()
         };
 
@@ -995,85 +877,8 @@ impl IsorWorkspace {
                     }
                 }),
             )
-            // Song-Block Section Ruler
-            .child(
-                div()
-                    .id("timeline-section-ruler")
-                    .debug_selector(|| "timeline-section-ruler".to_owned())
-                    .h(px(28.0))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(theme.panel_primary)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(TRACK_HEADER_WIDTH_PX))
-                            .h_full()
-                            .px(px(10.0))
-                            .border_r_1()
-                            .border_color(theme.border_strong)
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_secondary)
-                            .child("SECTIONS"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .px(px(6.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .overflow_hidden()
-                            .children(section_blocks),
-                    ),
-            )
-            // Global Chord Strip
-            .child(
-                div()
-                    .id("timeline-chord-strip")
-                    .debug_selector(|| "timeline-chord-strip".to_owned())
-                    .h(px(24.0))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(theme.panel_primary)
-                    .border_b_1()
-                    .border_color(theme.border_strong)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(TRACK_HEADER_WIDTH_PX))
-                            .h_full()
-                            .px(px(10.0))
-                            .border_r_1()
-                            .border_color(theme.border_strong)
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_secondary)
-                            .child("CHORDS"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .px(px(6.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .children(chord_pills),
-                    ),
-            )
-            // Track Headers & Arrangement Lanes
+            .child(ruler)
+            .child(chord_strip)
             .child(
                 div()
                     .flex_1()
@@ -1091,7 +896,7 @@ impl IsorWorkspace {
         &self,
         idx: usize,
         track: &Arc<TrackSnapshot>,
-        ticks_per_bar: u64,
+        total_bars: u64,
         theme: &StudioTheme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1114,12 +919,29 @@ impl IsorWorkspace {
         let track_id_solo = track.id.clone();
         let current_mute = track.mute;
         let current_solo = track.solo;
-        let clip_summary = match (&track.score_file, &track.rack_file) {
-            (Some(score), Some(rack)) => format!("{score} · {rack}"),
-            (Some(score), None) => score.to_string(),
-            (None, Some(rack)) => rack.to_string(),
-            (None, None) => "Empty lane".to_owned(),
-        };
+
+        let clip_lane = MidiClipLane::new(
+            SharedString::from(format!("timeline-lane-{}", track.id)),
+            Arc::clone(track),
+            self.snapshot.transport.time_signature,
+            self.snapshot.transport.ppq,
+            total_bars,
+            self.layout.pixels_per_bar,
+        )
+        .bpm(self.snapshot.transport.bpm)
+        .track_selected(is_selected)
+        .selected_clip_id(if is_selected {
+            self.selected_clip_id.clone()
+        } else {
+            None
+        })
+        .telemetry(Arc::clone(&self.telemetry))
+        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), _, cx| {
+            ws.select_clip(tid.clone(), cid.clone(), true, cx);
+        }))
+        .on_select_track(cx.listener(|ws, tid: &TrackId, _, cx| {
+            ws.select_track(Some(tid.clone()), cx);
+        }));
 
         div()
             .id(SharedString::from(format!("track-row-{}", track.id)))
@@ -1188,15 +1010,17 @@ impl IsorWorkspace {
                                 )
                                 .size(StudioButtonSize::Compact)
                                 .active(current_mute)
-                                .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(
-                                        ProjectCommand::SetTrackMute {
-                                            track_id: track_id_mute.clone(),
-                                            mute: !current_mute,
-                                        },
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |ws, _: &ClickEvent, _, cx| {
+                                        ws.dispatch_project_command(
+                                            ProjectCommand::SetTrackMute {
+                                                track_id: track_id_mute.clone(),
+                                                mute: !current_mute,
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 StudioButton::new(
@@ -1205,15 +1029,17 @@ impl IsorWorkspace {
                                 )
                                 .size(StudioButtonSize::Compact)
                                 .active(current_solo)
-                                .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(
-                                        ProjectCommand::SetTrackSolo {
-                                            track_id: track_id_solo.clone(),
-                                            solo: !current_solo,
-                                        },
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |ws, _: &ClickEvent, _, cx| {
+                                        ws.dispatch_project_command(
+                                            ProjectCommand::SetTrackSolo {
+                                                track_id: track_id_solo.clone(),
+                                                solo: !current_solo,
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 PeakMeter::from_telemetry(
@@ -1226,36 +1052,7 @@ impl IsorWorkspace {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .relative()
-                    .px(px(8.0))
-                    .bg(theme.surface_canvas)
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(theme.panel_primary)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(SharedString::from(clip_summary)),
-                    )
-                    .child(TimelinePlayheadOverlay::new(
-                        Arc::clone(&self.telemetry),
-                        self.snapshot.transport.bpm,
-                        ticks_per_bar,
-                        self.snapshot.transport.ppq,
-                        self.layout.pixels_per_bar,
-                    )),
-            )
+            .child(clip_lane)
             .into_any_element()
     }
 
@@ -1290,7 +1087,7 @@ impl IsorWorkspace {
             .collect();
 
         let tab_body = match active_tab {
-            InspectorTab::PianoRoll => self.render_piano_roll_tab(selected_track, theme),
+            InspectorTab::PianoRoll => self.render_piano_roll_tab(selected_track, cx),
             InspectorTab::MacroRackAndDevices => {
                 self.render_macro_rack_tab(selected_track, theme, cx)
             }
@@ -1353,60 +1150,24 @@ impl IsorWorkspace {
     fn render_piano_roll_tab(
         &self,
         selected_track: Option<&Arc<TrackSnapshot>>,
-        theme: &StudioTheme,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let scale = self.snapshot.transport.scale;
-        let pitch_badges = PitchClass::ALL.into_iter().rev().map(|pc| {
-            let in_scale = scale.contains_class(pc);
-            div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(3.0))
-                .bg(if in_scale {
-                    theme.panel_active
-                } else {
-                    theme.surface_input
-                })
-                .border_1()
-                .border_color(if in_scale {
-                    theme.accent_primary
-                } else {
-                    theme.border_subtle
-                })
-                .text_size(px(10.0))
-                .text_color(if in_scale {
-                    theme.text_primary
-                } else {
-                    theme.text_muted
-                })
-                .child(SharedString::from(pc.to_string()))
-        });
-
-        let score_info = match selected_track.and_then(|t| t.score_file.as_ref()) {
-            Some(score) => format!("Scale-Locked Piano Roll — {score}"),
-            None => "Scale-Locked Piano Roll — Select a MIDI track to edit notes".to_owned(),
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(score_info)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .children(pitch_badges),
-            )
-            .into_any_element()
+        PianoRoll::new(
+            "workspace-piano-roll",
+            self.piano_roll.clone(),
+            selected_track.cloned(),
+            self.snapshot.transport.scale,
+            self.snapshot.transport.time_signature,
+            self.snapshot.transport.ppq,
+        )
+        .on_select_clip(cx.listener(|ws, cid: &ClipId, _, cx| {
+            ws.selected_clip_id = Some(cid.clone());
+            cx.notify();
+        }))
+        .on_command(cx.listener(|ws, cmd: &ProjectCommand, _, cx| {
+            ws.dispatch_project_command(cmd.clone(), cx);
+        }))
+        .into_any_element()
     }
 
     fn render_macro_rack_tab(
@@ -1431,10 +1192,12 @@ impl IsorWorkspace {
                     current,
                 )
                 .default_value(0.5)
-                .on_change(cx.listener(move |ws, next_val: &NormalizedValue, _, cx| {
-                    ws.macro_values[slot_idx] = *next_val;
-                    cx.notify();
-                }))
+                .on_change(cx.listener(
+                    move |ws, next_val: &NormalizedValue, _, cx| {
+                        ws.macro_values[slot_idx] = *next_val;
+                        cx.notify();
+                    },
+                ))
             })
             .collect();
 
@@ -1497,16 +1260,18 @@ impl IsorWorkspace {
                         .diameter(px(26.0))
                         .bipolar(true)
                         .default_value(0.5)
-                        .on_change(cx.listener(move |ws, norm_val: &NormalizedValue, _, cx| {
-                            let pan = RotaryKnob::normalized_to_pan(*norm_val);
-                            ws.dispatch_project_command(
-                                ProjectCommand::SetTrackPan {
-                                    track_id: track_id_pan.clone(),
-                                    pan,
-                                },
-                                cx,
-                            );
-                        })),
+                        .on_change(cx.listener(
+                            move |ws, norm_val: &NormalizedValue, _, cx| {
+                                let pan = RotaryKnob::normalized_to_pan(*norm_val);
+                                ws.dispatch_project_command(
+                                    ProjectCommand::SetTrackPan {
+                                        track_id: track_id_pan.clone(),
+                                        pan,
+                                    },
+                                    cx,
+                                );
+                            },
+                        )),
                     )
                     .child(
                         div()
@@ -1673,7 +1438,11 @@ impl IsorWorkspace {
                             "[{} · Turn #{}] {}",
                             crew_role_tag(*role),
                             turn_id.0,
-                            if *completed { "Completed" } else { "Working..." }
+                            if *completed {
+                                "Completed"
+                            } else {
+                                "Working..."
+                            }
                         )))
                         .into_any_element(),
                     ChatEntry::Diagnostic { message } => div()
@@ -1818,17 +1587,12 @@ impl IsorWorkspace {
         .into_any_element()
     }
 
-    fn render_sticky_ab_bar(
-        &self,
-        theme: &StudioTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_sticky_ab_bar(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
         let active_slot = self.snapshot.active_ab_slot;
-        let diff_summary = self
-            .snapshot
-            .pending_diff
-            .as_ref()
-            .map_or_else(|| "Pending Studio Crew Preview".to_owned(), |d| d.summary.to_string());
+        let diff_summary = self.snapshot.pending_diff.as_ref().map_or_else(
+            || "Pending Studio Crew Preview".to_owned(),
+            |d| d.summary.to_string(),
+        );
 
         let metrics_text = self.snapshot.pending_diff.as_ref().map(|diff| {
             let lufs = diff

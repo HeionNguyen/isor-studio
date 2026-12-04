@@ -244,6 +244,15 @@ pub fn compute_timeline_bar_span(snapshot: &SessionViewSnapshot) -> u64 {
         }
     }
 
+    for track in snapshot.tracks.iter() {
+        for clip in track.clips.iter() {
+            let clip_end = clip.end_bar_exclusive();
+            if clip_end > max_bar_exclusive {
+                max_bar_exclusive = clip_end;
+            }
+        }
+    }
+
     if let Some(loop_range) = snapshot.transport.loop_range {
         let loop_end = u64::from(loop_range.end_bar);
         if loop_end > max_bar_exclusive {
