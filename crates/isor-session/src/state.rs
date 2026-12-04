@@ -1127,12 +1127,12 @@ impl SessionStore {
 
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        !self.has_pending_preview() && !self.undo_stack.is_empty()
     }
 
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        !self.has_pending_preview() && !self.redo_stack.is_empty()
     }
 
     #[must_use]
@@ -1393,12 +1393,24 @@ impl SessionStore {
                 self.active_ab_slot = AbSlot::OriginalA;
             }
             ProjectCommand::Undo => {
+                if self.preview.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Undo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
                 if let Some(prev) = self.undo_stack.pop_back() {
                     let current = std::mem::replace(&mut self.base_state, prev);
                     self.redo_stack.push(current);
                 }
             }
             ProjectCommand::Redo => {
+                if self.preview.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Redo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
                 if let Some(next) = self.redo_stack.pop() {
                     let current = std::mem::replace(&mut self.base_state, next);
                     self.push_undo_entry(current);

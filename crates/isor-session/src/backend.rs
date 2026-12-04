@@ -127,6 +127,7 @@ struct BackendInner {
     store: SessionStore,
     subscribers: Vec<async_channel::Sender<BackendEvent>>,
     event_capacity: usize,
+    open_epoch: u64,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -184,6 +185,7 @@ impl SessionBackend {
                 store,
                 subscribers: Vec::new(),
                 event_capacity: event_capacity.max(1),
+                open_epoch: 0,
             })),
         }
     }
@@ -228,29 +230,10 @@ impl SessionBackend {
         guard.subscribers.len()
     }
 
-    fn collect_active_subscribers(inner: &mut BackendInner) -> Vec<async_channel::Sender<BackendEvent>> {
-        inner.subscribers.retain(|tx| !tx.is_closed());
-        inner.subscribers.clone()
-    }
-
-    fn broadcast_outside_lock(
-        &self,
-        senders: &[async_channel::Sender<BackendEvent>],
-        event: BackendEvent,
-    ) {
-        let mut any_closed = false;
-        for tx in senders {
-            if matches!(
-                tx.try_send(event.clone()),
-                Err(async_channel::TrySendError::Closed(_))
-            ) {
-                any_closed = true;
-            }
-        }
-        if any_closed {
-            let mut guard = lock_unpoisoned(&self.inner);
-            guard.subscribers.retain(|tx| !tx.is_closed());
-        }
+    fn broadcast(inner: &mut BackendInner, event: BackendEvent) {
+        inner
+            .subscribers
+            .retain(|tx| tx.force_send(event.clone()).is_ok());
     }
 }
 
@@ -260,28 +243,29 @@ impl StudioBackendHandle for SessionBackend {
     }
 
     fn send_command(&self, cmd: ProjectCommand) -> Result<(), ProtocolError> {
-        let (snapshot, senders) = match cmd {
+        match cmd {
             ProjectCommand::OpenProject { path } => {
                 let sample_rate = self.telemetry.sample_rate();
                 let loaded = load_isor_folder(&path, sample_rate)?;
-                self.telemetry.set_playhead_samples(0);
 
                 let mut guard = lock_unpoisoned(&self.inner);
+                guard.open_epoch = guard.open_epoch.wrapping_add(1);
+                self.telemetry.set_playhead_samples(0);
                 let snap = guard.store.install_opened_project(path, loaded);
-                let subs = Self::collect_active_subscribers(&mut guard);
-                (snap, subs)
+                Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
             }
             ProjectCommand::SaveProject { path } => {
-                let state_to_save = {
+                let (state_to_save, captured_epoch) = {
                     let guard = lock_unpoisoned(&self.inner);
-                    guard.store.base_state().clone()
+                    (guard.store.base_state().clone(), guard.open_epoch)
                 };
                 save_isor_folder(&path, &state_to_save)?;
 
                 let mut guard = lock_unpoisoned(&self.inner);
-                let snap = guard.store.mark_project_saved(path);
-                let subs = Self::collect_active_subscribers(&mut guard);
-                (snap, subs)
+                if guard.open_epoch == captured_epoch {
+                    let snap = guard.store.mark_project_saved(path);
+                    Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+                }
             }
             other => {
                 let seek_pos = match &other {
@@ -293,12 +277,10 @@ impl StudioBackendHandle for SessionBackend {
                 if let Some(samples) = seek_pos {
                     self.telemetry.set_playhead_samples(samples);
                 }
-                let subs = Self::collect_active_subscribers(&mut guard);
-                (snap, subs)
+                Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
             }
-        };
+        }
 
-        self.broadcast_outside_lock(&senders, BackendEvent::SnapshotUpdated(snapshot));
         Ok(())
     }
 
@@ -308,14 +290,11 @@ impl StudioBackendHandle for SessionBackend {
                 "chat prompt must not be empty".to_owned(),
             ));
         }
-        let turn_id = TurnId(self.next_turn_id.fetch_add(1, Ordering::Relaxed));
         let role = req.explicit_target.unwrap_or(CrewRole::Producer);
 
-        let senders = {
-            let mut guard = lock_unpoisoned(&self.inner);
-            Self::collect_active_subscribers(&mut guard)
-        };
-        self.broadcast_outside_lock(&senders, BackendEvent::TurnStarted { turn_id, role });
+        let mut guard = lock_unpoisoned(&self.inner);
+        let turn_id = TurnId(self.next_turn_id.fetch_add(1, Ordering::Relaxed));
+        Self::broadcast(&mut guard, BackendEvent::TurnStarted { turn_id, role });
         Ok(turn_id)
     }
 
@@ -324,7 +303,7 @@ impl StudioBackendHandle for SessionBackend {
         guard.subscribers.retain(|tx| !tx.is_closed());
         let (tx, rx) = async_channel::bounded(guard.event_capacity);
         let initial_snapshot = guard.store.snapshot();
-        let _ = tx.try_send(BackendEvent::SnapshotUpdated(initial_snapshot));
+        let _ = tx.force_send(BackendEvent::SnapshotUpdated(initial_snapshot));
         guard.subscribers.push(tx);
         rx
     }
