@@ -687,17 +687,19 @@ fn studio_backend_handle_commands_sections_chords_persistence_and_bounded_broadc
     let direct_opened = SessionBackend::open(&save_dir, DEFAULT_SAMPLE_RATE)?;
     assert_eq!(direct_opened.base_state(), backend.base_state());
 
-    // Drop `rx_2` and verify subscriber pruning + bounded channel non-blocking overflow safety.
+    // Drop `rx_2` and verify subscriber pruning + bounded ring-buffer oldest-eviction (`force_send`).
     drop(rx_2);
     let total_burst = DEFAULT_EVENT_CHANNEL_CAPACITY + 40;
     for i in 0..total_burst {
-        let bpm = 90.0 + (i % 30) as f64;
+        let bpm = 90.0 + (i as f64) * 0.5;
         backend.send_command(ProjectCommand::SetBpm(bpm))?;
     }
     assert_eq!(backend.subscriber_count(), 1);
 
-    // Drain `rx_1` and verify revisions are strictly monotonic without blocking.
+    // Drain `rx_1`: revisions must be strictly monotonic and the final item must match
+    // `backend.snapshot()` (oldest stale snapshots evicted, zero tail-drop).
     let mut prev_rev: Option<RevisionId> = None;
+    let mut last_drained_snap: Option<SessionViewSnapshot> = None;
     let mut drained_count = 0usize;
     while let Ok(ev) = rx_1.try_recv() {
         if let BackendEvent::SnapshotUpdated(snap) = ev {
@@ -705,10 +707,17 @@ fn studio_backend_handle_commands_sections_chords_persistence_and_bounded_broadc
                 assert!(snap.revision_id.as_u64() > prev.as_u64());
             }
             prev_rev = Some(snap.revision_id);
+            last_drained_snap = Some(snap);
             drained_count += 1;
         }
     }
     assert_eq!(drained_count, DEFAULT_EVENT_CHANNEL_CAPACITY);
+    let expected_post_burst = backend.snapshot();
+    assert_eq!(
+        last_drained_snap.as_ref().map(|s| s.revision_id),
+        Some(expected_post_burst.revision_id)
+    );
+    assert_eq!(last_drained_snap.as_ref(), Some(&expected_post_burst));
 
     // Now that `rx_1` has room again, `submit_chat_turn` and `SetMasterGainDb` deliver immediately.
     let turn_id = backend.submit_chat_turn(CrewChatRequest {
@@ -732,5 +741,198 @@ fn studio_backend_handle_commands_sections_chords_persistence_and_bounded_broadc
     ));
 
     let _ = DEFAULT_PPQ;
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_are_blocked_during_pending_preview_without_mutating_history()
+-> Result<(), ProtocolError> {
+    let mut store = SessionStore::new(SessionState::default());
+
+    // Build non-empty `undo_stack` (depth = 2) and non-empty `redo_stack` (depth = 1).
+    let _ = store.apply_command(ProjectCommand::SetTitle("Session Alpha".to_owned()))?;
+    let _ = store.apply_command(ProjectCommand::SetBpm(96.0))?;
+    let _ = store.apply_command(ProjectCommand::SetBpm(104.0))?;
+    let pre_preview_snap = store.apply_command(ProjectCommand::Undo)?;
+    assert_eq!(pre_preview_snap.transport.bpm, 96.0);
+    assert_eq!(store.undo_depth(), 2);
+    assert_eq!(store.redo_depth(), 1);
+    assert!(pre_preview_snap.can_undo);
+    assert!(pre_preview_snap.can_redo);
+
+    // Enter PreviewBranch and apply a PreviewB edit.
+    let preview_start = store.apply_command(ProjectCommand::BeginPreview {
+        summary: "Crew Groove Variation".to_owned(),
+    })?;
+    assert!(preview_start.has_pending_preview);
+    assert!(!preview_start.can_undo);
+    assert!(!preview_start.can_redo);
+    assert!(!store.can_undo());
+    assert!(!store.can_redo());
+
+    let preview_edited = store.apply_command(ProjectCommand::SetBpm(128.0))?;
+    assert!(preview_edited.has_pending_preview);
+    assert!(!preview_edited.can_undo);
+    assert!(!preview_edited.can_redo);
+
+    let base_before = store.base_state().clone();
+    let preview_before = store.preview_branch().cloned();
+    let rev_before = store.revision_id();
+
+    // Both Undo and Redo must fail with InvalidCommand while viewing PreviewB.
+    assert!(matches!(
+        store.apply_command(ProjectCommand::Undo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    assert!(matches!(
+        store.apply_command(ProjectCommand::Redo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    assert_eq!(store.revision_id(), rev_before);
+    assert_eq!(store.base_state(), &base_before);
+    assert_eq!(store.preview_branch(), preview_before.as_ref());
+    assert_eq!(store.undo_depth(), 2);
+    assert_eq!(store.redo_depth(), 1);
+
+    // Switching A/B slot to OriginalA while preview is still pending keeps Undo/Redo disabled & blocked.
+    let slot_a_snap = store.apply_command(ProjectCommand::SetAbSlot(AbSlot::OriginalA))?;
+    assert!(slot_a_snap.has_pending_preview);
+    assert!(!slot_a_snap.can_undo);
+    assert!(!slot_a_snap.can_redo);
+    let rev_slot_a = store.revision_id();
+
+    assert!(matches!(
+        store.apply_command(ProjectCommand::Undo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    assert!(matches!(
+        store.apply_command(ProjectCommand::Redo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    assert_eq!(store.revision_id(), rev_slot_a);
+    assert_eq!(store.base_state(), &base_before);
+    assert_eq!(store.preview_branch(), preview_before.as_ref());
+    assert_eq!(store.undo_depth(), 2);
+    assert_eq!(store.redo_depth(), 1);
+
+    // RevertPreview restores clean access to pre-preview undo_stack (2) and redo_stack (1).
+    let reverted = store.apply_command(ProjectCommand::RevertPreview)?;
+    assert!(!reverted.has_pending_preview);
+    assert_eq!(reverted.transport.bpm, 96.0);
+    assert!(reverted.can_undo);
+    assert!(reverted.can_redo);
+    assert_eq!(store.undo_depth(), 2);
+    assert_eq!(store.redo_depth(), 1);
+
+    let redone = store.apply_command(ProjectCommand::Redo)?;
+    assert_eq!(redone.transport.bpm, 104.0);
+    let undone_again = store.apply_command(ProjectCommand::Undo)?;
+    assert_eq!(undone_again.transport.bpm, 96.0);
+
+    // Also verify via SessionBackend + AcceptPreview history preservation.
+    let backend = SessionBackend::from_store(store);
+    let rx = backend.subscribe_events();
+    let _ = rx.try_recv(); // drain initial snapshot
+
+    backend.send_command(ProjectCommand::BeginPreview {
+        summary: "Crew Bassline 110 BPM".to_owned(),
+    })?;
+    backend.send_command(ProjectCommand::SetBpm(110.0))?;
+    while rx.try_recv().is_ok() {}
+
+    assert!(!backend.snapshot().can_undo);
+    assert!(!backend.snapshot().can_redo);
+    assert!(matches!(
+        backend.send_command(ProjectCommand::Undo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    assert!(matches!(
+        backend.send_command(ProjectCommand::Redo),
+        Err(ProtocolError::InvalidCommand(_))
+    ));
+    // Rejected commands must not emit spurious SnapshotUpdated broadcasts.
+    assert!(rx.try_recv().is_err());
+
+    backend.send_command(ProjectCommand::AcceptPreview)?;
+    let accepted = backend.snapshot();
+    assert!(!accepted.has_pending_preview);
+    assert_eq!(accepted.transport.bpm, 110.0);
+    assert!(accepted.can_undo);
+    assert!(!accepted.can_redo);
+
+    // Full undo chain after AcceptPreview unwinds cleanly: 110.0 -> 96.0 -> 120.0 (Alpha) -> 120.0 (Untitled).
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(backend.snapshot().transport.bpm, 96.0);
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(backend.snapshot().transport.bpm, 120.0);
+    assert_eq!(backend.snapshot().transport.title.as_ref(), "Session Alpha");
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(
+        backend.snapshot().transport.title.as_ref(),
+        "Untitled Session"
+    );
+    assert!(!backend.snapshot().can_undo);
+    assert!(backend.snapshot().can_redo);
+
+    Ok(())
+}
+
+#[test]
+fn concurrent_commands_deliver_strictly_monotonic_revisions_and_retain_latest()
+-> Result<(), ProtocolError> {
+    let backend = SessionBackend::with_config(
+        SessionStore::default(),
+        16, // Small bounded capacity to force heavy ring-buffer eviction under contention
+        Arc::new(SessionTelemetry::new(DEFAULT_SAMPLE_RATE)),
+    );
+    let rx = backend.subscribe_events();
+
+    std::thread::scope(|scope| -> Result<(), ProtocolError> {
+        let mut handles = Vec::new();
+        for worker_idx in 0..4u32 {
+            let handle_ref = backend.clone();
+            handles.push(scope.spawn(move || -> Result<(), ProtocolError> {
+                for step in 0..32u32 {
+                    let bpm = 80.0 + f64::from(worker_idx * 32 + step) * 0.5;
+                    handle_ref.send_command(ProjectCommand::SetBpm(bpm))?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(ProtocolError::BackendUnavailable(
+                        "worker thread panicked".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut prev_rev: Option<RevisionId> = None;
+    let mut last_snap: Option<SessionViewSnapshot> = None;
+    let mut count = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if let BackendEvent::SnapshotUpdated(snap) = ev {
+            if let Some(prev) = prev_rev {
+                assert!(
+                    snap.revision_id.as_u64() > prev.as_u64(),
+                    "out-of-order broadcast: {} followed {}",
+                    snap.revision_id.as_u64(),
+                    prev.as_u64()
+                );
+            }
+            prev_rev = Some(snap.revision_id);
+            last_snap = Some(snap);
+            count += 1;
+        }
+    }
+
+    assert_eq!(count, 16);
+    let final_snapshot = backend.snapshot();
+    assert_eq!(last_snap.as_ref(), Some(&final_snapshot));
     Ok(())
 }
