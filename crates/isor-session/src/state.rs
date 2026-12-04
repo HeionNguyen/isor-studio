@@ -1,0 +1,1433 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use isor_core::{
+    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_PPQ, MIN_BPM,
+    RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick, TimeSignature, TrackId,
+};
+use isor_protocol::{
+    AbSlot, ChordEvent, ChordTrackTomlDto, DEFAULT_MAX_UNDO_DEPTH, FormatError,
+    ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB,
+    MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto,
+    MusicalDiffSummary, ProjectCommand, ProtocolError, SectionTomlDto, SessionTomlDto,
+    SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind,
+    TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::SessionError;
+use crate::persistence::{load_isor_folder, save_isor_folder};
+
+/// Structural-sharing per-track state stored in [`SessionState`] and shared `O(1)` with [`SessionViewSnapshot`].
+pub type TrackState = TrackSnapshot;
+
+fn default_sample_rate() -> u32 {
+    DEFAULT_SAMPLE_RATE
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawSessionState {
+    title: Arc<str>,
+    bpm: f64,
+    time_signature: TimeSignature,
+    ppq: u32,
+    #[serde(default = "default_sample_rate")]
+    sample_rate: u32,
+    scale: Scale,
+    master: MasterBusSnapshot,
+    #[serde(default)]
+    sections: Vec<SongSection>,
+    #[serde(default)]
+    chords: Vec<ChordEvent>,
+    #[serde(default)]
+    tracks: Vec<TrackState>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SerializableSessionState<'a> {
+    title: &'a str,
+    bpm: f64,
+    time_signature: TimeSignature,
+    ppq: u32,
+    sample_rate: u32,
+    scale: Scale,
+    master: MasterBusSnapshot,
+    sections: &'a [SongSection],
+    chords: &'a [ChordEvent],
+    tracks: Vec<&'a TrackState>,
+}
+
+/// Immutable, `Arc`-backed musical document state supporting `O(1)` cloning, Undo/Redo, and A/B Preview forks.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "RawSessionState")]
+pub struct SessionState {
+    title: Arc<str>,
+    bpm: f64,
+    time_signature: TimeSignature,
+    ppq: u32,
+    scale: Scale,
+    tempo_map: Arc<TempoMap>,
+    master: MasterBusSnapshot,
+    sections: Arc<[SongSection]>,
+    chords: Arc<[ChordEvent]>,
+    tracks: Arc<[Arc<TrackState>]>,
+}
+
+impl Serialize for SessionState {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let tracks: Vec<&TrackState> = self.tracks.iter().map(AsRef::as_ref).collect();
+        let dto = SerializableSessionState {
+            title: &self.title,
+            bpm: self.bpm,
+            time_signature: self.time_signature,
+            ppq: self.ppq,
+            sample_rate: self.tempo_map.sample_rate(),
+            scale: self.scale,
+            master: self.master,
+            sections: &self.sections,
+            chords: &self.chords,
+            tracks,
+        };
+        dto.serialize(serializer)
+    }
+}
+
+impl TryFrom<RawSessionState> for SessionState {
+    type Error = SessionError;
+
+    fn try_from(raw: RawSessionState) -> Result<Self, Self::Error> {
+        let arc_tracks: Vec<Arc<TrackState>> = raw.tracks.into_iter().map(Arc::new).collect();
+        Self::build_validated(
+            raw.title,
+            raw.bpm,
+            raw.time_signature,
+            raw.ppq,
+            raw.sample_rate,
+            raw.scale,
+            raw.master,
+            raw.sections,
+            raw.chords,
+            arc_tracks,
+        )
+    }
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            title: Arc::from("Untitled Session"),
+            bpm: DEFAULT_BPM,
+            time_signature: TimeSignature::COMMON_4_4,
+            ppq: DEFAULT_PPQ,
+            scale: Scale::default(),
+            tempo_map: Arc::new(TempoMap::default()),
+            master: MasterBusSnapshot::default(),
+            sections: Arc::from([]),
+            chords: Arc::from([]),
+            tracks: Arc::from([]),
+        }
+    }
+}
+
+fn validate_f32_range(
+    field: &'static str,
+    value: f32,
+    min: f32,
+    max: f32,
+) -> Result<(), FormatError> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(FormatError::OutOfRange {
+            field,
+            value: f64::from(value),
+            min: f64::from(min),
+            max: f64::from(max),
+        });
+    }
+    Ok(())
+}
+
+fn validate_f64_range(
+    field: &'static str,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> Result<(), FormatError> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(FormatError::OutOfRange {
+            field,
+            value,
+            min,
+            max,
+        });
+    }
+    Ok(())
+}
+
+fn validate_and_sort_sections(mut sections: Vec<SongSection>) -> Result<Vec<SongSection>, FormatError> {
+    let mut seen_ids = BTreeSet::new();
+    for sec in &sections {
+        sec.validate()?;
+        if !seen_ids.insert(sec.id.clone()) {
+            return Err(FormatError::DuplicateId {
+                kind: "SectionId",
+                id: sec.id.to_string(),
+            });
+        }
+    }
+    sections.sort_by_key(|s| s.bar_start);
+    for pair in sections.windows(2) {
+        let first_end = u64::from(pair[0].bar_start).saturating_add(u64::from(pair[0].length_bars));
+        if first_end > u64::from(pair[1].bar_start) {
+            return Err(FormatError::OverlappingSections {
+                first: pair[0].id.to_string(),
+                second: pair[1].id.to_string(),
+                bar: pair[1].bar_start,
+            });
+        }
+    }
+    Ok(sections)
+}
+
+fn validate_and_sort_chords(
+    mut chords: Vec<ChordEvent>,
+    time_signature: TimeSignature,
+    ppq: u32,
+) -> Result<Vec<ChordEvent>, FormatError> {
+    let ticks_per_beat = time_signature.ticks_per_beat(ppq);
+    let mut seen_positions = BTreeSet::new();
+    for chord in &mut chords {
+        *chord = ChordEvent::new(chord.position, Arc::clone(&chord.symbol))?;
+        if chord.position.beat > time_signature.numerator()
+            || chord.position.tick >= ticks_per_beat
+        {
+            return Err(FormatError::Core(CoreError::InvalidBarBeat {
+                bar: chord.position.bar,
+                beat: chord.position.beat,
+                sub_tick: chord.position.tick,
+                max_beat: time_signature.numerator(),
+                ticks_per_beat,
+            }));
+        }
+        if !seen_positions.insert(chord.position) {
+            return Err(FormatError::DuplicateChordPosition(chord.position));
+        }
+    }
+    chords.sort_by_key(|c| c.position);
+    Ok(chords)
+}
+
+fn validate_tracks(tracks: &[Arc<TrackState>]) -> Result<(), SessionError> {
+    let mut seen_ids = BTreeSet::new();
+    for trk in tracks {
+        trk.validate()?;
+        if !seen_ids.insert(trk.id.clone()) {
+            return Err(SessionError::Format(FormatError::DuplicateId {
+                kind: "TrackId",
+                id: trk.id.to_string(),
+            }));
+        }
+    }
+    for trk in tracks {
+        if let Some(ref sc) = trk.sidechain {
+            if sc.source_track_id == trk.id {
+                return Err(SessionError::Format(FormatError::SelfSidechain(
+                    trk.id.to_string(),
+                )));
+            }
+            if !seen_ids.contains(&sc.source_track_id) {
+                return Err(SessionError::DanglingSidechainSource {
+                    track_id: trk.id.clone(),
+                    source_track_id: sc.source_track_id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SessionState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_validated(
+        title: impl Into<Arc<str>>,
+        bpm: f64,
+        time_signature: TimeSignature,
+        ppq: u32,
+        sample_rate: u32,
+        scale: Scale,
+        master: MasterBusSnapshot,
+        sections: Vec<SongSection>,
+        chords: Vec<ChordEvent>,
+        tracks: Vec<Arc<TrackState>>,
+    ) -> Result<Self, SessionError> {
+        let raw_title = title.into();
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
+            return Err(SessionError::Format(FormatError::EmptyField {
+                field: "title",
+            }));
+        }
+        let normalized_title: Arc<str> = if trimmed.len() == raw_title.len() {
+            raw_title
+        } else {
+            Arc::from(trimmed)
+        };
+
+        validate_f64_range("bpm", bpm, MIN_BPM, MAX_BPM)?;
+        let rounded_bpm = round_bpm(bpm);
+        let validated_ts = TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
+        if ppq == 0 || ppq > MAX_PPQ || !ppq.is_multiple_of(8) {
+            return Err(SessionError::Core(CoreError::InvalidPpq(ppq)));
+        }
+        let tempo_map = Arc::new(TempoMap::new(rounded_bpm, validated_ts, ppq, sample_rate)?);
+        let validated_master = MasterBusSnapshot::new(master.gain_db, master.limiter_ceiling_dbtp)?;
+        let sorted_sections = validate_and_sort_sections(sections)?;
+        let sorted_chords = validate_and_sort_chords(chords, validated_ts, ppq)?;
+        validate_tracks(&tracks)?;
+
+        Ok(Self {
+            title: normalized_title,
+            bpm: rounded_bpm,
+            time_signature: validated_ts,
+            ppq,
+            scale,
+            tempo_map,
+            master: validated_master,
+            sections: Arc::from(sorted_sections),
+            chords: Arc::from(sorted_chords),
+            tracks: Arc::from(tracks),
+        })
+    }
+
+    /// Reconstructs a validated [`SessionState`] from a [`SessionViewSnapshot`], preserving track `Arc` pointers.
+    pub fn from_view_snapshot(
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+    ) -> Result<Self, SessionError> {
+        Self::build_validated(
+            Arc::clone(&snapshot.transport.title),
+            snapshot.transport.bpm,
+            snapshot.transport.time_signature,
+            snapshot.transport.ppq,
+            sample_rate,
+            snapshot.transport.scale,
+            snapshot.master,
+            snapshot.sections.to_vec(),
+            snapshot.chords.to_vec(),
+            snapshot.tracks.to_vec(),
+        )
+    }
+
+    /// Maps `(SessionTomlDto, MixerTomlDto)` from `<name>.isor/` into a canonical [`SessionState`].
+    pub fn from_toml_dtos(
+        mut session: SessionTomlDto,
+        mut mixer: MixerTomlDto,
+        sample_rate: u32,
+    ) -> Result<Self, SessionError> {
+        session.validate_and_normalize()?;
+        mixer.validate_and_normalize()?;
+
+        let time_signature = session.parsed_time_signature()?;
+        let scale = session.key_signature.to_scale()?;
+        let sections: Vec<SongSection> = session
+            .sections
+            .iter()
+            .map(SectionTomlDto::to_song_section)
+            .collect::<Result<Vec<_>, _>>()?;
+        let chords = session.parsed_chords()?;
+
+        let mut strips_by_id: BTreeMap<TrackId, MixerStripTomlDto> = BTreeMap::new();
+        for strip in mixer.strips {
+            strips_by_id.insert(strip.track_id.clone(), strip);
+        }
+
+        let mut tracks: Vec<Arc<TrackState>> = Vec::with_capacity(session.tracks.len());
+        for trk_dto in session.tracks {
+            let strip = strips_by_id.remove(&trk_dto.id);
+            let (gain_db, pan, mute, solo, hpf_hz, sidechain) = match strip {
+                Some(s) => (
+                    round_db_f32(s.gain_db),
+                    round_db_f32(s.pan),
+                    s.mute,
+                    s.solo,
+                    s.hpf_hz.map(round_db_f32),
+                    s.sidechain_source.as_ref().map(SidechainSourceTomlDto::to_route),
+                ),
+                None => (0.0, 0.0, false, false, None, None),
+            };
+
+            let track_state = TrackState {
+                id: trk_dto.id,
+                name: Arc::from(trk_dto.name),
+                kind: trk_dto.kind,
+                gain_db,
+                pan,
+                mute,
+                solo,
+                hpf_hz,
+                sidechain,
+                register_hint: trk_dto.register_hint.map(Arc::from),
+                score_file: trk_dto.score_file.map(Arc::from),
+                rack_file: trk_dto.rack_file.map(Arc::from),
+            };
+            tracks.push(Arc::new(track_state));
+        }
+
+        if let Some((orphan_id, _)) = strips_by_id.into_iter().next() {
+            return Err(SessionError::UnknownMixerStripTrack {
+                track_id: orphan_id,
+            });
+        }
+
+        Self::build_validated(
+            session.title,
+            session.bpm,
+            time_signature,
+            session.ppq,
+            sample_rate,
+            scale,
+            mixer.master.to_snapshot(),
+            sections,
+            chords,
+            tracks,
+        )
+    }
+
+    /// Maps [`SessionState`] into canonical `(SessionTomlDto, MixerTomlDto)` for `0`-byte-drift persistence.
+    pub fn to_toml_dtos(&self) -> Result<(SessionTomlDto, MixerTomlDto), SessionError> {
+        let sections: Vec<SectionTomlDto> = self
+            .sections
+            .iter()
+            .map(SectionTomlDto::from_song_section)
+            .collect();
+        let chords = ChordTrackTomlDto {
+            events: self.chords.iter().map(ChordEvent::to_wire_string).collect(),
+        };
+
+        let mut track_dtos = Vec::with_capacity(self.tracks.len());
+        let mut strip_dtos = Vec::with_capacity(self.tracks.len());
+        for trk in self.tracks.iter() {
+            track_dtos.push(TrackTomlDto::new(
+                trk.id.clone(),
+                trk.name.to_string(),
+                trk.kind,
+                trk.register_hint.as_ref().map(ToString::to_string),
+                trk.score_file.as_ref().map(ToString::to_string),
+                trk.rack_file.as_ref().map(ToString::to_string),
+            )?);
+
+            let sidechain_source = match trk.sidechain {
+                Some(ref sc) => Some(SidechainSourceTomlDto::from_route(sc)?),
+                None => None,
+            };
+            strip_dtos.push(MixerStripTomlDto::new(
+                trk.id.clone(),
+                round_db_f32(trk.gain_db),
+                round_db_f32(trk.pan),
+                trk.mute,
+                trk.solo,
+                trk.hpf_hz.map(round_db_f32),
+                sidechain_source,
+            )?);
+        }
+
+        let mut session_dto = SessionTomlDto {
+            schema_version: ISOR_SCHEMA_VERSION,
+            title: self.title.to_string(),
+            bpm: round_bpm(self.bpm),
+            time_signature: [
+                self.time_signature.numerator(),
+                self.time_signature.denominator(),
+            ],
+            ppq: self.ppq,
+            key_signature: KeySignatureTomlDto::from_scale(self.scale),
+            chords,
+            sections,
+            tracks: track_dtos,
+        };
+        session_dto.validate_and_normalize()?;
+
+        let mut mixer_dto = MixerTomlDto {
+            schema_version: ISOR_SCHEMA_VERSION,
+            master: MasterBusTomlDto::from_snapshot(self.master)?,
+            strips: strip_dtos,
+        };
+        mixer_dto.validate_and_normalize()?;
+
+        Ok((session_dto, mixer_dto))
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &Arc<str> {
+        &self.title
+    }
+
+    #[must_use]
+    pub const fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    #[must_use]
+    pub const fn time_signature(&self) -> TimeSignature {
+        self.time_signature
+    }
+
+    #[must_use]
+    pub const fn ppq(&self) -> u32 {
+        self.ppq
+    }
+
+    #[must_use]
+    pub const fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    #[must_use]
+    pub fn tempo_map(&self) -> &Arc<TempoMap> {
+        &self.tempo_map
+    }
+
+    #[must_use]
+    pub const fn master(&self) -> MasterBusSnapshot {
+        self.master
+    }
+
+    #[must_use]
+    pub fn sections(&self) -> &Arc<[SongSection]> {
+        &self.sections
+    }
+
+    #[must_use]
+    pub fn chords(&self) -> &Arc<[ChordEvent]> {
+        &self.chords
+    }
+
+    #[must_use]
+    pub fn tracks(&self) -> &Arc<[Arc<TrackState>]> {
+        &self.tracks
+    }
+
+    #[must_use]
+    pub fn track(&self, track_id: &TrackId) -> Option<&Arc<TrackState>> {
+        self.tracks.iter().find(|t| t.id == *track_id)
+    }
+
+    #[must_use]
+    pub fn current_bar_beat(&self, playhead_tick: Tick) -> BarBeat {
+        self.tempo_map.tick_to_bar_beat(playhead_tick)
+    }
+
+    // --- Copy-on-Write Structural-Sharing Mutations ---
+
+    pub fn with_title(&self, title: &str) -> Result<Self, ProtocolError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::Format(FormatError::EmptyField {
+                field: "title",
+            }));
+        }
+        let mut next = self.clone();
+        next.title = Arc::from(trimmed);
+        Ok(next)
+    }
+
+    pub fn with_bpm(&self, bpm: f64) -> Result<Self, ProtocolError> {
+        validate_f64_range("bpm", bpm, MIN_BPM, MAX_BPM)?;
+        let rounded = round_bpm(bpm);
+        let next_tempo = TempoMap::new(
+            rounded,
+            self.time_signature,
+            self.ppq,
+            self.tempo_map.sample_rate(),
+        )?;
+        let mut next = self.clone();
+        next.bpm = rounded;
+        next.tempo_map = Arc::new(next_tempo);
+        Ok(next)
+    }
+
+    pub fn with_time_signature(&self, ts: TimeSignature) -> Result<Self, ProtocolError> {
+        let validated_ts = TimeSignature::new(ts.numerator(), ts.denominator())?;
+        let ticks_per_beat = validated_ts.ticks_per_beat(self.ppq);
+        for chord in self.chords.iter() {
+            if chord.position.beat > validated_ts.numerator()
+                || chord.position.tick >= ticks_per_beat
+            {
+                return Err(ProtocolError::Core(CoreError::InvalidBarBeat {
+                    bar: chord.position.bar,
+                    beat: chord.position.beat,
+                    sub_tick: chord.position.tick,
+                    max_beat: validated_ts.numerator(),
+                    ticks_per_beat,
+                }));
+            }
+        }
+        let next_tempo = TempoMap::new(
+            self.bpm,
+            validated_ts,
+            self.ppq,
+            self.tempo_map.sample_rate(),
+        )?;
+        let mut next = self.clone();
+        next.time_signature = validated_ts;
+        next.tempo_map = Arc::new(next_tempo);
+        Ok(next)
+    }
+
+    #[must_use]
+    pub fn with_scale(&self, scale: Scale) -> Self {
+        let mut next = self.clone();
+        next.scale = scale;
+        next
+    }
+
+    pub fn with_added_track(
+        &self,
+        track_id: TrackId,
+        name: &str,
+        kind: TrackKind,
+        register_hint: Option<&str>,
+    ) -> Result<Self, ProtocolError> {
+        let trimmed_name = name.trim();
+        let mut trk = TrackState::new(track_id.clone(), trimmed_name, kind)?;
+        if let Some(hint) = register_hint {
+            let trimmed_hint = hint.trim();
+            if trimmed_hint.is_empty() {
+                return Err(ProtocolError::Format(FormatError::EmptyField {
+                    field: "track.register_hint",
+                }));
+            }
+            trk.register_hint = Some(Arc::from(trimmed_hint));
+        }
+        if self.tracks.iter().any(|t| t.id == track_id) {
+            return Err(ProtocolError::Format(FormatError::DuplicateId {
+                kind: "TrackId",
+                id: track_id.to_string(),
+            }));
+        }
+
+        let mut list: Vec<Arc<TrackState>> = Vec::with_capacity(self.tracks.len() + 1);
+        list.extend(self.tracks.iter().cloned());
+        list.push(Arc::new(trk));
+
+        let mut next = self.clone();
+        next.tracks = Arc::from(list);
+        Ok(next)
+    }
+
+    fn map_single_track<F>(&self, track_id: &TrackId, f: F) -> Result<Self, ProtocolError>
+    where
+        F: FnOnce(&mut TrackState) -> Result<(), ProtocolError>,
+    {
+        let idx = self
+            .tracks
+            .iter()
+            .position(|t| t.id == *track_id)
+            .ok_or_else(|| ProtocolError::NotFound {
+                kind: "TrackId",
+                id: track_id.to_string(),
+            })?;
+
+        let mut updated: TrackState = (*self.tracks[idx]).clone();
+        f(&mut updated)?;
+        updated.validate()?;
+
+        let mut list: Vec<Arc<TrackState>> = self.tracks.to_vec();
+        list[idx] = Arc::new(updated);
+
+        let mut next = self.clone();
+        next.tracks = Arc::from(list);
+        Ok(next)
+    }
+
+    pub fn with_renamed_track(
+        &self,
+        track_id: &TrackId,
+        name: &str,
+    ) -> Result<Self, ProtocolError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::Format(FormatError::EmptyField {
+                field: "track.name",
+            }));
+        }
+        let next_name: Arc<str> = Arc::from(trimmed);
+        self.map_single_track(track_id, |trk| {
+            trk.name = next_name;
+            Ok(())
+        })
+    }
+
+    pub fn with_reordered_track(
+        &self,
+        track_id: &TrackId,
+        target_index: usize,
+    ) -> Result<Self, ProtocolError> {
+        let from_idx = self
+            .tracks
+            .iter()
+            .position(|t| t.id == *track_id)
+            .ok_or_else(|| ProtocolError::NotFound {
+                kind: "TrackId",
+                id: track_id.to_string(),
+            })?;
+        if target_index >= self.tracks.len() {
+            return Err(ProtocolError::InvalidCommand(format!(
+                "reorder target_index {target_index} out of bounds (len={})",
+                self.tracks.len()
+            )));
+        }
+        let mut list: Vec<Arc<TrackState>> = self.tracks.to_vec();
+        let moved = list.remove(from_idx);
+        list.insert(target_index, moved);
+
+        let mut next = self.clone();
+        next.tracks = Arc::from(list);
+        Ok(next)
+    }
+
+    pub fn with_removed_track(&self, track_id: &TrackId) -> Result<Self, ProtocolError> {
+        if !self.tracks.iter().any(|t| t.id == *track_id) {
+            return Err(ProtocolError::NotFound {
+                kind: "TrackId",
+                id: track_id.to_string(),
+            });
+        }
+
+        let mut list: Vec<Arc<TrackState>> =
+            Vec::with_capacity(self.tracks.len().saturating_sub(1));
+        for trk in self.tracks.iter() {
+            if trk.id == *track_id {
+                continue;
+            }
+            if trk
+                .sidechain
+                .as_ref()
+                .is_some_and(|sc| sc.source_track_id == *track_id)
+            {
+                let mut cleaned = (**trk).clone();
+                cleaned.sidechain = None;
+                list.push(Arc::new(cleaned));
+            } else {
+                list.push(Arc::clone(trk));
+            }
+        }
+
+        let mut next = self.clone();
+        next.tracks = Arc::from(list);
+        Ok(next)
+    }
+
+    pub fn with_track_mute(
+        &self,
+        track_id: &TrackId,
+        mute: bool,
+    ) -> Result<Self, ProtocolError> {
+        self.map_single_track(track_id, |trk| {
+            trk.mute = mute;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_solo(
+        &self,
+        track_id: &TrackId,
+        solo: bool,
+    ) -> Result<Self, ProtocolError> {
+        self.map_single_track(track_id, |trk| {
+            trk.solo = solo;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_gain_db(
+        &self,
+        track_id: &TrackId,
+        gain_db: f32,
+    ) -> Result<Self, ProtocolError> {
+        validate_f32_range("track.gain_db", gain_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
+        let rounded = round_db_f32(gain_db);
+        self.map_single_track(track_id, |trk| {
+            trk.gain_db = rounded;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_pan(&self, track_id: &TrackId, pan: f32) -> Result<Self, ProtocolError> {
+        validate_f32_range("track.pan", pan, -1.0, 1.0)?;
+        let rounded = round_db_f32(pan);
+        self.map_single_track(track_id, |trk| {
+            trk.pan = rounded;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_hpf_hz(
+        &self,
+        track_id: &TrackId,
+        hpf_hz: Option<f32>,
+    ) -> Result<Self, ProtocolError> {
+        let normalized = match hpf_hz {
+            Some(hz) => {
+                validate_f32_range("track.hpf_hz", hz, MIN_HPF_HZ, MAX_HPF_HZ)?;
+                Some(round_db_f32(hz))
+            }
+            None => None,
+        };
+        self.map_single_track(track_id, |trk| {
+            trk.hpf_hz = normalized;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_sidechain(
+        &self,
+        track_id: &TrackId,
+        sidechain: Option<SidechainRoute>,
+    ) -> Result<Self, ProtocolError> {
+        let normalized = match sidechain {
+            Some(sc) => {
+                let route = SidechainRoute::new(
+                    sc.source_track_id.clone(),
+                    sc.amount_db,
+                    sc.release_ms,
+                )?;
+                if route.source_track_id == *track_id {
+                    return Err(ProtocolError::Format(FormatError::SelfSidechain(
+                        track_id.to_string(),
+                    )));
+                }
+                if !self.tracks.iter().any(|t| t.id == route.source_track_id) {
+                    return Err(ProtocolError::NotFound {
+                        kind: "SidechainSourceTrackId",
+                        id: route.source_track_id.to_string(),
+                    });
+                }
+                Some(route)
+            }
+            None => None,
+        };
+
+        self.map_single_track(track_id, |trk| {
+            trk.sidechain = normalized;
+            Ok(())
+        })
+    }
+
+    pub fn with_master_gain_db(&self, gain_db: f32) -> Result<Self, ProtocolError> {
+        let updated = MasterBusSnapshot::new(gain_db, self.master.limiter_ceiling_dbtp)?;
+        let mut next = self.clone();
+        next.master = updated;
+        Ok(next)
+    }
+
+    pub fn with_master_limiter_ceiling_dbtp(&self, ceiling: f32) -> Result<Self, ProtocolError> {
+        let updated = MasterBusSnapshot::new(self.master.gain_db, ceiling)?;
+        let mut next = self.clone();
+        next.master = updated;
+        Ok(next)
+    }
+
+    pub fn with_added_section(&self, section: SongSection) -> Result<Self, ProtocolError> {
+        section.validate()?;
+        if self.sections.iter().any(|s| s.id == section.id) {
+            return Err(ProtocolError::Format(FormatError::DuplicateId {
+                kind: "SectionId",
+                id: section.id.to_string(),
+            }));
+        }
+        let mut list = self.sections.to_vec();
+        list.push(section);
+        let sorted = validate_and_sort_sections(list)?;
+
+        let mut next = self.clone();
+        next.sections = Arc::from(sorted);
+        Ok(next)
+    }
+
+    pub fn with_updated_section(&self, section: SongSection) -> Result<Self, ProtocolError> {
+        section.validate()?;
+        let mut list = self.sections.to_vec();
+        let slot = list
+            .iter_mut()
+            .find(|s| s.id == section.id)
+            .ok_or_else(|| ProtocolError::NotFound {
+                kind: "SectionId",
+                id: section.id.to_string(),
+            })?;
+        *slot = section;
+        let sorted = validate_and_sort_sections(list)?;
+
+        let mut next = self.clone();
+        next.sections = Arc::from(sorted);
+        Ok(next)
+    }
+
+    pub fn with_removed_section(&self, section_id: &SectionId) -> Result<Self, ProtocolError> {
+        let prev_len = self.sections.len();
+        let list: Vec<SongSection> = self
+            .sections
+            .iter()
+            .filter(|s| s.id != *section_id)
+            .cloned()
+            .collect();
+        if list.len() == prev_len {
+            return Err(ProtocolError::NotFound {
+                kind: "SectionId",
+                id: section_id.to_string(),
+            });
+        }
+
+        let mut next = self.clone();
+        next.sections = Arc::from(list);
+        Ok(next)
+    }
+
+    pub fn with_chord_event(&self, chord: ChordEvent) -> Result<Self, ProtocolError> {
+        let normalized = ChordEvent::new(chord.position, Arc::clone(&chord.symbol))?;
+        let ticks_per_beat = self.time_signature.ticks_per_beat(self.ppq);
+        if normalized.position.beat > self.time_signature.numerator()
+            || normalized.position.tick >= ticks_per_beat
+        {
+            return Err(ProtocolError::Core(CoreError::InvalidBarBeat {
+                bar: normalized.position.bar,
+                beat: normalized.position.beat,
+                sub_tick: normalized.position.tick,
+                max_beat: self.time_signature.numerator(),
+                ticks_per_beat,
+            }));
+        }
+
+        let mut list = self.chords.to_vec();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|c| c.position == normalized.position)
+        {
+            *slot = normalized;
+        } else {
+            list.push(normalized);
+            list.sort_by_key(|c| c.position);
+        }
+
+        let mut next = self.clone();
+        next.chords = Arc::from(list);
+        Ok(next)
+    }
+
+    pub fn with_removed_chord_event(&self, position: BarBeat) -> Result<Self, ProtocolError> {
+        let prev_len = self.chords.len();
+        let list: Vec<ChordEvent> = self
+            .chords
+            .iter()
+            .filter(|c| c.position != position)
+            .cloned()
+            .collect();
+        if list.len() == prev_len {
+            return Err(ProtocolError::NotFound {
+                kind: "ChordPosition",
+                id: position.to_string(),
+            });
+        }
+
+        let mut next = self.clone();
+        next.chords = Arc::from(list);
+        Ok(next)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Atomic A/B Preview Branch & Bounded Undo/Redo SessionStore
+// ---------------------------------------------------------------------------
+
+/// Non-destructive Musical Diff preview fork (`AbSlot::PreviewB`) anchored to a base revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewBranch {
+    base_revision: RevisionId,
+    preview_revision: RevisionId,
+    summary: Arc<str>,
+    state: SessionState,
+    integrated_lufs: Option<f32>,
+    true_peak_dbtp: Option<f32>,
+    clipped_samples: u64,
+}
+
+impl PreviewBranch {
+    #[must_use]
+    pub fn new(
+        base_revision: RevisionId,
+        preview_revision: RevisionId,
+        summary: impl Into<Arc<str>>,
+        state: SessionState,
+    ) -> Self {
+        let raw = summary.into();
+        let trimmed = raw.trim();
+        let normalized_summary = if trimmed.is_empty() {
+            Arc::from("Studio Crew Preview")
+        } else if trimmed.len() == raw.len() {
+            raw
+        } else {
+            Arc::from(trimmed)
+        };
+        Self {
+            base_revision,
+            preview_revision,
+            summary: normalized_summary,
+            state,
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            clipped_samples: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn base_revision(&self) -> RevisionId {
+        self.base_revision
+    }
+
+    #[must_use]
+    pub const fn preview_revision(&self) -> RevisionId {
+        self.preview_revision
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &Arc<str> {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    #[must_use]
+    pub const fn integrated_lufs(&self) -> Option<f32> {
+        self.integrated_lufs
+    }
+
+    #[must_use]
+    pub const fn true_peak_dbtp(&self) -> Option<f32> {
+        self.true_peak_dbtp
+    }
+
+    #[must_use]
+    pub const fn clipped_samples(&self) -> u64 {
+        self.clipped_samples
+    }
+
+    #[must_use]
+    pub fn to_diff_summary(&self) -> MusicalDiffSummary {
+        MusicalDiffSummary {
+            base_revision: self.base_revision,
+            preview_revision: self.preview_revision,
+            summary: Arc::clone(&self.summary),
+            integrated_lufs: self.integrated_lufs,
+            true_peak_dbtp: self.true_peak_dbtp,
+            clipped_samples: self.clipped_samples,
+        }
+    }
+
+    pub fn set_acoustic_metrics(
+        &mut self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) {
+        self.integrated_lufs = integrated_lufs;
+        self.true_peak_dbtp = true_peak_dbtp;
+        self.clipped_samples = clipped_samples;
+    }
+}
+
+/// Control-plane document store managing [`SessionState`], bounded Undo/Redo history,
+/// and non-destructive [`PreviewBranch`] A/B switching.
+#[derive(Clone, Debug)]
+pub struct SessionStore {
+    revision_id: RevisionId,
+    base_state: SessionState,
+    preview: Option<PreviewBranch>,
+    active_ab_slot: AbSlot,
+    undo_stack: VecDeque<SessionState>,
+    redo_stack: Vec<SessionState>,
+    max_undo_depth: usize,
+    is_playing: bool,
+    loop_range: Option<LoopRange>,
+    playhead_samples: SamplePos,
+    project_path: Option<PathBuf>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new(SessionState::default())
+    }
+}
+
+impl SessionStore {
+    #[must_use]
+    pub fn new(initial_state: SessionState) -> Self {
+        Self::with_max_undo_depth(initial_state, DEFAULT_MAX_UNDO_DEPTH)
+    }
+
+    #[must_use]
+    pub fn with_max_undo_depth(initial_state: SessionState, max_undo_depth: usize) -> Self {
+        let cap = max_undo_depth.max(1);
+        Self {
+            revision_id: RevisionId::INITIAL,
+            base_state: initial_state,
+            preview: None,
+            active_ab_slot: AbSlot::OriginalA,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            max_undo_depth: cap,
+            is_playing: false,
+            loop_range: None,
+            playhead_samples: SamplePos::ZERO,
+            project_path: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn revision_id(&self) -> RevisionId {
+        self.revision_id
+    }
+
+    #[must_use]
+    pub const fn base_state(&self) -> &SessionState {
+        &self.base_state
+    }
+
+    #[must_use]
+    pub const fn preview_branch(&self) -> Option<&PreviewBranch> {
+        self.preview.as_ref()
+    }
+
+    /// Returns the currently viewed/audible [`SessionState`] according to `active_ab_slot`.
+    #[must_use]
+    pub fn active_state(&self) -> &SessionState {
+        if self.active_ab_slot == AbSlot::PreviewB
+            && let Some(ref preview) = self.preview
+        {
+            return &preview.state;
+        }
+        &self.base_state
+    }
+
+    #[must_use]
+    pub const fn active_ab_slot(&self) -> AbSlot {
+        self.active_ab_slot
+    }
+
+    #[must_use]
+    pub const fn has_pending_preview(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.has_pending_preview() && !self.undo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.has_pending_preview() && !self.redo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    #[must_use]
+    pub const fn max_undo_depth(&self) -> usize {
+        self.max_undo_depth
+    }
+
+    #[must_use]
+    pub const fn is_playing(&self) -> bool {
+        self.is_playing
+    }
+
+    #[must_use]
+    pub const fn loop_range(&self) -> Option<LoopRange> {
+        self.loop_range
+    }
+
+    #[must_use]
+    pub const fn playhead_samples(&self) -> SamplePos {
+        self.playhead_samples
+    }
+
+    #[must_use]
+    pub fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
+    }
+
+    /// Builds an `O(1)` structural-sharing [`SessionViewSnapshot`] for GPUI subscribers.
+    #[must_use]
+    pub fn snapshot(&self) -> SessionViewSnapshot {
+        let state = self.active_state();
+        let pending_diff = self
+            .preview
+            .as_ref()
+            .map(|branch| Arc::new(branch.to_diff_summary()));
+
+        SessionViewSnapshot {
+            revision_id: self.revision_id,
+            active_ab_slot: self.active_ab_slot,
+            has_pending_preview: self.preview.is_some(),
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            transport: TransportMeta {
+                title: Arc::clone(state.title()),
+                bpm: state.bpm(),
+                time_signature: state.time_signature(),
+                ppq: state.ppq(),
+                scale: state.scale(),
+                is_playing: self.is_playing,
+                loop_range: self.loop_range,
+            },
+            master: state.master(),
+            sections: Arc::clone(state.sections()),
+            chords: Arc::clone(state.chords()),
+            tracks: Arc::clone(state.tracks()),
+            pending_diff,
+        }
+    }
+
+    fn push_undo_entry(&mut self, previous_base: SessionState) {
+        if self.undo_stack.len() >= self.max_undo_depth {
+            let _ = self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(previous_base);
+    }
+
+    fn mutate_target_state<F>(&mut self, next_revision: RevisionId, f: F) -> Result<(), ProtocolError>
+    where
+        F: FnOnce(&SessionState) -> Result<SessionState, ProtocolError>,
+    {
+        if self.active_ab_slot == AbSlot::PreviewB
+            && let Some(ref mut preview) = self.preview
+        {
+            let updated = f(&preview.state)?;
+            preview.state = updated;
+            preview.preview_revision = next_revision;
+            return Ok(());
+        }
+
+        let updated = f(&self.base_state)?;
+        let previous = std::mem::replace(&mut self.base_state, updated);
+        self.push_undo_entry(previous);
+        self.redo_stack.clear();
+        Ok(())
+    }
+
+    /// Installs a freshly loaded `<name>.isor/` [`SessionState`], resetting history, preview, and transport.
+    pub fn install_opened_project(
+        &mut self,
+        path: PathBuf,
+        loaded_state: SessionState,
+    ) -> SessionViewSnapshot {
+        self.base_state = loaded_state;
+        self.preview = None;
+        self.active_ab_slot = AbSlot::OriginalA;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.is_playing = false;
+        self.loop_range = None;
+        self.playhead_samples = SamplePos::ZERO;
+        self.project_path = Some(path);
+        self.revision_id = self.revision_id.next();
+        self.snapshot()
+    }
+
+    /// Records completion of an atomic `<name>.isor/` save and advances `revision_id`.
+    pub fn mark_project_saved(&mut self, path: PathBuf) -> SessionViewSnapshot {
+        self.project_path = Some(path);
+        self.revision_id = self.revision_id.next();
+        self.snapshot()
+    }
+
+    /// Applies any [`ProjectCommand`] variant atomically and returns the updated [`SessionViewSnapshot`].
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_command(&mut self, cmd: ProjectCommand) -> Result<SessionViewSnapshot, ProtocolError> {
+        let next_rev = self.revision_id.next();
+
+        match cmd {
+            ProjectCommand::SetPlaying(playing) => {
+                self.is_playing = playing;
+            }
+            ProjectCommand::Seek(pos) => {
+                self.playhead_samples = pos;
+            }
+            ProjectCommand::SetTitle(title) => {
+                self.mutate_target_state(next_rev, |s| s.with_title(&title))?;
+            }
+            ProjectCommand::SetBpm(bpm) => {
+                self.mutate_target_state(next_rev, |s| s.with_bpm(bpm))?;
+            }
+            ProjectCommand::SetTimeSignature(ts) => {
+                self.mutate_target_state(next_rev, |s| s.with_time_signature(ts))?;
+            }
+            ProjectCommand::SetScale(scale) => {
+                self.mutate_target_state(next_rev, |s| Ok(s.with_scale(scale)))?;
+            }
+            ProjectCommand::SetLoopRange(loop_range) => {
+                if let Some(ref lr) = loop_range {
+                    lr.validate()?;
+                }
+                self.loop_range = loop_range;
+            }
+            ProjectCommand::AddTrack {
+                track_id,
+                name,
+                kind,
+                register_hint,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_added_track(track_id, &name, kind, register_hint.as_deref())
+                })?;
+            }
+            ProjectCommand::RenameTrack { track_id, name } => {
+                self.mutate_target_state(next_rev, |s| s.with_renamed_track(&track_id, &name))?;
+            }
+            ProjectCommand::ReorderTrack {
+                track_id,
+                target_index,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_reordered_track(&track_id, target_index)
+                })?;
+            }
+            ProjectCommand::RemoveTrack { track_id } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_track(&track_id))?;
+            }
+            ProjectCommand::SetTrackMute { track_id, mute } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_mute(&track_id, mute))?;
+            }
+            ProjectCommand::SetTrackSolo { track_id, solo } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_solo(&track_id, solo))?;
+            }
+            ProjectCommand::SetTrackGainDb { track_id, gain_db } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_gain_db(&track_id, gain_db))?;
+            }
+            ProjectCommand::SetTrackPan { track_id, pan } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_pan(&track_id, pan))?;
+            }
+            ProjectCommand::SetTrackHpfHz { track_id, hpf_hz } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_hpf_hz(&track_id, hpf_hz))?;
+            }
+            ProjectCommand::SetTrackSidechain {
+                track_id,
+                sidechain,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_track_sidechain(&track_id, sidechain)
+                })?;
+            }
+            ProjectCommand::SetMasterGainDb(gain_db) => {
+                self.mutate_target_state(next_rev, |s| s.with_master_gain_db(gain_db))?;
+            }
+            ProjectCommand::SetMasterLimiterCeilingDbtp(ceiling) => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_master_limiter_ceiling_dbtp(ceiling)
+                })?;
+            }
+            ProjectCommand::AddSection(section) => {
+                self.mutate_target_state(next_rev, |s| s.with_added_section(section))?;
+            }
+            ProjectCommand::UpdateSection(section) => {
+                self.mutate_target_state(next_rev, |s| s.with_updated_section(section))?;
+            }
+            ProjectCommand::RemoveSection { section_id } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_section(&section_id))?;
+            }
+            ProjectCommand::SetChordEvent(chord) => {
+                self.mutate_target_state(next_rev, |s| s.with_chord_event(chord))?;
+            }
+            ProjectCommand::RemoveChordEvent { position } => {
+                self.mutate_target_state(next_rev, |s| s.with_removed_chord_event(position))?;
+            }
+            ProjectCommand::BeginPreview { summary } => {
+                if let Some(ref mut existing) = self.preview {
+                    let trimmed = summary.trim();
+                    existing.summary = if trimmed.is_empty() {
+                        Arc::from("Studio Crew Preview")
+                    } else {
+                        Arc::from(trimmed)
+                    };
+                    existing.preview_revision = next_rev;
+                } else {
+                    self.preview = Some(PreviewBranch::new(
+                        self.revision_id,
+                        next_rev,
+                        summary,
+                        self.base_state.clone(),
+                    ));
+                }
+                self.active_ab_slot = AbSlot::PreviewB;
+            }
+            ProjectCommand::SetAbSlot(slot) => {
+                self.active_ab_slot = slot;
+            }
+            ProjectCommand::ToggleAbSlot => {
+                self.active_ab_slot = self.active_ab_slot.toggle();
+            }
+            ProjectCommand::AcceptPreview => {
+                if let Some(branch) = self.preview.take() {
+                    let previous = std::mem::replace(&mut self.base_state, branch.state);
+                    self.push_undo_entry(previous);
+                    self.redo_stack.clear();
+                }
+                self.active_ab_slot = AbSlot::OriginalA;
+            }
+            ProjectCommand::RevertPreview => {
+                self.preview = None;
+                self.active_ab_slot = AbSlot::OriginalA;
+            }
+            ProjectCommand::Undo => {
+                if self.preview.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Undo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(prev) = self.undo_stack.pop_back() {
+                    let current = std::mem::replace(&mut self.base_state, prev);
+                    self.redo_stack.push(current);
+                }
+            }
+            ProjectCommand::Redo => {
+                if self.preview.is_some() {
+                    return Err(ProtocolError::InvalidCommand(
+                        "cannot Redo while a preview branch is pending; AcceptPreview or RevertPreview first"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(next) = self.redo_stack.pop() {
+                    let current = std::mem::replace(&mut self.base_state, next);
+                    self.push_undo_entry(current);
+                }
+            }
+            ProjectCommand::OpenProject { path } => {
+                let sample_rate = self.base_state.tempo_map().sample_rate();
+                let loaded = load_isor_folder(&path, sample_rate)?;
+                return Ok(self.install_opened_project(path, loaded));
+            }
+            ProjectCommand::SaveProject { path } => {
+                save_isor_folder(&path, &self.base_state)?;
+                return Ok(self.mark_project_saved(path));
+            }
+        }
+
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
+    }
+}

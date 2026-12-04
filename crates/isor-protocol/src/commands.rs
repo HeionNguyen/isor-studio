@@ -1,17 +1,28 @@
-use isor_core::{CoreError, SamplePos, Scale, TimeSignature, TrackId};
+use std::path::PathBuf;
+
+use isor_core::{BarBeat, CoreError, SamplePos, Scale, SectionId, TimeSignature, TrackId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::snapshot::{LoopRange, SessionViewSnapshot};
+use crate::format::FormatError;
+use crate::snapshot::{
+    AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
+};
 
 /// Default bounded capacity for `BackendEvent` subscriber channels.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 64;
 
-/// Typed errors across `StudioBackendHandle` command and event boundaries.
+/// Default bounded capacity for `Undo` history entries in session stores.
+pub const DEFAULT_MAX_UNDO_DEPTH: usize = 256;
+
+/// Typed errors across `StudioBackendHandle` command, persistence, and event boundaries.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum ProtocolError {
     #[error(transparent)]
     Core(#[from] CoreError),
+
+    #[error(transparent)]
+    Format(#[from] FormatError),
 
     #[error("backend command channel is closed")]
     ChannelClosed,
@@ -21,6 +32,12 @@ pub enum ProtocolError {
 
     #[error("invalid project command: {0}")]
     InvalidCommand(String),
+
+    #[error("entity not found: {kind} '{id}'")]
+    NotFound { kind: &'static str, id: String },
+
+    #[error("persistence I/O error: {0}")]
+    Persistence(String),
 
     #[error("studio backend unavailable: {0}")]
     BackendUnavailable(String),
@@ -50,24 +67,94 @@ pub struct CrewChatRequest {
     pub explicit_target: Option<CrewRole>,
 }
 
-/// Non-blocking mutation commands dispatched from GPUI to the Backend control plane.
+/// Non-blocking mutation commands dispatched from GPUI or MCP/CLI to the Backend control plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProjectCommand {
+    // --- Transport & Global Musical Context ---
     SetPlaying(bool),
     Seek(SamplePos),
+    SetTitle(String),
     SetBpm(f64),
     SetTimeSignature(TimeSignature),
     SetScale(Scale),
     SetLoopRange(Option<LoopRange>),
-    SetTrackMute { track_id: TrackId, mute: bool },
-    SetTrackSolo { track_id: TrackId, solo: bool },
-    SetTrackGainDb { track_id: TrackId, gain_db: f32 },
-    SetTrackPan { track_id: TrackId, pan: f32 },
+
+    // --- Track & Mixer Strip CRUD ---
+    AddTrack {
+        track_id: TrackId,
+        name: String,
+        kind: TrackKind,
+        register_hint: Option<String>,
+    },
+    RenameTrack {
+        track_id: TrackId,
+        name: String,
+    },
+    ReorderTrack {
+        track_id: TrackId,
+        target_index: usize,
+    },
+    RemoveTrack {
+        track_id: TrackId,
+    },
+    SetTrackMute {
+        track_id: TrackId,
+        mute: bool,
+    },
+    SetTrackSolo {
+        track_id: TrackId,
+        solo: bool,
+    },
+    SetTrackGainDb {
+        track_id: TrackId,
+        gain_db: f32,
+    },
+    SetTrackPan {
+        track_id: TrackId,
+        pan: f32,
+    },
+    SetTrackHpfHz {
+        track_id: TrackId,
+        hpf_hz: Option<f32>,
+    },
+    SetTrackSidechain {
+        track_id: TrackId,
+        sidechain: Option<SidechainRoute>,
+    },
+    SetMasterGainDb(f32),
+    SetMasterLimiterCeilingDbtp(f32),
+
+    // --- Arrangement Section CRUD ---
+    AddSection(SongSection),
+    UpdateSection(SongSection),
+    RemoveSection {
+        section_id: SectionId,
+    },
+
+    // --- Global Chord Track CRUD ---
+    SetChordEvent(ChordEvent),
+    RemoveChordEvent {
+        position: BarBeat,
+    },
+
+    // --- Atomic A/B Preview & Musical Diff ---
+    BeginPreview {
+        summary: String,
+    },
+    SetAbSlot(AbSlot),
     ToggleAbSlot,
     AcceptPreview,
     RevertPreview,
+
+    // --- Undo / Redo & `<name>.isor/` Persistence ---
     Undo,
     Redo,
+    OpenProject {
+        path: PathBuf,
+    },
+    SaveProject {
+        path: PathBuf,
+    },
 }
 
 /// Asynchronous events pushed from Backend to GPUI background subscribers.

@@ -10,3 +10,6 @@ isor-core = { workspace = true }
 async-channel = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
