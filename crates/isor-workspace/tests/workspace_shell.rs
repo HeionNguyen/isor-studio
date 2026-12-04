@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
-use isor_core::{BarBeat, PitchClass, RevisionId, Scale, ScaleMode, SectionId, TimeSignature, TrackId};
+use isor_core::{
+    BarBeat, ClipId, PitchClass, RevisionId, Scale, ScaleMode, SectionId, TimeSignature, TrackId,
+};
 use isor_protocol::{
-    AbSlot, ChordEvent, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, LoopRange, MockStudioBackend,
-    ProjectCommand, SessionViewSnapshot, SongSection, StudioBackendHandle, TrackKind,
-    TrackSnapshot,
+    AbSlot, ChordEvent, CompiledMidiClip, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, LoopRange,
+    MockStudioBackend, ProjectCommand, SessionViewSnapshot, SongSection, StudioBackendHandle,
+    TrackKind, TrackSnapshot,
 };
 use isor_workspace::{
     BOTTOM_DRAWER_HEIGHT_PX, CREW_DOCK_WIDTH_PX, ChatEntry, InspectorTab, IsorWorkspace,
@@ -18,14 +20,13 @@ fn demo_populated_snapshot() -> SessionViewSnapshot {
     snap.transport.title = Arc::from("Neon Horizon");
     snap.transport.bpm = 124.0;
     snap.transport.scale = Scale::new(PitchClass::A, ScaleMode::Aeolian, true);
-    snap.transport.loop_range = Some(
-        LoopRange::new(1, 9, true).unwrap_or_else(|err| panic!("valid loop range: {err}")),
-    );
+    snap.transport.loop_range =
+        Some(LoopRange::new(1, 9, true).unwrap_or_else(|err| panic!("valid loop range: {err}")));
 
     let intro_id = SectionId::new("sec_intro").unwrap_or_else(|e| panic!("{e}"));
     let drop_id = SectionId::new("sec_drop").unwrap_or_else(|e| panic!("{e}"));
-    let intro = SongSection::new(intro_id, "Intro", 1, 8, "#4ea1ff")
-        .unwrap_or_else(|e| panic!("{e}"));
+    let intro =
+        SongSection::new(intro_id, "Intro", 1, 8, "#4ea1ff").unwrap_or_else(|e| panic!("{e}"));
     let drop =
         SongSection::new(drop_id, "Drop", 9, 16, "#34d399").unwrap_or_else(|e| panic!("{e}"));
     snap.sections = Arc::from([intro, drop]);
@@ -36,8 +37,8 @@ fn demo_populated_snapshot() -> SessionViewSnapshot {
 
     let kick_id = TrackId::new("trk_kick").unwrap_or_else(|e| panic!("{e}"));
     let bass_id = TrackId::new("trk_bass").unwrap_or_else(|e| panic!("{e}"));
-    let kick = TrackSnapshot::new(kick_id, "Kick", TrackKind::Audio)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let kick =
+        TrackSnapshot::new(kick_id, "Kick", TrackKind::Audio).unwrap_or_else(|e| panic!("{e}"));
     let bass =
         TrackSnapshot::new(bass_id, "Sub Bass", TrackKind::Midi).unwrap_or_else(|e| panic!("{e}"));
     snap.tracks = Arc::from([Arc::new(kick), Arc::new(bass)]);
@@ -88,9 +89,21 @@ fn workspace_state_helpers_and_widened_bar_math_respect_invariants() {
     let empty = SessionViewSnapshot::default();
     assert_eq!(compute_timeline_bar_span(&empty), MIN_TIMELINE_BARS);
 
-    // Populated snapshot spans up to bar 24 (`9 + 16 - 1 = 24`), including near-u32::MAX chord bounds.
+    // Populated snapshot spans up to bar 24 (`9 + 16 - 1 = 24`), and MIDI clips expand span further.
     let mut populated = demo_populated_snapshot();
     assert_eq!(compute_timeline_bar_span(&populated), 24);
+    let mut bass_with_clip = (*populated.tracks[1]).clone();
+    let outro_clip = CompiledMidiClip::empty_notes_clip(
+        ClipId::new("clip_outro").unwrap_or_else(|e| panic!("{e}")),
+        "Outro Bass",
+        25,
+        8,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    bass_with_clip.clips = Arc::from([Arc::new(outro_clip)]);
+    populated.tracks = Arc::from([Arc::clone(&populated.tracks[0]), Arc::new(bass_with_clip)]);
+    assert_eq!(compute_timeline_bar_span(&populated), 32);
+
     let high_chord =
         ChordEvent::new(BarBeat::new(u32::MAX, 1, 0), "Em7").unwrap_or_else(|e| panic!("{e}"));
     populated.chords = Arc::from([high_chord]);
@@ -220,7 +233,10 @@ fn shell_4_zone_layout_and_cmd_e_cmd_j_drawer_toggles(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(view.read_with(vcx, |ws, _| ws.is_crew_dock_open()));
     let chat_focused = vcx.update(|window, app| view.read(app).is_chat_input_focused(window));
-    assert!(chat_focused, "re-opening Zone 4 via Cmd+J must focus chat input");
+    assert!(
+        chat_focused,
+        "re-opening Zone 4 via Cmd+J must focus chat input"
+    );
 }
 
 #[gpui::test]
@@ -329,31 +345,44 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
     let snap = demo_populated_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx.add_window_view(
-        |window, cx| IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx),
-    );
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
     vcx.run_until_parked();
 
     assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
     assert!(vcx.debug_bounds("sticky-ab-bar").is_none());
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 124.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
 
     // 1. Mutate BPM on main branch (124 -> 132 BPM), then verify `Cmd+Z` (Undo) and `Cmd+Shift+Z` (Redo).
     view.update(vcx, |ws, cx| {
         ws.dispatch_project_command(ProjectCommand::SetBpm(132.0), cx);
     });
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
 
     vcx.simulate_keystrokes("cmd-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 124.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
 
     vcx.simulate_keystrokes("cmd-shift-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
 
     // 2. Begin a Musical Diff preview branch (`BeginPreview` + `SetBpm(140.0)` on PreviewB).
     backend
@@ -367,8 +396,14 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
     vcx.run_until_parked();
 
     assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::PreviewB);
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 140.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::PreviewB
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        140.0
+    );
     assert!(
         vcx.debug_bounds("sticky-ab-bar").is_some(),
         "Sticky Musical Diff A/B bar must appear when has_pending_preview is true"
@@ -380,15 +415,27 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
         .unwrap_or_else(|| panic!("missing ab-slot-a-btn"));
     vcx.simulate_click(slot_a_bounds.center(), Modifiers::none());
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::OriginalA);
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::OriginalA
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
     assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
 
     // Toggle back to `B: Preview *` via `Option+Tab` (`alt-tab`).
     vcx.simulate_keystrokes("alt-tab");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::PreviewB);
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 140.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::PreviewB
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        140.0
+    );
 
     // Click `Accept` on Sticky A/B bar -> promotes PreviewB (140 BPM) to main and clears pending preview!
     let accept_bounds = vcx
@@ -398,12 +445,18 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
     vcx.run_until_parked();
     assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().pending_diff.is_none()));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 140.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        140.0
+    );
 
     // `Cmd+Z` undoes the accepted preview right back to 132.0 BPM!
     vcx.simulate_keystrokes("cmd-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
 
     // 3. Verify `RevertPreview` via `Escape` restores base state without polluting Undo history.
     backend
@@ -416,12 +469,18 @@ fn sticky_ab_musical_diff_bar_and_cmd_z_cmd_shift_z_undo_redo(cx: &mut TestAppCo
         .unwrap_or_else(|e| panic!("{e}"));
     vcx.run_until_parked();
     assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 160.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        160.0
+    );
 
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 132.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
 }
 
 #[gpui::test]
@@ -429,9 +488,10 @@ fn burst_commands_retain_latest_revision_and_ignore_stale_snapshots(cx: &mut Tes
     let snap = demo_populated_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx.add_window_view(
-        |window, cx| IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx),
-    );
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
     vcx.run_until_parked();
 
     // Dispatch > DEFAULT_EVENT_CHANNEL_CAPACITY (100 > 64) rapid commands before draining GPUI events.
@@ -489,9 +549,10 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
     let snap = demo_populated_snapshot();
     let backend = Arc::new(MockStudioBackend::new(snap.clone()));
 
-    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx.add_window_view(
-        |window, cx| IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx),
-    );
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
     vcx.run_until_parked();
 
     // Seed both pre-preview undo history (124 -> 130) and redo history (136 undone back to 130).
@@ -505,7 +566,10 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
 
     vcx.simulate_keystrokes("cmd-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        130.0
+    );
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
 
@@ -521,10 +585,16 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
     vcx.run_until_parked();
 
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::PreviewB);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::PreviewB
+    );
     assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
     assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 148.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        148.0
+    );
 
     let cmd_count_before = backend.recorded_commands().len();
 
@@ -556,7 +626,10 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
     // Inspect OriginalA before RevertPreview to confirm hidden base state was not mutated.
     vcx.simulate_keystrokes("alt-tab");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.active_ab_slot()), AbSlot::OriginalA);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::OriginalA
+    );
     assert_eq!(
         view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
         130.0,
@@ -567,7 +640,10 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
     vcx.simulate_keystrokes("cmd-z");
     vcx.simulate_keystrokes("cmd-shift-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        130.0
+    );
 
     // RevertPreview restores OriginalA (130.0 BPM) and re-enables intact pre-preview Undo & Redo stacks.
     backend
@@ -576,19 +652,31 @@ fn preview_branch_isolates_history_and_blocks_undo_redo(cx: &mut TestAppContext)
     vcx.run_until_parked();
 
     assert!(!view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        130.0
+    );
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
     assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_redo));
 
     vcx.simulate_keystrokes("cmd-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 124.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
 
     vcx.simulate_keystrokes("cmd-shift-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 130.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        130.0
+    );
 
     vcx.simulate_keystrokes("cmd-shift-z");
     vcx.run_until_parked();
-    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm), 136.0);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        136.0
+    );
 }
