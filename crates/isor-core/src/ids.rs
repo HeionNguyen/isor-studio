@@ -120,3 +120,35 @@ impl fmt::Display for RevisionId {
         write!(f, "rev-{}", self.0)
     }
 }
+
+/// Stable within-clip MIDI note identifier for Piano Roll editing and deterministic compilation.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct NoteId(pub u64);
+
+impl NoteId {
+    pub const FIRST: Self = Self(1);
+
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for NoteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "note-{}", self.0)
+    }
+}

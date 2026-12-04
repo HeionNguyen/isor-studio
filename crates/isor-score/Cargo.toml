@@ -8,5 +8,6 @@ repository.workspace = true
 [dependencies]
 isor-core = { workspace = true }
 isor-protocol = { workspace = true }
+rand_chacha = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

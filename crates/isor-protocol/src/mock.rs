@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use isor_core::{DEFAULT_SAMPLE_RATE, MAX_BPM, MIN_BPM, RevisionId, TimeSignature};
+use isor_core::{
+    ClipId, DEFAULT_SAMPLE_RATE, MAX_BPM, MIN_BPM, Pitch, RevisionId, Tick, TimeSignature, TrackId,
+};
 
 use crate::StudioBackendHandle;
 use crate::commands::{
@@ -13,9 +15,14 @@ use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MIN_CEILING_DBTP, MIN_GAIN_DB,
     MIN_HPF_HZ, round_bpm, round_db_f32, validate_f32_range,
 };
+use crate::score::{
+    CompiledMidiClip, CompiledMidiNote, HumanizeSpec, ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY,
+    MIN_MIDI_VELOCITY, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
+    ScoreDiagnosticSeverity, ScoreSpan,
+};
 use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
-    SongSection, TrackSnapshot, TransportMeta,
+    SongSection, TrackKind, TrackSnapshot, TransportMeta,
 };
 use crate::telemetry::{RealtimeTelemetryReader, StereoPeakRms};
 
@@ -264,6 +271,138 @@ fn validate_non_overlapping(sections: &[SongSection]) -> Result<(), ProtocolErro
             }));
         }
     }
+    Ok(())
+}
+
+fn validate_non_overlapping_clips(
+    track_id: &TrackId,
+    clips: &[Arc<CompiledMidiClip>],
+) -> Result<(), ProtocolError> {
+    for pair in clips.windows(2) {
+        if pair[0].end_bar_exclusive() > u64::from(pair[1].bar_start) {
+            return Err(ProtocolError::Format(FormatError::OverlappingClips {
+                track_id: track_id.to_string(),
+                first: pair[0].id.to_string(),
+                second: pair[1].id.to_string(),
+                bar: pair[1].bar_start,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn mock_rehumanize_note(
+    note: &CompiledMidiNote,
+    humanize: HumanizeSpec,
+    bpm: f64,
+    ppq: u32,
+    clip_ticks: u64,
+) -> CompiledMidiNote {
+    let base_tick = note.authored_start_tick;
+    let base_vel = note.authored_velocity;
+    if humanize.amount <= 0.0 || (humanize.timing_ms <= 0.0 && humanize.velocity_pct <= 0.0) {
+        return CompiledMidiNote {
+            id: note.id,
+            pitch: note.pitch,
+            start_tick: base_tick,
+            duration_ticks: note.duration_ticks,
+            velocity: base_vel,
+            authored_start_tick: base_tick,
+            authored_velocity: base_vel,
+        };
+    }
+
+    let mix = humanize
+        .seed
+        .wrapping_mul(0x517C_C1B7_2722_0A95)
+        .wrapping_add(note.id.as_u64().wrapping_mul(0x2545_F491_4F6C_DD1D))
+        .wrapping_add(base_tick.as_u64());
+    let h1 = splitmix64(mix);
+    let h2 = splitmix64(h1);
+
+    let unit_t = ((h1 >> 40) as f64 / ((1_u64 << 24) - 1) as f64) * 2.0 - 1.0;
+    let unit_v = ((h2 >> 40) as f64 / ((1_u64 << 24) - 1) as f64) * 2.0 - 1.0;
+
+    let ticks_per_ms = (bpm.max(1.0) * f64::from(ppq.max(8))) / 60_000.0;
+    let delta_ticks =
+        (unit_t * f64::from(humanize.timing_ms) * f64::from(humanize.amount) * ticks_per_ms)
+            .round() as i64;
+    let max_tick = clip_ticks.saturating_sub(1);
+    let target_tick = if delta_ticks >= 0 {
+        base_tick.as_u64().saturating_add(delta_ticks as u64)
+    } else {
+        base_tick.as_u64().saturating_sub(delta_ticks.unsigned_abs())
+    }
+    .min(max_tick);
+
+    let vel_span = 127.0 * (f64::from(humanize.velocity_pct) / 100.0) * f64::from(humanize.amount);
+    let target_vel = (f64::from(base_vel) + unit_v * vel_span)
+        .round()
+        .clamp(f64::from(MIN_MIDI_VELOCITY), f64::from(MAX_MIDI_VELOCITY)) as u8;
+
+    CompiledMidiNote {
+        id: note.id,
+        pitch: note.pitch,
+        start_tick: Tick(target_tick),
+        duration_ticks: note.duration_ticks,
+        velocity: target_vel,
+        authored_start_tick: base_tick,
+        authored_velocity: base_vel,
+    }
+}
+
+fn mutate_mock_midi_clip<F>(
+    doc: &mut MockDocState,
+    track_id: &TrackId,
+    clip_id: &ClipId,
+    f: F,
+) -> Result<(), ProtocolError>
+where
+    F: FnOnce(&TrackSnapshot, &mut CompiledMidiClip, TimeSignature, isor_core::Scale, f64) -> Result<(), ProtocolError>,
+{
+    let ts = doc.time_signature;
+    let scale = doc.scale;
+    let bpm = doc.bpm;
+    let mut track_list = doc.tracks.to_vec();
+    let track_slot = track_list
+        .iter_mut()
+        .find(|t| t.id == *track_id)
+        .ok_or_else(|| ProtocolError::NotFound {
+            kind: "TrackId",
+            id: track_id.to_string(),
+        })?;
+    if track_slot.kind != TrackKind::Midi {
+        return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+            track_id: track_id.to_string(),
+            kind: track_slot.kind,
+        }));
+    }
+
+    let mut clip_list = track_slot.clips.to_vec();
+    let clip_slot = clip_list
+        .iter_mut()
+        .find(|c| c.id == *clip_id)
+        .ok_or_else(|| ProtocolError::NotFound {
+            kind: "ClipId",
+            id: clip_id.to_string(),
+        })?;
+
+    let mut next_clip = (**clip_slot).clone();
+    f(track_slot, &mut next_clip, ts, scale, bpm)?;
+    next_clip.validate()?;
+    *clip_slot = Arc::new(next_clip);
+
+    let mut next_track = (**track_slot).clone();
+    next_track.clips = Arc::from(clip_list);
+    *track_slot = Arc::new(next_track);
+    doc.tracks = Arc::from(track_list);
     Ok(())
 }
 
@@ -785,6 +924,304 @@ impl StudioBackendHandle for MockStudioBackend {
                     }
                     doc.chords = Arc::from(list);
                     Ok(())
+                })?;
+            }
+            ProjectCommand::SetTrackScoreDsl {
+                track_id,
+                score_dsl,
+            } => {
+                let first_meaningful = score_dsl
+                    .lines()
+                    .enumerate()
+                    .find(|(_, line)| {
+                        let t = line.trim();
+                        !t.is_empty() && !t.starts_with('#')
+                    });
+                match first_meaningful {
+                    Some((_, line)) if line.trim() == ISOR_SCORE_V1_HEADER => {}
+                    Some((idx, line)) => {
+                        let col = line.find(|c: char| !c.is_whitespace()).unwrap_or(0) as u32 + 1;
+                        let span = ScoreSpan::new(idx as u32 + 1, col, line.trim().len().max(1) as u32)?;
+                        let diag = ScoreDiagnostic::new(
+                            ScoreDiagnosticSeverity::Error,
+                            ScoreDiagnosticKind::UnsupportedHeader,
+                            span,
+                            None,
+                            format!("expected '{ISOR_SCORE_V1_HEADER}' header"),
+                            None,
+                        )?;
+                        return Err(ProtocolError::ScoreCompilation {
+                            diagnostics: Arc::from([diag]),
+                        });
+                    }
+                    None => {
+                        let span = ScoreSpan::point(1, 1)?;
+                        let diag = ScoreDiagnostic::new(
+                            ScoreDiagnosticSeverity::Error,
+                            ScoreDiagnosticKind::UnsupportedHeader,
+                            span,
+                            None,
+                            format!("score file is empty; expected '{ISOR_SCORE_V1_HEADER}'"),
+                            None,
+                        )?;
+                        return Err(ProtocolError::ScoreCompilation {
+                            diagnostics: Arc::from([diag]),
+                        });
+                    }
+                }
+                guard.mutate_target_doc(|doc| {
+                    let trk = doc
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    if trk.kind != TrackKind::Midi {
+                        return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                            track_id: track_id.to_string(),
+                            kind: trk.kind,
+                        }));
+                    }
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::UpsertMidiClip { track_id, clip } => {
+                clip.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    let clip_ticks = clip.clip_duration_ticks(doc.time_signature);
+                    for note in clip.notes.iter() {
+                        if note.authored_start_tick.as_u64() >= clip_ticks
+                            || note.start_tick.as_u64() >= clip_ticks
+                        {
+                            return Err(ProtocolError::InvalidCommand(format!(
+                                "note {} start_tick exceeds clip '{}' duration ({clip_ticks} ticks)",
+                                note.id, clip.id
+                            )));
+                        }
+                    }
+                    let mut track_list = doc.tracks.to_vec();
+                    let track_slot = track_list
+                        .iter_mut()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    if track_slot.kind != TrackKind::Midi {
+                        return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                            track_id: track_id.to_string(),
+                            kind: track_slot.kind,
+                        }));
+                    }
+                    let mut clips = track_slot.clips.to_vec();
+                    if let Some(existing) = clips.iter_mut().find(|c| c.id == clip.id) {
+                        *existing = Arc::new(clip.clone());
+                    } else {
+                        clips.push(Arc::new(clip.clone()));
+                    }
+                    clips.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+                    validate_non_overlapping_clips(track_id, &clips)?;
+
+                    let mut updated_track = (**track_slot).clone();
+                    updated_track.clips = Arc::from(clips);
+                    *track_slot = Arc::new(updated_track);
+                    doc.tracks = Arc::from(track_list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::RemoveMidiClip { track_id, clip_id } => {
+                guard.mutate_target_doc(|doc| {
+                    let mut track_list = doc.tracks.to_vec();
+                    let track_slot = track_list
+                        .iter_mut()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    let prev_len = track_slot.clips.len();
+                    let filtered: Vec<Arc<CompiledMidiClip>> = track_slot
+                        .clips
+                        .iter()
+                        .filter(|c| c.id != *clip_id)
+                        .cloned()
+                        .collect();
+                    if filtered.len() == prev_len {
+                        return Err(ProtocolError::NotFound {
+                            kind: "ClipId",
+                            id: clip_id.to_string(),
+                        });
+                    }
+                    let mut updated_track = (**track_slot).clone();
+                    updated_track.clips = Arc::from(filtered);
+                    *track_slot = Arc::new(updated_track);
+                    doc.tracks = Arc::from(track_list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::AddMidiNote {
+                track_id,
+                clip_id,
+                note,
+            } => {
+                note.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_midi_clip(doc, track_id, clip_id, |track, clip, ts, scale, bpm| {
+                        let clip_ticks = clip.clip_duration_ticks(ts);
+                        if note.start_tick.as_u64() >= clip_ticks {
+                            return Err(ProtocolError::InvalidCommand(format!(
+                                "note start_tick {} out of bounds for clip '{}' ({clip_ticks} ticks)",
+                                note.start_tick.as_u64(),
+                                clip.id
+                            )));
+                        }
+                        let note_id = match note.id {
+                            Some(explicit_id) => {
+                                if clip.notes.iter().any(|n| n.id == explicit_id) {
+                                    return Err(ProtocolError::Format(FormatError::DuplicateId {
+                                        kind: "NoteId",
+                                        id: explicit_id.to_string(),
+                                    }));
+                                }
+                                explicit_id
+                            }
+                            None => clip.next_note_id(),
+                        };
+                        let resolved_pitch: Pitch =
+                            if scale.scale_lock && !track.is_percussion() && clip.mode != ScoreClipMode::Grid {
+                                scale.snap_nearest(note.pitch)
+                            } else {
+                                note.pitch
+                            };
+                        let authored = CompiledMidiNote::new_authored(
+                            note_id,
+                            resolved_pitch,
+                            note.start_tick,
+                            note.duration_ticks,
+                            note.velocity,
+                        )?;
+                        let compiled =
+                            mock_rehumanize_note(&authored, clip.humanize, bpm, clip.ppq, clip_ticks);
+                        let mut notes = clip.notes.to_vec();
+                        notes.push(compiled);
+                        notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
+                        clip.notes = Arc::from(notes);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::UpdateMidiNote {
+                track_id,
+                clip_id,
+                note_id,
+                patch,
+            } => {
+                patch.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_midi_clip(doc, track_id, clip_id, |track, clip, ts, scale, bpm| {
+                        let clip_ticks = clip.clip_duration_ticks(ts);
+                        let mut notes = clip.notes.to_vec();
+                        let target = notes
+                            .iter_mut()
+                            .find(|n| n.id == *note_id)
+                            .ok_or_else(|| ProtocolError::NotFound {
+                                kind: "NoteId",
+                                id: note_id.to_string(),
+                            })?;
+                        if let Some(new_tick) = patch.start_tick {
+                            if new_tick.as_u64() >= clip_ticks {
+                                return Err(ProtocolError::InvalidCommand(format!(
+                                    "updated start_tick {} out of bounds for clip '{}' ({clip_ticks} ticks)",
+                                    new_tick.as_u64(),
+                                    clip.id
+                                )));
+                            }
+                            target.authored_start_tick = new_tick;
+                        }
+                        if let Some(new_pitch) = patch.pitch {
+                            target.pitch = if scale.scale_lock
+                                && !track.is_percussion()
+                                && clip.mode != ScoreClipMode::Grid
+                            {
+                                scale.snap_nearest(new_pitch)
+                            } else {
+                                new_pitch
+                            };
+                        }
+                        if let Some(new_dur) = patch.duration_ticks {
+                            target.duration_ticks = new_dur;
+                        }
+                        if let Some(new_vel) = patch.velocity {
+                            target.authored_velocity = new_vel;
+                        }
+                        *target =
+                            mock_rehumanize_note(target, clip.humanize, bpm, clip.ppq, clip_ticks);
+                        notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
+                        clip.notes = Arc::from(notes);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::DeleteMidiNote {
+                track_id,
+                clip_id,
+                note_id,
+            } => {
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_midi_clip(doc, track_id, clip_id, |_track, clip, _ts, _scale, _bpm| {
+                        let prev_len = clip.notes.len();
+                        let filtered: Vec<CompiledMidiNote> = clip
+                            .notes
+                            .iter()
+                            .filter(|n| n.id != *note_id)
+                            .copied()
+                            .collect();
+                        if filtered.len() == prev_len {
+                            return Err(ProtocolError::NotFound {
+                                kind: "NoteId",
+                                id: note_id.to_string(),
+                            });
+                        }
+                        clip.notes = Arc::from(filtered);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetClipGrooveHumanize {
+                track_id,
+                clip_id,
+                groove,
+                humanize,
+            } => {
+                humanize.validate()?;
+                let normalized_groove: Option<Arc<str>> = match groove {
+                    Some(g) => {
+                        let tg = g.trim();
+                        if tg.is_empty() {
+                            return Err(ProtocolError::Format(FormatError::EmptyField {
+                                field: "clip.groove",
+                            }));
+                        }
+                        Some(Arc::from(tg))
+                    }
+                    None => None,
+                };
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_midi_clip(doc, track_id, clip_id, |_track, clip, ts, _scale, bpm| {
+                        let clip_ticks = clip.clip_duration_ticks(ts);
+                        clip.groove = normalized_groove;
+                        clip.humanize = *humanize;
+                        let mut notes: Vec<CompiledMidiNote> = clip
+                            .notes
+                            .iter()
+                            .map(|n| mock_rehumanize_note(n, *humanize, bpm, clip.ppq, clip_ticks))
+                            .collect();
+                        notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
+                        clip.notes = Arc::from(notes);
+                        Ok(())
+                    })
                 })?;
             }
             ProjectCommand::BeginPreview { summary } => {

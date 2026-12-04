@@ -322,5 +322,10 @@ fn constructor_and_deserialize_invariants_reject_malformed_inputs() -> Result<()
     ));
     assert!(zero_sr_de.is_err());
 
+    let n1 = isor_core::NoteId::FIRST;
+    assert_eq!(n1.as_u64(), 1);
+    assert_eq!(n1.next(), isor_core::NoteId::new(2));
+    assert_eq!(n1.to_string(), "note-1");
+
     Ok(())
 }

@@ -87,6 +87,34 @@ pub enum FormatError {
 
     #[error("invalid macro slot {0} (must be within 1..=8 and unique)")]
     InvalidMacroSlot(u8),
+
+    #[error("clip '{id}' has invalid bar/loop span (bar_start={bar_start}, length_bars={length_bars}, loop_bars={loop_bars:?})")]
+    InvalidClipSpan {
+        id: String,
+        bar_start: u32,
+        length_bars: u32,
+        loop_bars: Option<u32>,
+    },
+
+    #[error("overlapping MIDI clips '{first}' and '{second}' on track '{track_id}' at bar {bar}")]
+    OverlappingClips {
+        track_id: String,
+        first: String,
+        second: String,
+        bar: u32,
+    },
+
+    #[error("non-MIDI track '{track_id}' ({kind:?}) cannot contain MIDI clips")]
+    NonMidiTrackClips { track_id: String, kind: TrackKind },
+
+    #[error("invalid 1-indexed score source span (line={line}, column={column}, length={length})")]
+    InvalidScoreSpan { line: u32, column: u32, length: u32 },
+
+    #[error("MIDI note velocity {0} out of valid range (1..=127)")]
+    InvalidMidiVelocity(u8),
+
+    #[error("MIDI note {0} duration_ticks must be >= 1")]
+    ZeroNoteDuration(isor_core::NoteId),
 }
 
 /// Canonicalize `-0.0` to `0.0` and round BPM to `2` decimal places (`docs/04` §1).
