@@ -437,6 +437,9 @@ impl IsorWorkspace {
     fn apply_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
         match event {
             BackendEvent::SnapshotUpdated(next) => {
+                if next.revision_id < self.snapshot.revision_id {
+                    return;
+                }
                 let selected_exists = self
                     .selected_track_id
                     .as_ref()
@@ -490,11 +493,15 @@ impl IsorWorkspace {
     }
 
     fn on_undo_action(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch_project_command(ProjectCommand::Undo, cx);
+        if self.snapshot.can_undo {
+            self.dispatch_project_command(ProjectCommand::Undo, cx);
+        }
     }
 
     fn on_redo_action(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch_project_command(ProjectCommand::Redo, cx);
+        if self.snapshot.can_redo {
+            self.dispatch_project_command(ProjectCommand::Redo, cx);
+        }
     }
 
     fn on_toggle_bottom_drawer_action(
@@ -803,8 +810,8 @@ impl IsorWorkspace {
                             .size(StudioButtonSize::Compact)
                             .disabled(!self.snapshot.can_undo)
                             .debug_selector("top-undo-btn")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.dispatch_project_command(ProjectCommand::Undo, cx);
+                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                                ws.on_undo_action(&Undo, window, cx);
                             })),
                     )
                     .child(
@@ -812,8 +819,8 @@ impl IsorWorkspace {
                             .size(StudioButtonSize::Compact)
                             .disabled(!self.snapshot.can_redo)
                             .debug_selector("top-redo-btn")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.dispatch_project_command(ProjectCommand::Redo, cx);
+                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                                ws.on_redo_action(&Redo, window, cx);
                             })),
                     )
                     .child(
