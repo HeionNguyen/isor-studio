@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use isor_core::{BarBeat, CoreError, SamplePos, Scale, SectionId, TimeSignature, TrackId};
+use isor_core::{BarBeat, ClipId, CoreError, NoteId, SamplePos, Scale, SectionId, TimeSignature, TrackId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::format::FormatError;
+use crate::score::{CompiledMidiClip, HumanizeSpec, MidiNotePatch, MidiNoteSpec, ScoreDiagnostic};
 use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
 };
@@ -41,6 +43,18 @@ pub enum ProtocolError {
 
     #[error("studio backend unavailable: {0}")]
     BackendUnavailable(String),
+
+    #[error("score compilation failed with {} diagnostic(s): {}", diagnostics.len(), first_diagnostic_summary(diagnostics))]
+    ScoreCompilation {
+        diagnostics: Arc<[ScoreDiagnostic]>,
+    },
+}
+
+fn first_diagnostic_summary(diagnostics: &[ScoreDiagnostic]) -> String {
+    match diagnostics.first() {
+        Some(d) => format!("{} ({})", d.message, d.span),
+        None => "unknown score error".to_owned(),
+    }
 }
 
 /// Monotonic identifier for a Studio Crew chat orchestration turn.
@@ -135,6 +149,42 @@ pub enum ProjectCommand {
     SetChordEvent(ChordEvent),
     RemoveChordEvent {
         position: BarBeat,
+    },
+
+    // --- Score DSL Compilation, MIDI Clip & Piano Roll Note Editing (Slice 02) ---
+    SetTrackScoreDsl {
+        track_id: TrackId,
+        score_dsl: String,
+    },
+    UpsertMidiClip {
+        track_id: TrackId,
+        clip: CompiledMidiClip,
+    },
+    RemoveMidiClip {
+        track_id: TrackId,
+        clip_id: ClipId,
+    },
+    AddMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note: MidiNoteSpec,
+    },
+    UpdateMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_id: NoteId,
+        patch: MidiNotePatch,
+    },
+    DeleteMidiNote {
+        track_id: TrackId,
+        clip_id: ClipId,
+        note_id: NoteId,
+    },
+    SetClipGrooveHumanize {
+        track_id: TrackId,
+        clip_id: ClipId,
+        groove: Option<String>,
+        humanize: HumanizeSpec,
     },
 
     // --- Atomic A/B Preview & Musical Diff ---

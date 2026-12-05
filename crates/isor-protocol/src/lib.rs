@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod format;
 pub mod mock;
+pub mod score;
 pub mod snapshot;
 pub mod telemetry;
 
@@ -24,6 +25,12 @@ pub use format::{
     round_bpm, round_db_f32, round_norm_f32, round_norm_f64, validate_relative_isor_path,
 };
 pub use mock::{MOCK_MAX_TRACK_METERS, MockStudioBackend, MockTelemetry};
+pub use score::{
+    CompiledMidiClip, CompiledMidiNote, DEFAULT_MIDI_VELOCITY, GridResolution, HumanizeSpec,
+    ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY, MAX_STRUM_MS, MAX_TIMING_JITTER_MS,
+    MAX_VELOCITY_JITTER_PCT, MIN_MIDI_VELOCITY, MidiNotePatch, MidiNoteSpec, ScoreClipMode,
+    ScoreDiagnostic, ScoreDiagnosticKind, ScoreDiagnosticSeverity, ScoreSpan,
+};
 pub use snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
     SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,

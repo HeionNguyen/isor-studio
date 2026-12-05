@@ -1,6 +1,6 @@
 //! Immutable `Arc` session state store, Undo/Redo stack, atomic A/B preview branching, and `.isor/` folder I/O.
 
-use {isor_score as _, rubato as _, symphonia as _};
+use {rubato as _, symphonia as _};
 
 pub mod backend;
 pub mod error;

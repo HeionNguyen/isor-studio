@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use isor_protocol::{
     ASSETS_DIR, CACHE_DIR, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR, SCORES_DIR,
-    SESSION_TOML_FILE, SessionTomlDto,
+    SESSION_TOML_FILE, SessionTomlDto, TrackKind, validate_relative_isor_path,
 };
+use isor_score::{ScoreCompileContext, compile_score, format_score_arcs};
 
 use crate::error::SessionError;
 use crate::state::SessionState;
@@ -141,13 +142,46 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
             source,
         })?;
 
+    let mut validated_scores: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for trk in state.tracks().iter() {
+        if trk.kind != TrackKind::Midi {
+            continue;
+        }
+        if let Some(ref rel_path) = trk.score_file {
+            validate_relative_isor_path(rel_path, "track.score_file")?;
+            let full_score_path = project_dir.join(rel_path.as_ref());
+            if trk.clips.is_empty() {
+                validated_scores.push((full_score_path, None));
+            } else {
+                let rendered = format_score_arcs(&trk.clips, state.time_signature());
+                validated_scores.push((full_score_path, Some(rendered)));
+            }
+        }
+    }
+
     ensure_isor_layout(project_dir)?;
+    for (score_path, maybe_contents) in validated_scores {
+        match maybe_contents {
+            Some(contents) => {
+                atomic_write_file(&score_path, contents.as_bytes())?;
+            }
+            None => {
+                if score_path.exists() {
+                    fs::remove_file(&score_path).map_err(|source| SessionError::Io {
+                        path: score_path,
+                        source,
+                    })?;
+                }
+            }
+        }
+    }
     atomic_write_file(&session_path, session_toml.as_bytes())?;
     atomic_write_file(&mixer_path, mixer_toml.as_bytes())?;
     Ok(())
 }
 
-/// Loads and validates a [`SessionState`] from `<name>.isor/session.toml` and `<name>.isor/mixer.toml`.
+/// Loads and validates a [`SessionState`] from `<name>.isor/session.toml`, `<name>.isor/mixer.toml`,
+/// and any existing `<name>.isor/scores/*.score` files.
 pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionState, SessionError> {
     ensure_non_empty_dir_path(project_dir)?;
 
@@ -174,5 +208,68 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
             source,
         })?;
 
-    SessionState::from_toml_dtos(session_dto, mixer_dto, sample_rate)
+    let base_state = SessionState::from_toml_dtos(session_dto, mixer_dto, sample_rate)?;
+    let mut updated_tracks: Vec<std::sync::Arc<crate::state::TrackState>> =
+        base_state.tracks().to_vec();
+    let mut any_score_loaded = false;
+
+    for slot in &mut updated_tracks {
+        if slot.kind != TrackKind::Midi {
+            continue;
+        }
+        let Some(ref rel_path) = slot.score_file else {
+            continue;
+        };
+        validate_relative_isor_path(rel_path, "track.score_file")?;
+        let score_path = project_dir.join(rel_path.as_ref());
+        let raw_score = match fs::read_to_string(&score_path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(SessionError::Io {
+                    path: score_path,
+                    source,
+                });
+            }
+        };
+
+        let ctx = ScoreCompileContext {
+            bpm: base_state.bpm(),
+            time_signature: base_state.time_signature(),
+            ppq: base_state.ppq(),
+            scale: base_state.scale(),
+            chords: base_state.chords(),
+            is_percussion: slot.is_percussion(),
+        };
+        let compiled = compile_score(&raw_score, &ctx);
+        if compiled.has_errors() {
+            return Err(SessionError::Protocol(ProtocolError::ScoreCompilation {
+                diagnostics: std::sync::Arc::from(compiled.diagnostics),
+            }));
+        }
+
+        let mut next_trk = (**slot).clone();
+        next_trk.clips =
+            std::sync::Arc::from(compiled.clips.into_iter().map(std::sync::Arc::new).collect::<Vec<_>>());
+        next_trk.score_diagnostics = std::sync::Arc::from(compiled.diagnostics);
+        *slot = std::sync::Arc::new(next_trk);
+        any_score_loaded = true;
+    }
+
+    if any_score_loaded {
+        SessionState::build_validated(
+            std::sync::Arc::clone(base_state.title()),
+            base_state.bpm(),
+            base_state.time_signature(),
+            base_state.ppq(),
+            sample_rate,
+            base_state.scale(),
+            base_state.master(),
+            base_state.sections().to_vec(),
+            base_state.chords().to_vec(),
+            updated_tracks,
+        )
+    } else {
+        Ok(base_state)
+    }
 }

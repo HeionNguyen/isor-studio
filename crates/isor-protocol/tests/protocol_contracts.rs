@@ -549,3 +549,258 @@ fn mock_force_send_retains_latest_snapshot_and_blocks_undo_during_preview()
 
     Ok(())
 }
+
+#[test]
+fn slice02_midi_clip_note_editing_scale_lock_and_structural_sharing() -> Result<(), Box<dyn std::error::Error>>
+{
+    use isor_core::{ClipId, NoteId, Pitch, PitchClass, Scale, ScaleMode, Tick};
+    use isor_protocol::{
+        CompiledMidiClip, CompiledMidiNote, DEFAULT_MIDI_VELOCITY, GridResolution, HumanizeSpec,
+        MidiNotePatch, MidiNoteSpec, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
+        ScoreDiagnosticSeverity, ScoreSpan, TrackSnapshot,
+    };
+
+    let backend = MockStudioBackend::default();
+    let drums_id = TrackId::new("trk_drums")?;
+    let rhodes_id = TrackId::new("trk_rhodes")?;
+    let audio_id = TrackId::new("trk_vox")?;
+
+    backend.send_command(ProjectCommand::SetScale(Scale::new(
+        PitchClass::F,
+        ScaleMode::Aeolian,
+        true,
+    )))?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: drums_id.clone(),
+        name: "BoomBap Kit".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: Some("percussion".to_owned()),
+    })?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: rhodes_id.clone(),
+        name: "Warm Rhodes".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: Some("C3..C5".to_owned()),
+    })?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: audio_id.clone(),
+        name: "Vocal Stem".to_owned(),
+        kind: TrackKind::Audio,
+        register_hint: None,
+    })?;
+
+    // Audio tracks reject MIDI clips.
+    let bad_audio_clip = CompiledMidiClip::empty_notes_clip(ClipId::new("clip_vox")?, "Vox", 1, 4)?;
+    assert!(
+        backend
+            .send_command(ProjectCommand::UpsertMidiClip {
+                track_id: audio_id,
+                clip: bad_audio_clip,
+            })
+            .is_err()
+    );
+
+    // Upsert two non-overlapping clips on Rhodes; overlapping clips are rejected.
+    let clip_intro_id = ClipId::new("clip_intro")?;
+    let clip_verse_id = ClipId::new("clip_verse")?;
+    let clip_intro = CompiledMidiClip::empty_notes_clip(clip_intro_id.clone(), "Intro Keys", 1, 4)?;
+    let clip_verse = CompiledMidiClip::new(
+        clip_verse_id.clone(),
+        "Verse Chords",
+        5,
+        8,
+        None,
+        ScoreClipMode::Voicing,
+        GridResolution::Sixteenth,
+        Some(Arc::from("neo-soul-laidback")),
+        960,
+        HumanizeSpec::new(9.0, 15.0, 18.0, 0.0, 108)?,
+        vec![CompiledMidiNote::new_authored(
+            NoteId::new(1),
+            Pitch::parse("F3")?,
+            Tick::ZERO,
+            960 * 2,
+            84,
+        )?],
+    )?;
+
+    backend.send_command(ProjectCommand::UpsertMidiClip {
+        track_id: rhodes_id.clone(),
+        clip: clip_verse,
+    })?;
+    backend.send_command(ProjectCommand::UpsertMidiClip {
+        track_id: rhodes_id.clone(),
+        clip: clip_intro,
+    })?;
+
+    // Overlapping clip [3..7) collides with [1..5) and [5..13).
+    let clash_clip = CompiledMidiClip::empty_notes_clip(ClipId::new("clip_clash")?, "Clash", 3, 4)?;
+    assert!(
+        backend
+            .send_command(ProjectCommand::UpsertMidiClip {
+                track_id: rhodes_id.clone(),
+                clip: clash_clip,
+            })
+            .is_err()
+    );
+
+    // Structural sharing: editing clip_verse on Rhodes preserves Drums Arc<TrackSnapshot>
+    // AND preserves sibling clip_intro Arc<CompiledMidiClip>!
+    let snap_before_note = backend.snapshot();
+    assert_eq!(snap_before_note.tracks[1].clips[0].id, clip_intro_id);
+    assert_eq!(snap_before_note.tracks[1].clips[1].id, clip_verse_id);
+    let drums_arc_before = Arc::clone(&snap_before_note.tracks[0]);
+    let intro_clip_arc_before = Arc::clone(&snap_before_note.tracks[1].clips[0]);
+
+    // Scale-Lock active (F Aeolian = F, G, Ab, Bb, C, Db, Eb):
+    // Drawing F#3 (out-of-scale) on pitched Rhodes track snaps to F3!
+    backend.send_command(ProjectCommand::AddMidiNote {
+        track_id: rhodes_id.clone(),
+        clip_id: clip_verse_id.clone(),
+        note: MidiNoteSpec::new(
+            None,
+            Pitch::parse("F#3")?,
+            Tick::new(960),
+            480,
+            DEFAULT_MIDI_VELOCITY,
+        )?,
+    })?;
+
+    let snap_after_add = backend.snapshot();
+    assert!(Arc::ptr_eq(&drums_arc_before, &snap_after_add.tracks[0]));
+    assert!(Arc::ptr_eq(
+        &intro_clip_arc_before,
+        &snap_after_add.tracks[1].clips[0]
+    ));
+    let verse_notes = &snap_after_add.tracks[1].clips[1].notes;
+    assert_eq!(verse_notes.len(), 2);
+    assert_eq!(verse_notes[1].id, NoteId::new(2));
+    assert_eq!(verse_notes[1].pitch, Pitch::parse("F3")?);
+
+    // Percussion tracks (`register_hint = "percussion"`) do NOT snap D1 or F#1 drum pads!
+    let drum_clip_id = ClipId::new("drum_groove")?;
+    backend.send_command(ProjectCommand::UpsertMidiClip {
+        track_id: drums_id.clone(),
+        clip: CompiledMidiClip::empty_notes_clip(drum_clip_id.clone(), "Drums", 1, 2)?,
+    })?;
+    backend.send_command(ProjectCommand::AddMidiNote {
+        track_id: drums_id.clone(),
+        clip_id: drum_clip_id,
+        note: MidiNoteSpec::new(None, Pitch::parse("F#1")?, Tick::ZERO, 240, 100)?,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[0].clips[0].notes[0].pitch,
+        Pitch::parse("F#1")?
+    );
+
+    // UpdateMidiNote (move + resize + velocity) -> SetClipGrooveHumanize (100% -> 0%) -> DeleteMidiNote -> Undo/Redo.
+    backend.send_command(ProjectCommand::UpdateMidiNote {
+        track_id: rhodes_id.clone(),
+        clip_id: clip_verse_id.clone(),
+        note_id: NoteId::new(2),
+        patch: MidiNotePatch::new(
+            Some(Pitch::parse("Ab3")?),
+            Some(Tick::new(1920)),
+            Some(960),
+            Some(110),
+        )?,
+    })?;
+    backend.send_command(ProjectCommand::SetClipGrooveHumanize {
+        track_id: rhodes_id.clone(),
+        clip_id: clip_verse_id.clone(),
+        groove: Some("neo-soul-laidback".to_owned()),
+        humanize: HumanizeSpec::new(9.0, 15.0, 18.0, 1.0, 108)?,
+    })?;
+    let humanized_note = backend.snapshot().tracks[1].clips[1].notes[1];
+    assert_eq!(humanized_note.authored_start_tick, Tick::new(1920));
+    assert_eq!(humanized_note.authored_velocity, 110);
+
+    // Setting humanize amount back to 0.0 restores exact authored start_tick and velocity!
+    backend.send_command(ProjectCommand::SetClipGrooveHumanize {
+        track_id: rhodes_id.clone(),
+        clip_id: clip_verse_id.clone(),
+        groove: Some("neo-soul-laidback".to_owned()),
+        humanize: HumanizeSpec::new(9.0, 15.0, 18.0, 0.0, 108)?,
+    })?;
+    let unhumanized_note = backend.snapshot().tracks[1].clips[1].notes[1];
+    assert_eq!(unhumanized_note.start_tick, Tick::new(1920));
+    assert_eq!(unhumanized_note.velocity, 110);
+
+    backend.send_command(ProjectCommand::DeleteMidiNote {
+        track_id: rhodes_id.clone(),
+        clip_id: clip_verse_id.clone(),
+        note_id: NoteId::new(2),
+    })?;
+    assert_eq!(backend.snapshot().tracks[1].clips[1].notes.len(), 1);
+
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(backend.snapshot().tracks[1].clips[1].notes.len(), 2);
+
+    // Invalid header in SetTrackScoreDsl returns structured ScoreCompilation diagnostic with 1-indexed line/column!
+    let bad_dsl_err = backend.send_command(ProjectCommand::SetTrackScoreDsl {
+        track_id: rhodes_id.clone(),
+        score_dsl: "\n  @wrong-header v9".to_owned(),
+    });
+    assert!(matches!(
+        bad_dsl_err,
+        Err(ProtocolError::ScoreCompilation { ref diagnostics })
+            if diagnostics.len() == 1 && diagnostics[0].span == ScoreSpan { line: 2, column: 3, length: 16 }
+    ));
+
+    // Serde round-trip & #[serde(try_from)] invariant guards on all Slice 02 structs.
+    let clip_snapshot = (*backend.snapshot().tracks[1].clips[1]).clone();
+    let clip_toml = toml::to_string_pretty(&clip_snapshot)?;
+    let reparsed_clip: CompiledMidiClip = toml::from_str(&clip_toml)?;
+    assert_eq!(clip_snapshot, reparsed_clip);
+    assert_eq!(toml::to_string_pretty(&reparsed_clip)?, clip_toml);
+
+    let diag = ScoreDiagnostic::new(
+        ScoreDiagnosticSeverity::Warning,
+        ScoreDiagnosticKind::ScaleLockOutOfKey,
+        ScoreSpan::new(5, 12, 3)?,
+        Some(clip_verse_id),
+        "Note F#3 is outside F Aeolian",
+        Some(Pitch::parse("F3")?),
+    )?;
+    let diag_toml = toml::to_string_pretty(&diag)?;
+    let reparsed_diag: ScoreDiagnostic = toml::from_str(&diag_toml)?;
+    assert_eq!(diag, reparsed_diag);
+
+    let trk_snap = (*backend.snapshot().tracks[1]).clone();
+    let trk_toml = toml::to_string_pretty(&trk_snap)?;
+    let reparsed_trk: TrackSnapshot = toml::from_str(&trk_toml)?;
+    assert_eq!(trk_snap, reparsed_trk);
+
+    // Reject invariant bypasses via raw TOML Deserialization:
+    assert!(toml::from_str::<ScoreSpan>("line = 0\ncolumn = 1\nlength = 1").is_err());
+    assert!(toml::from_str::<HumanizeSpec>("timing_ms = -1.0\namount = 0.5").is_err());
+    assert!(toml::from_str::<HumanizeSpec>("timing_ms = 5.0\namount = 1.5").is_err());
+    assert!(
+        toml::from_str::<CompiledMidiNote>(
+            "id = 1\npitch = 60\nstart_tick = 0\nduration_ticks = 0\nvelocity = 100"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<CompiledMidiNote>(
+            "id = 1\npitch = 60\nstart_tick = 0\nduration_ticks = 240\nvelocity = 0"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiNoteSpec>(
+            "pitch = 60\nstart_tick = 0\nduration_ticks = 240\nvelocity = 128"
+        )
+        .is_err()
+    );
+    assert!(toml::from_str::<MidiNotePatch>("").is_err());
+    assert!(toml::from_str::<MidiNotePatch>("duration_ticks = 0").is_err());
+    assert!(
+        toml::from_str::<CompiledMidiClip>(
+            "id = \"bad\"\nbar_start = 1\nlength_bars = 4\nloop_bars = 8"
+        )
+        .is_err()
+    );
+
+    Ok(())
+}

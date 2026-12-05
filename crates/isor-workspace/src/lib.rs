@@ -3,7 +3,6 @@
 use async_channel as _;
 use isor_chat_ui as _;
 use isor_mixer_ui as _;
-use isor_timeline_ui as _;
 
 pub mod actions;
 pub mod backend_bridge;

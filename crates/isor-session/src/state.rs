@@ -3,16 +3,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use isor_core::{
-    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_PPQ, MIN_BPM,
-    RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick, TimeSignature, TrackId,
+    BarBeat, ClipId, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_PPQ,
+    MIN_BPM, NoteId, Pitch, RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick, TimeSignature,
+    TrackId,
 };
 use isor_protocol::{
-    AbSlot, ChordEvent, ChordTrackTomlDto, DEFAULT_MAX_UNDO_DEPTH, FormatError,
-    ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB,
-    MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto,
-    MusicalDiffSummary, ProjectCommand, ProtocolError, SectionTomlDto, SessionTomlDto,
-    SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind,
-    TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
+    AbSlot, ChordEvent, ChordTrackTomlDto, CompiledMidiClip, DEFAULT_MAX_UNDO_DEPTH, FormatError,
+    HumanizeSpec, ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ,
+    MIN_GAIN_DB, MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto, MidiNotePatch, MidiNoteSpec,
+    MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary, ProjectCommand, ProtocolError, SCORES_DIR,
+    ScoreClipMode, ScoreDiagnostic, SectionTomlDto, SessionTomlDto, SessionViewSnapshot,
+    SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind, TrackSnapshot, TrackTomlDto,
+    TransportMeta, round_bpm, round_db_f32,
+};
+use isor_score::{
+    AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
+    humanize_authored_notes, is_clip_loop_periodic, rehumanize_clip, validate_clip_scale_lock,
+    validate_clips_scale_lock, validate_groove_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -220,18 +227,51 @@ fn validate_and_sort_chords(
     Ok(chords)
 }
 
-fn validate_tracks(tracks: &[Arc<TrackState>]) -> Result<(), SessionError> {
+fn validate_tracks(
+    tracks: &mut [Arc<TrackState>],
+    time_signature: TimeSignature,
+    ppq: u32,
+) -> Result<(), SessionError> {
     let mut seen_ids = BTreeSet::new();
-    for trk in tracks {
-        trk.validate()?;
-        if !seen_ids.insert(trk.id.clone()) {
+    for trk_arc in tracks.iter_mut() {
+        if trk_arc.kind == TrackKind::Midi && !trk_arc.clips.is_empty() && trk_arc.score_file.is_none()
+        {
+            let mut with_sf = (**trk_arc).clone();
+            with_sf.score_file = Some(Arc::from(format!("{SCORES_DIR}/{}.score", with_sf.id)));
+            *trk_arc = Arc::new(with_sf);
+        }
+        trk_arc.validate()?;
+        for clip in trk_arc.clips.iter() {
+            if clip.ppq != ppq {
+                return Err(SessionError::Protocol(ProtocolError::InvalidCommand(
+                    format!(
+                        "clip '{}' ppq ({}) does not match session ppq ({ppq})",
+                        clip.id, clip.ppq
+                    ),
+                )));
+            }
+            let clip_ticks = clip.clip_duration_ticks(time_signature);
+            for note in clip.notes.iter() {
+                if note.authored_start_tick.as_u64() >= clip_ticks
+                    || note.start_tick.as_u64() >= clip_ticks
+                {
+                    return Err(SessionError::Protocol(ProtocolError::InvalidCommand(
+                        format!(
+                            "note {} start_tick exceeds clip '{}' duration ({clip_ticks} ticks)",
+                            note.id, clip.id
+                        ),
+                    )));
+                }
+            }
+        }
+        if !seen_ids.insert(trk_arc.id.clone()) {
             return Err(SessionError::Format(FormatError::DuplicateId {
                 kind: "TrackId",
-                id: trk.id.to_string(),
+                id: trk_arc.id.to_string(),
             }));
         }
     }
-    for trk in tracks {
+    for trk in tracks.iter() {
         if let Some(ref sc) = trk.sidechain {
             if sc.source_track_id == trk.id {
                 return Err(SessionError::Format(FormatError::SelfSidechain(
@@ -261,7 +301,7 @@ impl SessionState {
         master: MasterBusSnapshot,
         sections: Vec<SongSection>,
         chords: Vec<ChordEvent>,
-        tracks: Vec<Arc<TrackState>>,
+        mut tracks: Vec<Arc<TrackState>>,
     ) -> Result<Self, SessionError> {
         let raw_title = title.into();
         let trimmed = raw_title.trim();
@@ -286,7 +326,7 @@ impl SessionState {
         let validated_master = MasterBusSnapshot::new(master.gain_db, master.limiter_ceiling_dbtp)?;
         let sorted_sections = validate_and_sort_sections(sections)?;
         let sorted_chords = validate_and_sort_chords(chords, validated_ts, ppq)?;
-        validate_tracks(&tracks)?;
+        validate_tracks(&mut tracks, validated_ts, ppq)?;
 
         Ok(Self {
             title: normalized_title,
@@ -372,6 +412,8 @@ impl SessionState {
                 register_hint: trk_dto.register_hint.map(Arc::from),
                 score_file: trk_dto.score_file.map(Arc::from),
                 rack_file: trk_dto.rack_file.map(Arc::from),
+                clips: Arc::from([]),
+                score_diagnostics: Arc::from([]),
             };
             tracks.push(Arc::new(track_state));
         }
@@ -546,6 +588,7 @@ impl SessionState {
         let mut next = self.clone();
         next.bpm = rounded;
         next.tempo_map = Arc::new(next_tempo);
+        next.rehumanize_non_empty_tracks()?;
         Ok(next)
     }
 
@@ -565,6 +608,21 @@ impl SessionState {
                 }));
             }
         }
+        for trk in self.tracks.iter() {
+            for clip in trk.clips.iter() {
+                let clip_ticks = clip.clip_duration_ticks(validated_ts);
+                for note in clip.notes.iter() {
+                    if note.authored_start_tick.as_u64() >= clip_ticks {
+                        return Err(ProtocolError::InvalidCommand(format!(
+                            "note {} authored_start_tick {} exceeds clip '{}' duration under {validated_ts}",
+                            note.id,
+                            note.authored_start_tick.as_u64(),
+                            clip.id
+                        )));
+                    }
+                }
+            }
+        }
         let next_tempo = TempoMap::new(
             self.bpm,
             validated_ts,
@@ -574,13 +632,18 @@ impl SessionState {
         let mut next = self.clone();
         next.time_signature = validated_ts;
         next.tempo_map = Arc::new(next_tempo);
+        next.rehumanize_non_empty_tracks()?;
+        next.refresh_scale_lock_diagnostics();
         Ok(next)
     }
 
     #[must_use]
     pub fn with_scale(&self, scale: Scale) -> Self {
         let mut next = self.clone();
-        next.scale = scale;
+        if next.scale != scale {
+            next.scale = scale;
+            next.refresh_scale_lock_diagnostics();
+        }
         next
     }
 
@@ -914,6 +977,7 @@ impl SessionState {
 
         let mut next = self.clone();
         next.chords = Arc::from(list);
+        next.refresh_scale_lock_diagnostics();
         Ok(next)
     }
 
@@ -934,7 +998,589 @@ impl SessionState {
 
         let mut next = self.clone();
         next.chords = Arc::from(list);
+        next.refresh_scale_lock_diagnostics();
         Ok(next)
+    }
+
+    fn rehumanize_non_empty_tracks(&mut self) -> Result<(), ProtocolError> {
+        let mut any_track_changed = false;
+        let mut next_tracks: Vec<Arc<TrackState>> = Vec::with_capacity(self.tracks.len());
+
+        for trk in self.tracks.iter() {
+            if trk.clips.is_empty() {
+                next_tracks.push(Arc::clone(trk));
+                continue;
+            }
+            let mut next_clips: Vec<Arc<CompiledMidiClip>> = Vec::with_capacity(trk.clips.len());
+            let mut any_clip_changed = false;
+            for clip in trk.clips.iter() {
+                if clip.notes.is_empty() {
+                    next_clips.push(Arc::clone(clip));
+                    continue;
+                }
+                let rehum = rehumanize_clip(clip, self.bpm, self.time_signature)?;
+                if rehum == **clip {
+                    next_clips.push(Arc::clone(clip));
+                } else {
+                    next_clips.push(Arc::new(rehum));
+                    any_clip_changed = true;
+                }
+            }
+            if any_clip_changed {
+                let mut cloned_trk = (**trk).clone();
+                cloned_trk.clips = Arc::from(next_clips);
+                next_tracks.push(Arc::new(cloned_trk));
+                any_track_changed = true;
+            } else {
+                next_tracks.push(Arc::clone(trk));
+            }
+        }
+
+        if any_track_changed {
+            self.tracks = Arc::from(next_tracks);
+        }
+        Ok(())
+    }
+
+    fn refresh_scale_lock_diagnostics(&mut self) {
+        let mut any_track_changed = false;
+        let mut next_tracks: Vec<Arc<TrackState>> = Vec::with_capacity(self.tracks.len());
+
+        for trk in self.tracks.iter() {
+            if trk.clips.is_empty() {
+                next_tracks.push(Arc::clone(trk));
+                continue;
+            }
+            let fresh_diags = validate_clips_scale_lock(
+                &trk.clips,
+                self.scale,
+                &self.chords,
+                self.time_signature,
+                trk.is_percussion(),
+            );
+            if fresh_diags.as_slice() == trk.score_diagnostics.as_ref() {
+                next_tracks.push(Arc::clone(trk));
+            } else {
+                let mut cloned_trk = (**trk).clone();
+                cloned_trk.score_diagnostics = Arc::from(fresh_diags);
+                next_tracks.push(Arc::new(cloned_trk));
+                any_track_changed = true;
+            }
+        }
+
+        if any_track_changed {
+            self.tracks = Arc::from(next_tracks);
+        }
+    }
+
+    fn replace_clip_diagnostics(
+        existing: &[ScoreDiagnostic],
+        clip: &CompiledMidiClip,
+        scale: Scale,
+        chords: &[ChordEvent],
+        time_signature: TimeSignature,
+        is_percussion: bool,
+    ) -> Arc<[ScoreDiagnostic]> {
+        let mut kept: Vec<ScoreDiagnostic> = existing
+            .iter()
+            .filter(|d| d.clip_id.as_ref() != Some(&clip.id))
+            .cloned()
+            .collect();
+        kept.extend(validate_clip_scale_lock(
+            clip,
+            scale,
+            chords,
+            time_signature,
+            is_percussion,
+        ));
+        Arc::from(kept)
+    }
+
+    fn map_single_midi_clip<F>(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+        f: F,
+    ) -> Result<Self, ProtocolError>
+    where
+        F: FnOnce(&TrackState, &CompiledMidiClip) -> Result<CompiledMidiClip, ProtocolError>,
+    {
+        let bpm = self.bpm;
+        let ts = self.time_signature;
+        let ppq = self.ppq;
+        let scale = self.scale;
+        let chords = Arc::clone(&self.chords);
+
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Midi {
+                return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let clip_idx = trk
+                .clips
+                .iter()
+                .position(|c| c.id == *clip_id)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "ClipId",
+                    id: clip_id.to_string(),
+                })?;
+
+            let mut updated_clip = f(trk, &trk.clips[clip_idx])?;
+            if updated_clip.ppq != ppq {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "clip '{}' ppq ({}) does not match session ppq ({ppq})",
+                    updated_clip.id, updated_clip.ppq
+                )));
+            }
+            if updated_clip.loop_bars.is_some() && !is_clip_loop_periodic(&updated_clip, ts) {
+                updated_clip.loop_bars = None;
+            }
+            let rehumanized = rehumanize_clip(&updated_clip, bpm, ts)?;
+
+            let mut clips_list: Vec<Arc<CompiledMidiClip>> = trk.clips.to_vec();
+            clips_list[clip_idx] = Arc::new(rehumanized.clone());
+            trk.clips = Arc::from(clips_list);
+            trk.score_diagnostics = Self::replace_clip_diagnostics(
+                &trk.score_diagnostics,
+                &rehumanized,
+                scale,
+                &chords,
+                ts,
+                trk.is_percussion(),
+            );
+            Ok(())
+        })
+    }
+
+    pub fn with_track_score_dsl(
+        &self,
+        track_id: &TrackId,
+        score_dsl: &str,
+    ) -> Result<Self, ProtocolError> {
+        let bpm = self.bpm;
+        let time_signature = self.time_signature;
+        let ppq = self.ppq;
+        let scale = self.scale;
+        let chords = Arc::clone(&self.chords);
+
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Midi {
+                return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let ctx = ScoreCompileContext {
+                bpm,
+                time_signature,
+                ppq,
+                scale,
+                chords: &chords,
+                is_percussion: trk.is_percussion(),
+            };
+            let output = compile_score(score_dsl, &ctx);
+            if output.has_errors() {
+                return Err(ProtocolError::ScoreCompilation {
+                    diagnostics: Arc::from(output.diagnostics),
+                });
+            }
+            let arc_clips: Vec<Arc<CompiledMidiClip>> =
+                output.clips.into_iter().map(Arc::new).collect();
+            if !arc_clips.is_empty() && trk.score_file.is_none() {
+                trk.score_file = Some(Arc::from(format!("{SCORES_DIR}/{}.score", trk.id)));
+            }
+            trk.clips = Arc::from(arc_clips);
+            trk.score_diagnostics = Arc::from(output.diagnostics);
+            Ok(())
+        })
+    }
+
+    pub fn with_upserted_midi_clip(
+        &self,
+        track_id: &TrackId,
+        mut clip: CompiledMidiClip,
+    ) -> Result<Self, ProtocolError> {
+        clip.validate()?;
+        if let Some(ref g) = clip.groove {
+            let canonical = validate_groove_name(g).ok_or_else(|| {
+                ProtocolError::InvalidCommand(format!(
+                    "unknown groove template '{g}' (expected one of: {})",
+                    CANONICAL_GROOVES.join(", ")
+                ))
+            })?;
+            clip.groove = Some(Arc::from(canonical));
+        }
+
+        if clip.ppq != self.ppq {
+            if clip.notes.is_empty() {
+                clip.ppq = self.ppq;
+            } else {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "clip '{}' ppq ({}) does not match session ppq ({})",
+                    clip.id, clip.ppq, self.ppq
+                )));
+            }
+        }
+
+        let clip_ticks = clip.clip_duration_ticks(self.time_signature);
+        for note in clip.notes.iter() {
+            if note.authored_start_tick.as_u64() >= clip_ticks
+                || note.start_tick.as_u64() >= clip_ticks
+            {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "note {} start_tick exceeds clip '{}' duration ({clip_ticks} ticks)",
+                    note.id, clip.id
+                )));
+            }
+        }
+
+        let rehumanized = rehumanize_clip(&clip, self.bpm, self.time_signature)?;
+        let ts = self.time_signature;
+        let scale = self.scale;
+        let chords = Arc::clone(&self.chords);
+
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Midi {
+                return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let mut clips_list: Vec<Arc<CompiledMidiClip>> = trk.clips.to_vec();
+            if let Some(slot) = clips_list.iter_mut().find(|c| c.id == rehumanized.id) {
+                *slot = Arc::new(rehumanized.clone());
+            } else {
+                clips_list.push(Arc::new(rehumanized.clone()));
+            }
+            clips_list.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+            if trk.score_file.is_none() {
+                trk.score_file = Some(Arc::from(format!("{SCORES_DIR}/{}.score", trk.id)));
+            }
+            trk.clips = Arc::from(clips_list);
+            trk.score_diagnostics = Self::replace_clip_diagnostics(
+                &trk.score_diagnostics,
+                &rehumanized,
+                scale,
+                &chords,
+                ts,
+                trk.is_percussion(),
+            );
+            Ok(())
+        })
+    }
+
+    pub fn with_removed_midi_clip(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+    ) -> Result<Self, ProtocolError> {
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Midi {
+                return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let prev_len = trk.clips.len();
+            let filtered: Vec<Arc<CompiledMidiClip>> = trk
+                .clips
+                .iter()
+                .filter(|c| c.id != *clip_id)
+                .cloned()
+                .collect();
+            if filtered.len() == prev_len {
+                return Err(ProtocolError::NotFound {
+                    kind: "ClipId",
+                    id: clip_id.to_string(),
+                });
+            }
+            let filtered_diags: Vec<ScoreDiagnostic> = trk
+                .score_diagnostics
+                .iter()
+                .filter(|d| d.clip_id.as_ref() != Some(clip_id))
+                .cloned()
+                .collect();
+            trk.clips = Arc::from(filtered);
+            trk.score_diagnostics = Arc::from(filtered_diags);
+            Ok(())
+        })
+    }
+
+    pub fn with_added_midi_note(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+        note: MidiNoteSpec,
+    ) -> Result<Self, ProtocolError> {
+        note.validate()?;
+        let ts = self.time_signature;
+        let scale = self.scale;
+        let bpm = self.bpm;
+
+        self.map_single_midi_clip(track_id, clip_id, |trk, clip| {
+            let clip_ticks = clip.clip_duration_ticks(ts);
+            if note.start_tick.as_u64() >= clip_ticks {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "note start_tick {} out of bounds for clip '{}' ({clip_ticks} ticks)",
+                    note.start_tick.as_u64(),
+                    clip.id
+                )));
+            }
+            let note_id = match note.id {
+                Some(explicit_id) => {
+                    if clip.notes.iter().any(|n| n.id == explicit_id) {
+                        return Err(ProtocolError::Format(FormatError::DuplicateId {
+                            kind: "NoteId",
+                            id: explicit_id.to_string(),
+                        }));
+                    }
+                    explicit_id
+                }
+                None => clip.next_note_id(),
+            };
+
+            let resolved_pitch: Pitch =
+                if scale.scale_lock && !trk.is_percussion() && clip.mode != ScoreClipMode::Grid {
+                    scale.snap_nearest(note.pitch)
+                } else {
+                    note.pitch
+                };
+
+            let mut inputs: Vec<AuthoredNoteInput> = clip
+                .notes
+                .iter()
+                .map(|n| AuthoredNoteInput {
+                    id: n.id,
+                    pitch: n.pitch,
+                    authored_start_tick: n.authored_start_tick,
+                    duration_ticks: n.duration_ticks,
+                    authored_velocity: n.authored_velocity,
+                })
+                .collect();
+            inputs.push(AuthoredNoteInput {
+                id: note_id,
+                pitch: resolved_pitch,
+                authored_start_tick: note.start_tick,
+                duration_ticks: note.duration_ticks,
+                authored_velocity: note.velocity,
+            });
+
+            let compiled_notes = humanize_authored_notes(
+                inputs,
+                clip.bar_start,
+                clip.length_bars,
+                clip.mode,
+                clip.groove.as_deref(),
+                clip.ppq,
+                clip.humanize,
+                bpm,
+                ts,
+            )?;
+
+            Ok(CompiledMidiClip::new(
+                clip.id.clone(),
+                Arc::clone(&clip.name),
+                clip.bar_start,
+                clip.length_bars,
+                clip.loop_bars,
+                clip.mode,
+                clip.grid_resolution,
+                clip.groove.clone(),
+                clip.ppq,
+                clip.humanize,
+                compiled_notes,
+            )?)
+        })
+    }
+
+    pub fn with_updated_midi_note(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+        note_id: NoteId,
+        patch: MidiNotePatch,
+    ) -> Result<Self, ProtocolError> {
+        patch.validate()?;
+        let ts = self.time_signature;
+        let scale = self.scale;
+        let bpm = self.bpm;
+
+        self.map_single_midi_clip(track_id, clip_id, |trk, clip| {
+            let clip_ticks = clip.clip_duration_ticks(ts);
+            let mut inputs: Vec<AuthoredNoteInput> = clip
+                .notes
+                .iter()
+                .map(|n| AuthoredNoteInput {
+                    id: n.id,
+                    pitch: n.pitch,
+                    authored_start_tick: n.authored_start_tick,
+                    duration_ticks: n.duration_ticks,
+                    authored_velocity: n.authored_velocity,
+                })
+                .collect();
+
+            let target = inputs
+                .iter_mut()
+                .find(|n| n.id == note_id)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "NoteId",
+                    id: note_id.to_string(),
+                })?;
+
+            if let Some(new_tick) = patch.start_tick {
+                if new_tick.as_u64() >= clip_ticks {
+                    return Err(ProtocolError::InvalidCommand(format!(
+                        "updated start_tick {} out of bounds for clip '{}' ({clip_ticks} ticks)",
+                        new_tick.as_u64(),
+                        clip.id
+                    )));
+                }
+                target.authored_start_tick = new_tick;
+            }
+            if let Some(new_pitch) = patch.pitch {
+                target.pitch =
+                    if scale.scale_lock && !trk.is_percussion() && clip.mode != ScoreClipMode::Grid
+                    {
+                        scale.snap_nearest(new_pitch)
+                    } else {
+                        new_pitch
+                    };
+            }
+            if let Some(new_dur) = patch.duration_ticks {
+                target.duration_ticks = new_dur;
+            }
+            if let Some(new_vel) = patch.velocity {
+                target.authored_velocity = new_vel;
+            }
+
+            let compiled_notes = humanize_authored_notes(
+                inputs,
+                clip.bar_start,
+                clip.length_bars,
+                clip.mode,
+                clip.groove.as_deref(),
+                clip.ppq,
+                clip.humanize,
+                bpm,
+                ts,
+            )?;
+
+            Ok(CompiledMidiClip::new(
+                clip.id.clone(),
+                Arc::clone(&clip.name),
+                clip.bar_start,
+                clip.length_bars,
+                clip.loop_bars,
+                clip.mode,
+                clip.grid_resolution,
+                clip.groove.clone(),
+                clip.ppq,
+                clip.humanize,
+                compiled_notes,
+            )?)
+        })
+    }
+
+    pub fn with_deleted_midi_note(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+        note_id: NoteId,
+    ) -> Result<Self, ProtocolError> {
+        let ts = self.time_signature;
+        let bpm = self.bpm;
+
+        self.map_single_midi_clip(track_id, clip_id, |_trk, clip| {
+            let prev_len = clip.notes.len();
+            let inputs: Vec<AuthoredNoteInput> = clip
+                .notes
+                .iter()
+                .filter(|n| n.id != note_id)
+                .map(|n| AuthoredNoteInput {
+                    id: n.id,
+                    pitch: n.pitch,
+                    authored_start_tick: n.authored_start_tick,
+                    duration_ticks: n.duration_ticks,
+                    authored_velocity: n.authored_velocity,
+                })
+                .collect();
+
+            if inputs.len() == prev_len {
+                return Err(ProtocolError::NotFound {
+                    kind: "NoteId",
+                    id: note_id.to_string(),
+                });
+            }
+
+            let compiled_notes = humanize_authored_notes(
+                inputs,
+                clip.bar_start,
+                clip.length_bars,
+                clip.mode,
+                clip.groove.as_deref(),
+                clip.ppq,
+                clip.humanize,
+                bpm,
+                ts,
+            )?;
+
+            Ok(CompiledMidiClip::new(
+                clip.id.clone(),
+                Arc::clone(&clip.name),
+                clip.bar_start,
+                clip.length_bars,
+                clip.loop_bars,
+                clip.mode,
+                clip.grid_resolution,
+                clip.groove.clone(),
+                clip.ppq,
+                clip.humanize,
+                compiled_notes,
+            )?)
+        })
+    }
+
+    pub fn with_clip_groove_humanize(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+        groove: Option<&str>,
+        humanize: HumanizeSpec,
+    ) -> Result<Self, ProtocolError> {
+        let normalized_humanize = HumanizeSpec::new(
+            humanize.timing_ms,
+            humanize.velocity_pct,
+            humanize.strum_ms,
+            humanize.amount,
+            humanize.seed,
+        )?;
+        let normalized_groove: Option<Arc<str>> = match groove {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "clip.groove",
+                    }));
+                }
+                let canonical = validate_groove_name(trimmed).ok_or_else(|| {
+                    ProtocolError::InvalidCommand(format!(
+                        "unknown groove template '{trimmed}' (expected one of: {})",
+                        CANONICAL_GROOVES.join(", ")
+                    ))
+                })?;
+                Some(Arc::from(canonical))
+            }
+            None => None,
+        };
+
+        self.map_single_midi_clip(track_id, clip_id, |_trk, clip| {
+            let mut next_clip = clip.clone();
+            next_clip.groove = normalized_groove;
+            next_clip.humanize = normalized_humanize;
+            Ok(next_clip)
+        })
     }
 }
 
@@ -1354,6 +2000,60 @@ impl SessionStore {
             }
             ProjectCommand::RemoveChordEvent { position } => {
                 self.mutate_target_state(next_rev, |s| s.with_removed_chord_event(position))?;
+            }
+            ProjectCommand::SetTrackScoreDsl {
+                track_id,
+                score_dsl,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_track_score_dsl(&track_id, &score_dsl)
+                })?;
+            }
+            ProjectCommand::UpsertMidiClip { track_id, clip } => {
+                self.mutate_target_state(next_rev, |s| s.with_upserted_midi_clip(&track_id, clip))?;
+            }
+            ProjectCommand::RemoveMidiClip { track_id, clip_id } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_removed_midi_clip(&track_id, &clip_id)
+                })?;
+            }
+            ProjectCommand::AddMidiNote {
+                track_id,
+                clip_id,
+                note,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_added_midi_note(&track_id, &clip_id, note)
+                })?;
+            }
+            ProjectCommand::UpdateMidiNote {
+                track_id,
+                clip_id,
+                note_id,
+                patch,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_updated_midi_note(&track_id, &clip_id, note_id, patch)
+                })?;
+            }
+            ProjectCommand::DeleteMidiNote {
+                track_id,
+                clip_id,
+                note_id,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_deleted_midi_note(&track_id, &clip_id, note_id)
+                })?;
+            }
+            ProjectCommand::SetClipGrooveHumanize {
+                track_id,
+                clip_id,
+                groove,
+                humanize,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_clip_groove_humanize(&track_id, &clip_id, groove.as_deref(), humanize)
+                })?;
             }
             ProjectCommand::BeginPreview { summary } => {
                 if let Some(ref mut existing) = self.preview {

@@ -11,6 +11,7 @@ use crate::format::{
     MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
     round_db_f32, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
+use crate::score::{CompiledMidiClip, ScoreDiagnostic};
 
 /// Active playback/view slot during non-destructive Musical Diff comparison.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -524,6 +525,14 @@ struct RawTrackSnapshot {
     score_file: Option<Arc<str>>,
     #[serde(default)]
     rack_file: Option<Arc<str>>,
+    #[serde(default)]
+    clips: Vec<CompiledMidiClip>,
+    #[serde(default)]
+    score_diagnostics: Vec<ScoreDiagnostic>,
+}
+
+fn is_empty_arc_slice<T>(slice: &Arc<[T]>) -> bool {
+    slice.is_empty()
 }
 
 /// Structural-sharing immutable snapshot of a single track strip and arrangement lane.
@@ -547,6 +556,10 @@ pub struct TrackSnapshot {
     pub score_file: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rack_file: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
+    pub clips: Arc<[Arc<CompiledMidiClip>]>,
+    #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
+    pub score_diagnostics: Arc<[ScoreDiagnostic]>,
 }
 
 impl TrackSnapshot {
@@ -577,7 +590,17 @@ impl TrackSnapshot {
             register_hint: None,
             score_file: default_score,
             rack_file: default_rack,
+            clips: Arc::from([]),
+            score_diagnostics: Arc::from([]),
         })
+    }
+
+    /// Returns `true` when `register_hint` declares `"percussion"` (drum kit pad mapping, exempt from tonal Scale-Lock).
+    #[must_use]
+    pub fn is_percussion(&self) -> bool {
+        self.register_hint
+            .as_ref()
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("percussion"))
     }
 
     pub fn validate(&self) -> Result<(), FormatError> {
@@ -610,6 +633,37 @@ impl TrackSnapshot {
         if let Some(ref rf) = self.rack_file {
             validate_relative_isor_path(rf, "track.rack_file")?;
         }
+        if !self.clips.is_empty() && self.kind != TrackKind::Midi {
+            return Err(FormatError::NonMidiTrackClips {
+                track_id: self.id.to_string(),
+                kind: self.kind,
+            });
+        }
+        let mut seen_clip_ids = std::collections::BTreeSet::new();
+        for clip in self.clips.iter() {
+            clip.validate()?;
+            if !seen_clip_ids.insert(clip.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "ClipId",
+                    id: clip.id.to_string(),
+                });
+            }
+        }
+        let mut sorted_clips: Vec<&Arc<CompiledMidiClip>> = self.clips.iter().collect();
+        sorted_clips.sort_by_key(|c| c.bar_start);
+        for pair in sorted_clips.windows(2) {
+            if pair[0].end_bar_exclusive() > u64::from(pair[1].bar_start) {
+                return Err(FormatError::OverlappingClips {
+                    track_id: self.id.to_string(),
+                    first: pair[0].id.to_string(),
+                    second: pair[1].id.to_string(),
+                    bar: pair[1].bar_start,
+                });
+            }
+        }
+        for diag in self.score_diagnostics.iter() {
+            diag.validate()?;
+        }
         Ok(())
     }
 }
@@ -617,7 +671,9 @@ impl TrackSnapshot {
 impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
     type Error = FormatError;
 
-    fn try_from(raw: RawTrackSnapshot) -> Result<Self, Self::Error> {
+    fn try_from(mut raw: RawTrackSnapshot) -> Result<Self, Self::Error> {
+        raw.clips.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+        let arc_clips: Vec<Arc<CompiledMidiClip>> = raw.clips.into_iter().map(Arc::new).collect();
         let snap = Self {
             id: raw.id,
             name: raw.name,
@@ -631,6 +687,8 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
             register_hint: raw.register_hint,
             score_file: raw.score_file,
             rack_file: raw.rack_file,
+            clips: Arc::from(arc_clips),
+            score_diagnostics: Arc::from(raw.score_diagnostics),
         };
         snap.validate()?;
         Ok(snap)

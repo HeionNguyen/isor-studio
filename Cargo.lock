@@ -3256,6 +3256,7 @@ version = "0.1.0"
 dependencies = [
  "isor-core",
  "isor-protocol",
+ "rand_chacha 0.9.0",
  "serde",
  "thiserror 2.0.21",
 ]
