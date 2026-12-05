@@ -6,11 +6,15 @@ use gpui::{
     LayoutId, Pixels, SharedString, Style, StyleRefinement, Styled, Window, canvas, div, fill,
     point, px, size,
 };
-use isor_core::{ClipId, TimeSignature, TrackId};
+use isor_core::{ClipId, DEFAULT_SAMPLE_RATE, TempoMap, TimeSignature, TrackId};
 use isor_protocol::{
     CompiledMidiClip, RealtimeTelemetryReader, ScoreClipMode, TrackKind, TrackSnapshot,
 };
 use isor_ui_kit::StudioTheme;
+
+use crate::transport_clock::{
+    PlayheadPaintProbe, build_transport_tempo_map, playhead_x_px, sanitize_sample_rate,
+};
 
 type ClipSelectCallback = Box<dyn Fn(&(TrackId, ClipId), &mut Window, &mut App) + 'static>;
 type TrackSelectCallback = Box<dyn Fn(&TrackId, &mut Window, &mut App) + 'static>;
@@ -36,14 +40,20 @@ pub fn midi_clip_selector(track_id: &TrackId, clip_id: &ClipId) -> String {
 
 /// Lock-free custom [`Element`] painting the vertical playhead line over Zone 2 arrangement lanes.
 ///
-/// Polls `playhead_samples()` and `sample_rate()` directly during [`Element::paint`] without
-/// emitting GPUI `cx.notify()` entity notifications (`AGENTS.md` §3.2).
+/// Polls `playhead_samples()`, `sample_rate()`, and `is_rt_playing()` directly during
+/// [`Element::paint`], requesting a next animation frame strictly while active (`is_playing || is_rt_playing()`)
+/// and never emitting GPUI `cx.notify()` entity notifications (`AGENTS.md` §3.2).
 pub struct TimelinePlayheadOverlay {
+    id: ElementId,
     telemetry: Arc<dyn RealtimeTelemetryReader>,
     bpm: f64,
     ticks_per_bar: u64,
     ppq: u32,
     pixels_per_bar: f32,
+    time_signature: Option<TimeSignature>,
+    tempo_map: Option<Arc<TempoMap>>,
+    is_playing: bool,
+    paint_probe: Option<Arc<PlayheadPaintProbe>>,
     style: StyleRefinement,
 }
 
@@ -57,11 +67,16 @@ impl TimelinePlayheadOverlay {
         pixels_per_bar: f32,
     ) -> Self {
         Self {
+            id: ElementId::Name(SharedString::from("timeline-playhead-overlay")),
             telemetry,
             bpm,
             ticks_per_bar: ticks_per_bar.max(1),
             ppq: ppq.max(8),
             pixels_per_bar,
+            time_signature: None,
+            tempo_map: None,
+            is_playing: false,
+            paint_probe: None,
             style: StyleRefinement::default(),
         }
         .absolute()
@@ -69,6 +84,60 @@ impl TimelinePlayheadOverlay {
         .bottom_0()
         .left_0()
         .right_0()
+    }
+
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    #[must_use]
+    pub fn time_signature(mut self, time_signature: TimeSignature) -> Self {
+        self.time_signature = Some(time_signature);
+        self
+    }
+
+    #[must_use]
+    pub fn tempo_map(mut self, tempo_map: Arc<TempoMap>) -> Self {
+        self.tempo_map = Some(tempo_map);
+        self
+    }
+
+    #[must_use]
+    pub fn is_playing(mut self, is_playing: bool) -> Self {
+        self.is_playing = is_playing;
+        self
+    }
+
+    #[must_use]
+    pub fn paint_probe(mut self, probe: Arc<PlayheadPaintProbe>) -> Self {
+        self.paint_probe = Some(probe);
+        self
+    }
+
+    fn compute_offset_px(&self, samples: u64, sr: u32) -> f32 {
+        if let Some(ref tm) = self.tempo_map {
+            return playhead_x_px(samples, sr, tm, self.pixels_per_bar);
+        }
+        if let Some(ts) = self.time_signature {
+            let tm = build_transport_tempo_map(self.bpm, ts, self.ppq, sr);
+            return playhead_x_px(samples, sr, &tm, self.pixels_per_bar);
+        }
+        let safe_bpm = if self.bpm.is_finite() && self.bpm > 0.0 {
+            self.bpm
+        } else {
+            120.0
+        };
+        let ppb = if self.pixels_per_bar.is_finite() && self.pixels_per_bar > 0.0 {
+            self.pixels_per_bar
+        } else {
+            48.0
+        };
+        let seconds = (samples as f64) / f64::from(sr);
+        let ticks = (seconds * (safe_bpm / 60.0) * f64::from(self.ppq)).max(0.0);
+        let bars_elapsed = (ticks / (self.ticks_per_bar as f64)) as f32;
+        bars_elapsed * ppb
     }
 }
 
@@ -91,9 +160,7 @@ impl Element for TimelinePlayheadOverlay {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        Some(ElementId::Name(SharedString::from(
-            "timeline-playhead-overlay",
-        )))
+        Some(self.id.clone())
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -135,20 +202,20 @@ impl Element for TimelinePlayheadOverlay {
         cx: &mut App,
     ) {
         let samples = self.telemetry.playhead_samples();
-        let sr = self.telemetry.sample_rate().max(1);
-        let safe_bpm = if self.bpm.is_finite() && self.bpm > 0.0 {
-            self.bpm
-        } else {
-            120.0
-        };
-        let seconds = (samples as f64) / f64::from(sr);
-        let ticks = (seconds * (safe_bpm / 60.0) * f64::from(self.ppq)).max(0.0);
-        let bars_elapsed = (ticks / (self.ticks_per_bar as f64)) as f32;
-        let offset_px = bars_elapsed * self.pixels_per_bar;
+        let sr = sanitize_sample_rate(self.telemetry.sample_rate(), DEFAULT_SAMPLE_RATE);
+        let active = self.is_playing || self.telemetry.is_rt_playing();
+        if active {
+            window.request_animation_frame();
+        }
 
+        let offset_px = self.compute_offset_px(samples, sr);
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
-        if offset_px < 0.0 || offset_px > w || h <= 0.0 {
+        let visible = offset_px >= 0.0 && offset_px <= w && h > 0.0;
+        if let Some(ref probe) = self.paint_probe {
+            probe.record_paint(samples, sr, offset_px, active, visible);
+        }
+        if !visible {
             return;
         }
 
@@ -175,7 +242,10 @@ pub struct MidiClipLane {
     pixels_per_bar: f32,
     selected_clip_id: Option<ClipId>,
     is_track_selected: bool,
+    is_playing: bool,
+    tempo_map: Option<Arc<TempoMap>>,
     telemetry: Option<Arc<dyn RealtimeTelemetryReader>>,
+    playhead_probe: Option<Arc<PlayheadPaintProbe>>,
     on_select_clip: Option<ClipSelectCallback>,
     on_select_track: Option<TrackSelectCallback>,
 }
@@ -204,7 +274,10 @@ impl MidiClipLane {
             },
             selected_clip_id: None,
             is_track_selected: false,
+            is_playing: false,
+            tempo_map: None,
             telemetry: None,
+            playhead_probe: None,
             on_select_clip: None,
             on_select_track: None,
         }
@@ -215,6 +288,24 @@ impl MidiClipLane {
         if bpm.is_finite() && bpm > 0.0 {
             self.bpm = bpm;
         }
+        self
+    }
+
+    #[must_use]
+    pub fn is_playing(mut self, is_playing: bool) -> Self {
+        self.is_playing = is_playing;
+        self
+    }
+
+    #[must_use]
+    pub fn tempo_map(mut self, tempo_map: Arc<TempoMap>) -> Self {
+        self.tempo_map = Some(tempo_map);
+        self
+    }
+
+    #[must_use]
+    pub fn playhead_probe(mut self, probe: Arc<PlayheadPaintProbe>) -> Self {
+        self.playhead_probe = Some(probe);
         self
     }
 
@@ -499,13 +590,23 @@ impl RenderOnce for MidiClipLane {
 
         if let Some(telemetry) = self.telemetry {
             let ticks_per_bar = ts.ticks_per_bar(self.ppq);
-            lane = lane.child(TimelinePlayheadOverlay::new(
+            let mut overlay = TimelinePlayheadOverlay::new(
                 telemetry,
                 self.bpm,
                 ticks_per_bar,
                 self.ppq,
                 ppb,
-            ));
+            )
+            .with_id(SharedString::from(format!("timeline-playhead-{}", track.id)))
+            .time_signature(ts)
+            .is_playing(self.is_playing);
+            if let Some(tm) = self.tempo_map {
+                overlay = overlay.tempo_map(tm);
+            }
+            if let Some(probe) = self.playhead_probe {
+                overlay = overlay.paint_probe(probe);
+            }
+            lane = lane.child(overlay);
         }
 
         lane
