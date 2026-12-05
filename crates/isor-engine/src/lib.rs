@@ -1,5 +1,7 @@
 //! Lock-free CoreAudio RT graph, CoreMIDI input, 4-Inst/5-FX Core Rack, and deterministic offline bounce.
 
+use {fundsp as _, isor_plugin_host as _, rubato as _, symphonia as _};
+
 pub mod bounce;
 pub mod compiler;
 pub mod engine;
