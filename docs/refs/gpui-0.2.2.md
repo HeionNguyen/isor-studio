@@ -176,3 +176,11 @@ pub trait Element: 'static + IntoElement {
 
 - **Monotonic `RevisionId` Guard on `StudioBackendHandle::subscribe_events()` (`Slice 01`):**
   `subscribe_events()` immediately enqueues the current `BackendEvent::SnapshotUpdated` on subscription while bounded channels use `async_channel::Sender::force_send` to retain the newest resting snapshot under burst load. GPUI view event loops (`apply_backend_event`) MUST guard `if next.revision_id < self.snapshot.revision_id { return; }` before replacing `self.snapshot` so an initial queued snapshot never regresses a newer state already installed on the view.
+
+- **`VisualTestContext::debug_bounds` Requires `&'static str` Selector (`Slice 02`):**
+  In `gpui = "0.2.2"`, `pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>>` requires a `'static` string slice and cannot accept a dynamically allocated `String` returned by a selector helper (e.g., `midi_clip_selector(...)`).
+  - **Verified Pattern:** In `#[gpui::test]`, assert the dynamic selector helper's output against a `'static` literal (`assert_eq!(midi_clip_selector(...), "timeline-clip-...");`) and pass that `'static` literal to `vcx.debug_bounds("timeline-clip-...")`.
+
+- **Single-Reference Event Payloads for `RenderOnce` Callbacks with `cx.listener` (`Slice 02`):**
+  `Context::listener<E: ?Sized>` has the signature `Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static -> impl Fn(&E, &mut Window, &mut App) + 'static`, requiring a single borrowed event payload `&E`.
+  - **Verified Pattern:** Define `RenderOnce` component callback fields with single-reference payloads (e.g., `Fn(&Option<LoopRange>, &mut Window, &mut App)`, `Fn(&(TrackId, ClipId), &mut Window, &mut App)`, `Fn(&ProjectCommand, &mut Window, &mut App)`) so parent `Render` views can bind them directly via `cx.listener(...)` without adapter closures.
