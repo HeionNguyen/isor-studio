@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::format::FormatError;
+use crate::midi::{LiveMidiMessage, LiveMidiSource};
 use crate::score::{CompiledMidiClip, HumanizeSpec, MidiNotePatch, MidiNoteSpec, ScoreDiagnostic};
 use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
@@ -92,6 +93,11 @@ pub enum ProjectCommand {
     SetTimeSignature(TimeSignature),
     SetScale(Scale),
     SetLoopRange(Option<LoopRange>),
+    SendLiveMidi {
+        target_track_id: Option<TrackId>,
+        message: LiveMidiMessage,
+        source: LiveMidiSource,
+    },
 
     // --- Track & Mixer Strip CRUD ---
     AddTrack {

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use isor_core::{
@@ -15,6 +15,7 @@ use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MIN_CEILING_DBTP, MIN_GAIN_DB,
     MIN_HPF_HZ, round_bpm, round_db_f32, validate_f32_range,
 };
+use crate::midi::{LiveMidiMessage, LiveMidiRecord};
 use crate::score::{
     CompiledMidiClip, CompiledMidiNote, HumanizeSpec, ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY,
     MIN_MIDI_VELOCITY, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
@@ -24,86 +25,79 @@ use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
     SongSection, TrackKind, TrackSnapshot, TransportMeta,
 };
-use crate::telemetry::{RealtimeTelemetryReader, StereoPeakRms};
+use crate::telemetry::{
+    AtomicTelemetryBank, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS, RealtimeTelemetryReader,
+    StereoPeakRms,
+};
 
 /// Maximum pre-allocated meter slots in [`MockTelemetry`] (zero-alloc, wait-free atomic reads).
-pub const MOCK_MAX_TRACK_METERS: usize = 64;
-
-struct AtomicMeterSlot {
-    peak_l_bits: AtomicU32,
-    peak_r_bits: AtomicU32,
-    rms_l_bits: AtomicU32,
-    rms_r_bits: AtomicU32,
-}
-
-impl AtomicMeterSlot {
-    const fn zero() -> Self {
-        Self {
-            peak_l_bits: AtomicU32::new(0),
-            peak_r_bits: AtomicU32::new(0),
-            rms_l_bits: AtomicU32::new(0),
-            rms_r_bits: AtomicU32::new(0),
-        }
-    }
-
-    fn store(&self, meter: StereoPeakRms) {
-        self.peak_l_bits
-            .store(meter.peak_l.to_bits(), Ordering::Relaxed);
-        self.peak_r_bits
-            .store(meter.peak_r.to_bits(), Ordering::Relaxed);
-        self.rms_l_bits
-            .store(meter.rms_l.to_bits(), Ordering::Relaxed);
-        self.rms_r_bits
-            .store(meter.rms_r.to_bits(), Ordering::Relaxed);
-    }
-
-    fn load(&self) -> StereoPeakRms {
-        StereoPeakRms {
-            peak_l: f32::from_bits(self.peak_l_bits.load(Ordering::Relaxed)),
-            peak_r: f32::from_bits(self.peak_r_bits.load(Ordering::Relaxed)),
-            rms_l: f32::from_bits(self.rms_l_bits.load(Ordering::Relaxed)),
-            rms_r: f32::from_bits(self.rms_r_bits.load(Ordering::Relaxed)),
-        }
-    }
-}
+pub const MOCK_MAX_TRACK_METERS: usize = MAX_TELEMETRY_TRACKS;
 
 /// Deterministic lock-free [`RealtimeTelemetryReader`] implementation for headless `#[gpui::test]` suites.
+#[derive(Debug)]
 pub struct MockTelemetry {
-    playhead_samples: AtomicU64,
-    sample_rate: AtomicU32,
-    rt_cpu_load_permille: AtomicU16,
-    meters: [AtomicMeterSlot; MOCK_MAX_TRACK_METERS],
+    bank: AtomicTelemetryBank,
 }
 
 impl MockTelemetry {
     #[must_use]
     pub fn new(sample_rate: u32) -> Self {
         Self {
-            playhead_samples: AtomicU64::new(0),
-            sample_rate: AtomicU32::new(sample_rate.max(1)),
-            rt_cpu_load_permille: AtomicU16::new(0),
-            meters: std::array::from_fn(|_| AtomicMeterSlot::zero()),
+            bank: AtomicTelemetryBank::new(sample_rate),
         }
     }
 
     pub fn set_playhead_samples(&self, samples: u64) {
-        self.playhead_samples.store(samples, Ordering::Relaxed);
+        self.bank.set_playhead_samples(samples);
     }
 
     pub fn set_sample_rate(&self, sample_rate: u32) {
-        self.sample_rate
-            .store(sample_rate.max(1), Ordering::Relaxed);
+        self.bank.set_sample_rate(sample_rate);
+    }
+
+    pub fn set_rt_playing(&self, playing: bool) {
+        self.bank.set_rt_playing(playing);
     }
 
     pub fn set_rt_cpu_load_permille(&self, permille: u16) {
-        self.rt_cpu_load_permille.store(permille, Ordering::Relaxed);
+        self.bank.set_rt_cpu_load_permille(permille);
+    }
+
+    pub fn set_master_meter(&self, meter: StereoPeakRms) {
+        self.bank.set_master_meter(meter);
+    }
+
+    pub fn set_track_meter(&self, index: usize, meter: StereoPeakRms) {
+        self.bank.set_track_meter(index, meter);
     }
 
     pub fn set_track_meters(&self, meters: &[StereoPeakRms]) {
-        for (idx, slot) in self.meters.iter().enumerate() {
-            let value = meters.get(idx).copied().unwrap_or_default();
-            slot.store(value);
-        }
+        self.bank.set_track_meters(meters);
+    }
+
+    pub fn record_midi_message(&self, message: LiveMidiMessage) {
+        self.bank.record_midi_message(message);
+    }
+
+    pub fn set_midi_in_active(&self, active: bool) {
+        self.bank.set_midi_in_active(active);
+    }
+
+    pub fn clear_midi_activity(&self) {
+        self.bank.clear_midi_activity();
+    }
+
+    pub fn increment_xrun_count(&self) {
+        self.bank.increment_xrun_count();
+    }
+
+    pub fn set_xrun_count(&self, count: u32) {
+        self.bank.set_xrun_count(count);
+    }
+
+    #[must_use]
+    pub fn active_live_note_count(&self) -> u32 {
+        self.bank.active_live_note_count()
     }
 }
 
@@ -115,24 +109,47 @@ impl Default for MockTelemetry {
 
 impl RealtimeTelemetryReader for MockTelemetry {
     fn playhead_samples(&self) -> u64 {
-        self.playhead_samples.load(Ordering::Relaxed)
+        self.bank.playhead_samples()
     }
 
     fn sample_rate(&self) -> u32 {
-        self.sample_rate.load(Ordering::Relaxed)
+        self.bank.sample_rate()
     }
 
     fn read_track_meters(&self, out: &mut [StereoPeakRms]) {
-        for (idx, dst) in out.iter_mut().enumerate() {
-            *dst = match self.meters.get(idx) {
-                Some(slot) => slot.load(),
-                None => StereoPeakRms::default(),
-            };
-        }
+        self.bank.read_track_meters(out);
     }
 
     fn rt_cpu_load_permille(&self) -> u16 {
-        self.rt_cpu_load_permille.load(Ordering::Relaxed)
+        self.bank.rt_cpu_load_permille()
+    }
+
+    fn master_meter(&self) -> StereoPeakRms {
+        self.bank.master_meter()
+    }
+
+    fn is_rt_playing(&self) -> bool {
+        self.bank.is_rt_playing()
+    }
+
+    fn midi_in_active(&self) -> bool {
+        self.bank.midi_in_active()
+    }
+
+    fn midi_in_event_count(&self) -> u64 {
+        self.bank.midi_in_event_count()
+    }
+
+    fn last_midi_message(&self) -> Option<LiveMidiMessage> {
+        self.bank.last_midi_message()
+    }
+
+    fn xrun_count(&self) -> u32 {
+        self.bank.xrun_count()
+    }
+
+    fn snapshot(&self) -> EngineTelemetrySnapshot {
+        self.bank.snapshot()
     }
 }
 
@@ -175,6 +192,7 @@ struct MockInner {
     undo_stack: VecDeque<MockDocState>,
     redo_stack: Vec<MockDocState>,
     commands: Vec<ProjectCommand>,
+    live_midi_records: Vec<LiveMidiRecord>,
     chat_requests: Vec<(TurnId, CrewChatRequest)>,
     subscribers: Vec<async_channel::Sender<BackendEvent>>,
     event_capacity: usize,
@@ -437,8 +455,10 @@ impl MockStudioBackend {
         } else {
             None
         };
+        let telemetry = MockTelemetry::default();
+        telemetry.set_rt_playing(initial_snapshot.transport.is_playing);
         Self {
-            telemetry: Arc::new(MockTelemetry::default()),
+            telemetry: Arc::new(telemetry),
             next_turn_id: Arc::new(AtomicU64::new(1)),
             inner: Arc::new(Mutex::new(MockInner {
                 revision_id: initial_snapshot.revision_id,
@@ -450,6 +470,7 @@ impl MockStudioBackend {
                 undo_stack: VecDeque::new(),
                 redo_stack: Vec::new(),
                 commands: Vec::new(),
+                live_midi_records: Vec::new(),
                 chat_requests: Vec::new(),
                 subscribers: Vec::new(),
                 event_capacity: cap,
@@ -473,6 +494,11 @@ impl MockStudioBackend {
     }
 
     #[must_use]
+    pub fn recorded_live_midi(&self) -> Vec<LiveMidiRecord> {
+        lock_unpoisoned(&self.inner).live_midi_records.clone()
+    }
+
+    #[must_use]
     pub fn recorded_chat_turns(&self) -> Vec<(TurnId, CrewChatRequest)> {
         lock_unpoisoned(&self.inner).chat_requests.clone()
     }
@@ -481,6 +507,7 @@ impl MockStudioBackend {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.revision_id = next.revision_id;
         guard.is_playing = next.transport.is_playing;
+        self.telemetry.set_rt_playing(next.transport.is_playing);
         guard.loop_range = next.transport.loop_range;
         guard.active_ab_slot = next.active_ab_slot;
         guard.base_doc = MockDocState::from_snapshot(&next);
@@ -518,9 +545,35 @@ impl StudioBackendHandle for MockStudioBackend {
         match &cmd {
             ProjectCommand::SetPlaying(playing) => {
                 guard.is_playing = *playing;
+                self.telemetry.set_rt_playing(*playing);
             }
             ProjectCommand::Seek(pos) => {
                 self.telemetry.set_playhead_samples(pos.as_u64());
+            }
+            ProjectCommand::SendLiveMidi {
+                target_track_id,
+                message,
+                source,
+            } => {
+                message.validate()?;
+                if let Some(id) = target_track_id {
+                    let active = guard.active_doc();
+                    if !active.tracks.iter().any(|t| t.id == *id) {
+                        return Err(ProtocolError::NotFound {
+                            kind: "track",
+                            id: id.as_str().to_owned(),
+                        });
+                    }
+                }
+                let record = LiveMidiRecord {
+                    target_track_id: target_track_id.clone(),
+                    message: *message,
+                    source: *source,
+                };
+                self.telemetry.record_midi_message(*message);
+                guard.commands.push(cmd);
+                guard.live_midi_records.push(record);
+                return Ok(());
             }
             ProjectCommand::SetTitle(title) => {
                 let trimmed = title.trim();
