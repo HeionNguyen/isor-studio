@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  static-gates:
+    name: Static Gates (DAG, RT, Panics, Fmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Run repository procedural gate (scripts/repo-gate.sh)
+        shell: bash
+        run: |
+          chmod +x ./scripts/repo-gate.sh
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            ./scripts/repo-gate.sh "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            ./scripts/repo-gate.sh
+          fi
+
+      - name: Check zero panics in added production Rust lines (AGENTS.md §4.1)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          python3 - "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" << 'PY'
+          import os, re, subprocess, sys
+
+          base_sha, head_sha = sys.argv[1], sys.argv[2]
+          diff = subprocess.check_output(
+              [
+                  "git", "diff", "-U0", f"{base_sha}..{head_sha}", "--",
+                  "*.rs", ":!*/tests/*", ":!tests/*", ":!*/benches/*", ":!*/examples/*",
+              ],
+              text=True,
+              errors="replace",
+          )
+
+          def cfg_test_lines(path):
+              if not os.path.isfile(path):
+                  return set()
+              lines = open(path, "r", encoding="utf-8", errors="replace").read().splitlines()
+              test_lines = set()
+              i, n = 0, len(lines)
+              while i < n:
+                  if re.match(r"^\s*#\s*\[\s*cfg\s*\(\s*test\b", lines[i]):
+                      start = i
+                      i += 1
+                      while i < n and lines[i].strip().startswith("#"):
+                          i += 1
+                      if i < n:
+                          cleaned = re.sub(r"//.*$", "", lines[i])
+                          depth = cleaned.count("{") - cleaned.count("}")
+                          i += 1
+                          while i < n and depth > 0:
+                              c = re.sub(r"//.*$", "", lines[i])
+                              depth += c.count("{") - c.count("}")
+                              i += 1
+                      for ln in range(start + 1, i + 1):
+                          test_lines.add(ln)
+                  else:
+                      i += 1
+              return test_lines
+
+          panic_pat = re.compile(r"\.(unwrap|expect)\(|panic!\(|todo!\(|unimplemented!\(|dbg!\(")
+          cache = {}
+          violations = []
+          cur_file = None
+          cur_line = 0
+
+          for raw in diff.splitlines():
+              if raw.startswith("+++ b/"):
+                  cur_file = raw[6:]
+                  if cur_file not in cache:
+                      cache[cur_file] = cfg_test_lines(cur_file)
+              elif raw.startswith("@@ "):
+                  m = re.search(r"\+(\d+)", raw)
+                  cur_line = int(m.group(1)) if m else 0
+              elif raw.startswith("+") and not raw.startswith("+++"):
+                  code_only = re.sub(r"//.*$", "", raw[1:])
+                  if cur_file and cur_line not in cache.get(cur_file, set()):
+                      if panic_pat.search(code_only):
+                          violations.append(f"{cur_file}:{cur_line}: {raw[1:].strip()}")
+                  cur_line += 1
+
+          if violations:
+              print("FAIL [ZERO-PANIC]: Forbidden panic/unwrap/expect/todo/dbg in production Rust code:")
+              for v in violations[:40]:
+                  print("  " + v)
+              sys.exit(1)
+          print("PASS [ZERO-PANIC]: 0 forbidden panic primitives added in production *.rs files.")
+          PY
+
+      - name: Check Rust formatting (advisory until workspace fmt baseline)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+  macos-workspace:
+    name: macOS Workspace (Clippy, Headless Tests, Release Check)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy strict gate (0 warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full workspace tests (RT no-alloc + headless GPUI)
+        run: cargo test --workspace --locked
+
+      - name: Verify release build compiles cleanly (assert_no_alloc disable_release guard)
+        run: cargo check --workspace --all-targets --locked --release
