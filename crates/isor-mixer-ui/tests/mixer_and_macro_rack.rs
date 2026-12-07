@@ -1,0 +1,674 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui::prelude::*;
+use gpui::{
+    Bounds, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
+    Subscription, Task, TestAppContext, VisualTestContext, WeakEntity, Window, div, point, px,
+    size,
+};
+use isor_core::TrackId;
+use isor_mixer_ui::{
+    CHORUS_DELAY_SYNC_PARAM_KEY, MACRO_RACK_EMPTY_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
+    MIXER_MASTER_CEILING_DOWN_SELECTOR, MIXER_MASTER_CEILING_UP_SELECTOR,
+    MIXER_MASTER_FADER_SELECTOR, MacroRackView, MixerConsoleView, MixerMeterPaintProbe,
+    add_fx_selector, arm_mixer_wake_frames, fx_bypass_selector, fx_delay_div_selector,
+    fx_move_left_selector, fx_move_right_selector, fx_param_knob_selector, fx_remove_selector,
+    instrument_param_knob_selector, instrument_select_selector, macro_knob_selector,
+    mixer_fader_selector, mixer_hpf_selector, mixer_mute_selector, mixer_pan_selector,
+    mixer_select_selector, mixer_sidechain_selector, mixer_solo_selector,
+};
+use isor_protocol::{
+    BackendEvent, CoreFxKind, CoreInstrumentKind, DelaySyncDivision, MockStudioBackend,
+    ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StereoPeakRms,
+    StudioBackendHandle, TrackKind, TrackSnapshot,
+};
+use isor_ui_kit::StudioTheme;
+
+fn build_three_track_snapshot() -> SessionViewSnapshot {
+    let mut trk_a = TrackSnapshot::new(
+        TrackId::new("trk_a").expect("valid track id"),
+        "Drums A",
+        TrackKind::Midi,
+    )
+    .expect("valid track a");
+    trk_a.register_hint = Some(Arc::from("percussion"));
+
+    let trk_b = TrackSnapshot::new(
+        TrackId::new("trk_b").expect("valid track id"),
+        "Bass B",
+        TrackKind::Midi,
+    )
+    .expect("valid track b");
+
+    let trk_c = TrackSnapshot::new(
+        TrackId::new("trk_c").expect("valid track id"),
+        "Keys C",
+        TrackKind::Midi,
+    )
+    .expect("valid track c");
+
+    SessionViewSnapshot {
+        tracks: Arc::from(vec![Arc::new(trk_a), Arc::new(trk_b), Arc::new(trk_c)]),
+        ..SessionViewSnapshot::default()
+    }
+}
+
+struct MixerTestHarness {
+    backend: MockStudioBackend,
+    telemetry: Arc<dyn RealtimeTelemetryReader>,
+    snapshot: SessionViewSnapshot,
+    selected_track_id: Option<TrackId>,
+    show_mixer_tab: bool,
+    render_count: usize,
+    meter_probe: Arc<MixerMeterPaintProbe>,
+    wake_frames: Arc<AtomicU32>,
+    _events_task: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+impl MixerTestHarness {
+    fn new(
+        backend: MockStudioBackend,
+        selected_track_id: Option<TrackId>,
+        show_mixer_tab: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if !cx.has_global::<StudioTheme>() {
+            cx.set_global(StudioTheme::dark_metal());
+        }
+        let snapshot = backend.snapshot();
+        let telemetry = backend.telemetry();
+        let rx = backend.subscribe_events();
+        let events_task = cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            while let Ok(evt) = rx.recv().await {
+                let ok = weak.update(cx, |this, cx| {
+                    if let BackendEvent::SnapshotUpdated(next) = evt
+                        && next.revision_id >= this.snapshot.revision_id
+                    {
+                        this.snapshot = next;
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            backend,
+            telemetry,
+            snapshot,
+            selected_track_id,
+            show_mixer_tab,
+            render_count: 0,
+            meter_probe: Arc::new(MixerMeterPaintProbe::new()),
+            wake_frames: Arc::new(AtomicU32::new(0)),
+            _events_task: events_task,
+            _subs: Vec::new(),
+        }
+    }
+
+    fn dispatch(&mut self, cmd: &ProjectCommand, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let cloned = cmd.clone();
+        cx.background_spawn(async move {
+            let _ = backend.send_command(cloned);
+        })
+        .detach();
+    }
+
+    fn select_track(&mut self, track_id: &TrackId, cx: &mut Context<Self>) {
+        self.selected_track_id = Some(track_id.clone());
+        cx.notify();
+    }
+
+    fn selected_track(&self) -> Option<Arc<TrackSnapshot>> {
+        let target = self.selected_track_id.as_ref()?;
+        self.snapshot
+            .tracks
+            .iter()
+            .find(|t| &t.id == target)
+            .cloned()
+    }
+}
+
+impl Render for MixerTestHarness {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
+        let view = if self.show_mixer_tab {
+            MixerConsoleView::new(
+                "test-mixer-console",
+                self.snapshot.clone(),
+                Arc::clone(&self.telemetry),
+            )
+            .selected_track_id(self.selected_track_id.clone())
+            .paint_probe(Arc::clone(&self.meter_probe))
+            .wake_frames(Arc::clone(&self.wake_frames))
+            .on_command(cx.listener(|this, cmd: &ProjectCommand, _w, cx| {
+                this.dispatch(cmd, cx);
+            }))
+            .on_select_track(cx.listener(|this, tid: &TrackId, _w, cx| {
+                this.select_track(tid, cx);
+            }))
+            .into_any_element()
+        } else {
+            MacroRackView::new("test-macro-rack", self.selected_track())
+                .on_command(cx.listener(|this, cmd: &ProjectCommand, _w, cx| {
+                    this.dispatch(cmd, cx);
+                }))
+                .into_any_element()
+        };
+
+        div().w(px(1440.0)).h(px(420.0)).child(view)
+    }
+}
+
+fn center_of(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        bounds.origin.x + bounds.size.width * 0.5,
+        bounds.origin.y + bounds.size.height * 0.5,
+    )
+}
+
+fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("expected selector '{selector}' to be laid out"));
+    let pt = center_of(bounds);
+    vcx.simulate_click(pt, Modifiers::none());
+    vcx.run_until_parked();
+}
+
+fn double_click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("expected selector '{selector}' to be laid out"));
+    let position = center_of(bounds);
+    vcx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    vcx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn macro_rack_empty_state_and_full_rack_editing_with_undo_redo(cx: &mut TestAppContext) {
+    let backend = MockStudioBackend::new(build_three_track_snapshot());
+    let (harness, vcx) =
+        cx.add_window_view(|_window, cx| MixerTestHarness::new(backend.clone(), None, false, cx));
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+
+    // 1. Empty state renders when no track is selected (instrument card is not yet rendered).
+    assert!(
+        vcx.debug_bounds(MACRO_RACK_EMPTY_SELECTOR).is_some(),
+        "empty state banner should render when selected_track_id is None"
+    );
+    assert!(
+        vcx.debug_bounds(isor_mixer_ui::INSTRUMENT_CARD_SELECTOR)
+            .is_none(),
+        "instrument card must not render while no track is selected"
+    );
+
+    // Select track B (`Bass B`).
+    let trk_b_id = TrackId::new("trk_b").expect("trk_b");
+    harness.update(vcx, |this, cx| {
+        this.select_track(&trk_b_id, cx);
+    });
+    vcx.simulate_resize(size(px(1442.0), px(480.0)));
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds(isor_mixer_ui::INSTRUMENT_CARD_SELECTOR)
+            .is_some(),
+        "selecting a track renders the instrument card and macro bank"
+    );
+
+    // 2. Switch across all 4 CoreInstrumentKinds (`Drum`, `Keys`, `Poly`, `Loop`).
+    for kind in CoreInstrumentKind::ALL {
+        click_selector(vcx, instrument_select_selector(kind));
+        let snap = backend.snapshot();
+        let rack = snap.tracks[1].resolved_rack();
+        assert_eq!(rack.instrument.kind.as_core(), Some(kind));
+    }
+
+    // Switch back to `Poly` and tweak instrument parameter 0 (`cutoff_hz`).
+    click_selector(vcx, instrument_select_selector(CoreInstrumentKind::Poly));
+    let before_cutoff = backend.snapshot().tracks[1]
+        .resolved_rack()
+        .effective_instrument_params()
+        .get("cutoff_hz")
+        .copied()
+        .expect("cutoff_hz present");
+    click_selector(
+        vcx,
+        instrument_param_knob_selector(0).expect("inst param 0 selector"),
+    );
+    let after_cutoff = backend.snapshot().tracks[1]
+        .resolved_rack()
+        .instrument
+        .params
+        .get("cutoff_hz")
+        .copied()
+        .expect("authored cutoff_hz override");
+    assert!(
+        (after_cutoff - before_cutoff).abs() > 1.0,
+        "clicking instrument param knob should dispatch SetRackInstrumentParam"
+    );
+
+    // 3. Turn all 8 Smart Macro knobs (`1..=8`) and verify double-click resets to 0.5.
+    for slot in 1_u8..=8_u8 {
+        let sel = macro_knob_selector(slot).expect("macro slot selector");
+        let (_, initial_val) = backend.snapshot().tracks[1]
+            .resolved_rack()
+            .macro_value_or_default(slot);
+        click_selector(vcx, sel);
+        let (_, stepped_val) = backend.snapshot().tracks[1]
+            .resolved_rack()
+            .macro_value_or_default(slot);
+        assert!(
+            (stepped_val - initial_val).abs() > 0.05,
+            "macro slot {slot} should update in backend snapshot"
+        );
+    }
+    double_click_selector(vcx, macro_knob_selector(1).expect("macro 1"));
+    let (_, reset_val) = backend.snapshot().tracks[1]
+        .resolved_rack()
+        .macro_value_or_default(1);
+    assert!(
+        (reset_val - 0.5).abs() < 1e-4,
+        "double-clicking macro knob 1 should reset to 0.5"
+    );
+
+    // Clear default FX so we test adding all 5 CoreFxKinds deterministically from an empty chain.
+    while let Some(first_fx) = backend.snapshot().tracks[1]
+        .resolved_rack()
+        .fx_chain
+        .first()
+        .cloned()
+    {
+        let _ = first_fx;
+        click_selector(vcx, fx_remove_selector(0).expect("remove slot 0"));
+    }
+    assert!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .fx_chain
+            .is_empty()
+    );
+
+    // 4. Add all 5 CoreFxKinds + a second EQ4 to verify deterministic unique DeviceId generation.
+    for fx_kind in CoreFxKind::ALL {
+        click_selector(vcx, add_fx_selector(fx_kind));
+    }
+    click_selector(vcx, add_fx_selector(CoreFxKind::ParametricEq4));
+
+    let rack = backend.snapshot().tracks[1].resolved_rack();
+    assert_eq!(rack.fx_chain.len(), 6);
+    assert_eq!(rack.fx_chain[0].id.as_str(), "fx_eq4_1");
+    assert_eq!(rack.fx_chain[1].id.as_str(), "fx_comp_1");
+    assert_eq!(rack.fx_chain[2].id.as_str(), "fx_sat_1");
+    assert_eq!(rack.fx_chain[3].id.as_str(), "fx_delay_1");
+    assert_eq!(rack.fx_chain[4].id.as_str(), "fx_reverb_1");
+    assert_eq!(rack.fx_chain[5].id.as_str(), "fx_eq4_2");
+
+    // 5. Toggle bypass on slot 0 (`fx_eq4_1`).
+    click_selector(vcx, fx_bypass_selector(0).expect("fx 0 bypass"));
+    assert!(!backend.snapshot().tracks[1].resolved_rack().fx_chain[0].enabled);
+    click_selector(vcx, fx_bypass_selector(0).expect("fx 0 bypass"));
+    assert!(backend.snapshot().tracks[1].resolved_rack().fx_chain[0].enabled);
+
+    // 6. Reorder FX right (slot 0 -> slot 1) and back left (slot 1 -> slot 0).
+    click_selector(vcx, fx_move_right_selector(0).expect("fx 0 right"));
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[0]
+            .id
+            .as_str(),
+        "fx_comp_1"
+    );
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[1]
+            .id
+            .as_str(),
+        "fx_eq4_1"
+    );
+    click_selector(vcx, fx_move_left_selector(1).expect("fx 1 left"));
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[0]
+            .id
+            .as_str(),
+        "fx_eq4_1"
+    );
+
+    // 7. Adjust ChorusDelay (`slot 3`) DelaySyncDivision buttons (`1/4`, `1/16`, `1/8D`) + param knob.
+    for division in [
+        DelaySyncDivision::Quarter,
+        DelaySyncDivision::Sixteenth,
+        DelaySyncDivision::DottedEighth,
+    ] {
+        click_selector(
+            vcx,
+            fx_delay_div_selector(3, division).expect("delay div selector"),
+        );
+        let stored_div = backend.snapshot().tracks[1].resolved_rack().fx_chain[3]
+            .params
+            .get(CHORUS_DELAY_SYNC_PARAM_KEY)
+            .copied()
+            .expect("note_div stored");
+        assert_eq!(DelaySyncDivision::from_param_value(stored_div), division);
+    }
+
+    click_selector(vcx, fx_param_knob_selector(3, 0).expect("delay feedback knob"));
+    assert!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[3]
+            .params
+            .contains_key("feedback"),
+        "clicking ChorusDelay param knob 0 should set feedback param"
+    );
+
+    // 8. Remove last FX (`fx_eq4_2` at slot 5) and verify Undo / Redo round-trip.
+    click_selector(vcx, fx_remove_selector(5).expect("remove slot 5"));
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain.len(),
+        5
+    );
+
+    backend.send_command(ProjectCommand::Undo).expect("undo");
+    vcx.run_until_parked();
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain.len(),
+        6
+    );
+
+    backend.send_command(ProjectCommand::Redo).expect("redo");
+    vcx.run_until_parked();
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain.len(),
+        5
+    );
+}
+
+#[gpui::test]
+fn mixer_console_controls_acyclic_sidechain_and_zero_notify_120hz_meters(cx: &mut TestAppContext) {
+    let backend = MockStudioBackend::new(build_three_track_snapshot());
+    let initial_track = Some(TrackId::new("trk_a").expect("trk_a"));
+    let (harness, vcx) = cx.add_window_view(|_window, cx| {
+        MixerTestHarness::new(backend.clone(), initial_track, true, cx)
+    });
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+
+    // 1. Track selection via mixer strip header button.
+    click_selector(vcx, mixer_select_selector(1).expect("select track 1"));
+    let selected = harness.read_with(vcx, |h, _| h.selected_track_id.clone());
+    assert_eq!(
+        selected.as_ref().map(TrackId::as_str),
+        Some("trk_b")
+    );
+
+    // 2. Mute, Solo, HPF cycle, Pan knob, and Channel Gain Fader on strip 0 (`trk_a`).
+    click_selector(vcx, mixer_mute_selector(0).expect("mute 0"));
+    assert!(backend.snapshot().tracks[0].mute);
+    click_selector(vcx, mixer_mute_selector(0).expect("unmute 0"));
+    assert!(!backend.snapshot().tracks[0].mute);
+
+    click_selector(vcx, mixer_solo_selector(0).expect("solo 0"));
+    assert!(backend.snapshot().tracks[0].solo);
+
+    // HPF cycle: None -> 40 -> 80 -> 120 -> None.
+    click_selector(vcx, mixer_hpf_selector(0).expect("hpf 0"));
+    assert_eq!(backend.snapshot().tracks[0].hpf_hz, Some(40.0));
+    click_selector(vcx, mixer_hpf_selector(0).expect("hpf 0"));
+    assert_eq!(backend.snapshot().tracks[0].hpf_hz, Some(80.0));
+    click_selector(vcx, mixer_hpf_selector(0).expect("hpf 0"));
+    assert_eq!(backend.snapshot().tracks[0].hpf_hz, Some(120.0));
+    click_selector(vcx, mixer_hpf_selector(0).expect("hpf 0"));
+    assert_eq!(backend.snapshot().tracks[0].hpf_hz, None);
+
+    // Pan knob click steps away from center 0.0, double-click resets to 0.0.
+    click_selector(vcx, mixer_pan_selector(0).expect("pan 0"));
+    assert!(backend.snapshot().tracks[0].pan > 0.15);
+    double_click_selector(vcx, mixer_pan_selector(0).expect("pan 0"));
+    assert!(backend.snapshot().tracks[0].pan.abs() < 1e-4);
+
+    // Channel Gain Fader click steps up from 0.0 dB, double-click resets to 0.0 dB.
+    click_selector(vcx, mixer_fader_selector(0).expect("fader 0"));
+    assert!(backend.snapshot().tracks[0].gain_db > 1.0);
+    double_click_selector(vcx, mixer_fader_selector(0).expect("fader 0"));
+    assert!(backend.snapshot().tracks[0].gain_db.abs() < 0.05);
+
+    // 3. Acyclic Sidechain Source cycling across 3 tracks (`A`, `B`, `C`):
+    // Strip 1 (`B`) valid sources: `[A, C]` (self `B` excluded).
+    click_selector(vcx, mixer_sidechain_selector(1).expect("sc B"));
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .sidechain
+            .as_ref()
+            .map(|sc| sc.source_track_id.as_str()),
+        Some("trk_a")
+    );
+    click_selector(vcx, mixer_sidechain_selector(1).expect("sc B"));
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .sidechain
+            .as_ref()
+            .map(|sc| sc.source_track_id.as_str()),
+        Some("trk_c")
+    );
+    click_selector(vcx, mixer_sidechain_selector(1).expect("sc B"));
+    assert!(backend.snapshot().tracks[1].sidechain.is_none());
+
+    // Now set `B <- A`. Then `A`'s valid sources MUST exclude both `A` (self) and `B` (cycle `A <- B <- A`),
+    // leaving only `[C]`!
+    click_selector(vcx, mixer_sidechain_selector(1).expect("sc B <- A"));
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .sidechain
+            .as_ref()
+            .map(|sc| sc.source_track_id.as_str()),
+        Some("trk_a")
+    );
+
+    click_selector(vcx, mixer_sidechain_selector(0).expect("sc A"));
+    assert_eq!(
+        backend.snapshot().tracks[0]
+            .sidechain
+            .as_ref()
+            .map(|sc| sc.source_track_id.as_str()),
+        Some("trk_c"),
+        "A must skip self A and cycle-inducing B, selecting C directly"
+    );
+    click_selector(vcx, mixer_sidechain_selector(0).expect("sc A off"));
+    assert!(backend.snapshot().tracks[0].sidechain.is_none());
+
+    // Set `C <- B` as well (`C <- B <- A`), leaving `A` with zero legal acyclic sources (`[]`).
+    // Strip 2 (`C`) valid sources when `B <- A`: `[A, B]`. Click twice to reach `B`.
+    click_selector(vcx, mixer_sidechain_selector(2).expect("sc C <- A"));
+    click_selector(vcx, mixer_sidechain_selector(2).expect("sc C <- B"));
+    assert_eq!(
+        backend.snapshot().tracks[2]
+            .sidechain
+            .as_ref()
+            .map(|sc| sc.source_track_id.as_str()),
+        Some("trk_b")
+    );
+    let rev_before = backend.snapshot().revision_id;
+    click_selector(vcx, mixer_sidechain_selector(0).expect("sc A disabled"));
+    assert_eq!(backend.snapshot().revision_id, rev_before);
+    assert!(backend.snapshot().tracks[0].sidechain.is_none());
+
+    // 4. Master Bus Gain Fader & Limiter Ceiling controls.
+    click_selector(vcx, MIXER_MASTER_FADER_SELECTOR);
+    assert!(backend.snapshot().master.gain_db > 1.0);
+    double_click_selector(vcx, MIXER_MASTER_FADER_SELECTOR);
+    assert!(backend.snapshot().master.gain_db.abs() < 0.05);
+
+    let initial_ceiling = backend.snapshot().master.limiter_ceiling_dbtp;
+    click_selector(vcx, MIXER_MASTER_CEILING_DOWN_SELECTOR);
+    assert!(backend.snapshot().master.limiter_ceiling_dbtp < initial_ceiling);
+    click_selector(vcx, MIXER_MASTER_CEILING_UP_SELECTOR);
+    assert!((backend.snapshot().master.limiter_ceiling_dbtp - initial_ceiling).abs() < 0.05);
+    click_selector(vcx, MIXER_MASTER_CEILING_CYCLE_SELECTOR);
+    assert!(backend.snapshot().master.limiter_ceiling_dbtp <= 0.0);
+
+    // 5. 120Hz Lock-Free PeakMeter & MixerMeterPaintProbe with ZERO cx.notify() entity-tree thrashing.
+    let probe = harness.read_with(vcx, |h, _| Arc::clone(&h.meter_probe));
+    let wake_frames = harness.read_with(vcx, |h, _| Arc::clone(&h.wake_frames));
+    let baseline_renders = harness.read_with(vcx, |h, _| h.render_count);
+    let baseline_paints = probe.paint_count();
+    assert!(!probe.last_requested_animation_frame());
+
+    // Push 120 high-frequency RT telemetry buffer updates on `AtomicTelemetryBank` (`MockTelemetry`).
+    for step in 1..=120_u32 {
+        let scale = (step as f32) / 120.0;
+        backend.mock_telemetry().set_rt_playing(true);
+        backend.mock_telemetry().set_track_meter(
+            0,
+            StereoPeakRms {
+                peak_l: 0.82 * scale,
+                peak_r: 0.76 * scale,
+                rms_l: 0.52 * scale,
+                rms_r: 0.49 * scale,
+            },
+        );
+        backend.mock_telemetry().set_track_meter(
+            1,
+            StereoPeakRms {
+                peak_l: 0.64 * scale,
+                peak_r: 0.61 * scale,
+                rms_l: 0.35 * scale,
+                rms_r: 0.33 * scale,
+            },
+        );
+        backend.mock_telemetry().set_master_meter(StereoPeakRms {
+            peak_l: 0.91 * scale,
+            peak_r: 0.88 * scale,
+            rms_l: 0.60 * scale,
+            rms_r: 0.58 * scale,
+        });
+    }
+    vcx.run_until_parked();
+
+    // Entity `render_count` MUST remain strictly invariant across 120 telemetry bursts (`0` cx.notify()).
+    assert_eq!(
+        harness.read_with(vcx, |h, _| h.render_count),
+        baseline_renders,
+        "120 RT telemetry meter updates must NOT emit cx.notify() or re-render MixerTestHarness"
+    );
+
+    // Drive a deterministic paint pass via `simulate_resize` and verify meters sampled latest atomic peaks.
+    vcx.simulate_resize(size(px(1448.0), px(480.0)));
+    vcx.run_until_parked();
+
+    assert!(probe.paint_count() > baseline_paints);
+    assert!(probe.last_requested_animation_frame());
+    assert_eq!(probe.last_track_peaks(0), Some((0.82, 0.76)));
+    assert_eq!(probe.last_track_peaks(1), Some((0.64, 0.61)));
+    assert_eq!(probe.last_master_peaks(), (0.91, 0.88));
+
+    // Stop RT playback and verify live MIDI wake-frame countdown (`DrawPhase::None` wake idiom) settles cleanly to 0 FPS.
+    backend.mock_telemetry().set_rt_playing(false);
+    let renders_before_wake = harness.read_with(vcx, |h, _| h.render_count);
+    arm_mixer_wake_frames(&wake_frames, 1);
+    vcx.update(|window, _cx| {
+        window.on_next_frame(|w, _| w.refresh());
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        harness.read_with(vcx, |h, _| h.render_count),
+        renders_before_wake,
+        "arm_mixer_wake_frames + on_next_frame must NOT emit cx.notify()"
+    );
+
+    vcx.simulate_resize(size(px(1444.0), px(480.0)));
+    vcx.run_until_parked();
+    assert_eq!(wake_frames.load(Ordering::Acquire), 0);
+    assert!(
+        probe.last_requested_animation_frame(),
+        "paint pass consuming the positive wake frame must request animation frame"
+    );
+
+    // Next idle paint pass sees 0 wake frames and `is_rt_playing == false`, settling to `0` FPS.
+    let paints_before_settle = probe.paint_count();
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+    assert!(probe.paint_count() > paints_before_settle);
+    assert!(!probe.last_requested_animation_frame());
+}
+
+#[gpui::test]
+fn pure_helpers_and_external_plugin_rack_cards_render_cleanly(cx: &mut TestAppContext) {
+    // Pure helper edge cases (non-finite inputs, clamping, cycling).
+    assert_eq!(isor_mixer_ui::next_hpf_preset_hz(Some(f32::NAN)), None);
+    assert_eq!(
+        isor_mixer_ui::step_master_ceiling_dbtp(f32::NAN, 0.0),
+        -0.3
+    );
+    assert_eq!(isor_mixer_ui::step_master_ceiling_dbtp(-0.1, 2.0), 0.0);
+    assert_eq!(isor_mixer_ui::step_master_ceiling_dbtp(-23.8, -5.0), -24.0);
+    assert_eq!(
+        isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.1),
+        -0.3
+    );
+    assert_eq!(
+        isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.3),
+        -1.0
+    );
+    assert_eq!(
+        isor_mixer_ui::next_master_ceiling_preset_dbtp(-1.0),
+        -2.0
+    );
+    assert_eq!(
+        isor_mixer_ui::next_master_ceiling_preset_dbtp(-2.0),
+        -0.1
+    );
+
+    // External plugin instrument + external plugin FX render cleanly without panicking.
+    let mut snap = build_three_track_snapshot();
+    let trk_a_id = TrackId::new("trk_a").expect("trk_a");
+    let ext_inst = isor_protocol::RackInstrumentSpec::new(
+        isor_protocol::RackInstrumentKind::parse("clap:com.u-he.diva").expect("clap id"),
+        Some(Arc::from("Warm Brass")),
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .expect("valid ext inst");
+    let ext_fx = isor_protocol::RackFxSpec::new(
+        isor_core::DeviceId::new("fx_ext_1").expect("fx_ext_1"),
+        isor_protocol::RackFxKind::parse("vst3:com.valhalla.vintageverb").expect("vst3 id"),
+        true,
+        std::collections::BTreeMap::new(),
+    )
+    .expect("valid ext fx");
+    let custom_rack =
+        isor_protocol::CoreRackSpec::new(ext_inst, vec![ext_fx], Vec::new()).expect("valid rack");
+
+    let mut trk0 = (*snap.tracks[0]).clone();
+    trk0.rack = Some(Arc::new(custom_rack));
+    let mut tracks = snap.tracks.to_vec();
+    tracks[0] = Arc::new(trk0);
+    snap.tracks = Arc::from(tracks);
+
+    let backend = MockStudioBackend::new(snap);
+    let (_harness, vcx) = cx.add_window_view(|_window, cx| {
+        MixerTestHarness::new(backend, Some(trk_a_id), false, cx)
+    });
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds(isor_mixer_ui::INSTRUMENT_CARD_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(isor_mixer_ui::fx_card_selector(0).expect("fx 0"))
+            .is_some()
+    );
+}
