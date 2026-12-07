@@ -63,4 +63,13 @@ if [[ -n "$TAIL_DROP" ]]; then
   echo "$TAIL_DROP"
   exit 1
 fi
-echo "PASS [repo-gate]: DAG boundaries + RT audio + SnapshotUpdated delivery invariants clean."
+
+echo "[repo-gate] 4. Checking SessionBackend -> EngineBridge revision-order serialization..."
+if [[ -f crates/isor-session/src/backend.rs ]]; then
+  if grep -q 'execute_engine_sync' crates/isor-session/src/backend.rs && ! grep -q 'engine_sync_gate' crates/isor-session/src/backend.rs; then
+    echo "FAIL [DAW-BRIDGE-SYNC]: SessionBackend::execute_engine_sync must be serialized via engine_sync_gate acquired inside the state-mutating critical section."
+    exit 1
+  fi
+fi
+
+echo "PASS [repo-gate]: DAG boundaries + RT audio + SnapshotUpdated delivery + EngineBridge sync invariants clean."

@@ -1,14 +1,17 @@
 //! Slice 03 integration tests for `SessionBackend` + `EngineBridge`, `SessionTelemetry`,
 //! and zero-churn real-time `ProjectCommand::SendLiveMidi` routing.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
 use isor_core::{Pitch, RevisionId, SamplePos, TimeSignature, TrackId};
 use isor_protocol::{
     AbSlot, AtomicTelemetryBank, BackendEvent, EngineBridge, LiveMidiMessage, LiveMidiSource,
     LoopRange, MidiChannel, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
     SessionViewSnapshot, StereoPeakRms, StudioBackendHandle, TrackKind, TransportMeta,
 };
-use isor_session::{SessionBackend, SessionState};
+use isor_session::{SessionBackend, SessionState, save_isor_folder};
 
 #[derive(Clone, Debug)]
 struct RecordedGraphSync {
@@ -436,4 +439,474 @@ fn engine_bridge_graph_sync_preview_transport_ab_and_single_count_midi() {
     let reverted_sync = bridge.graph_syncs().last().cloned().expect("reverted sync");
     assert!(!reverted_sync.has_preview);
     assert_eq!(reverted_sync.active_slot, AbSlot::OriginalA);
+}
+
+const SYNC_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BridgeOp {
+    SyncGraphs {
+        active_revision: RevisionId,
+        has_preview: bool,
+        active_slot: AbSlot,
+    },
+    ApplyTransport {
+        is_playing: bool,
+        seek: Option<SamplePos>,
+    },
+    SetActiveAbSlot(AbSlot),
+    LiveMidi {
+        target_track_index: Option<u16>,
+        message: LiveMidiMessage,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ResidentBridgeState {
+    is_playing: bool,
+    active_slot: AbSlot,
+    has_preview: bool,
+}
+
+impl Default for ResidentBridgeState {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            active_slot: AbSlot::OriginalA,
+            has_preview: false,
+        }
+    }
+}
+
+type PauseSyncHook = (mpsc::Sender<RevisionId>, mpsc::Receiver<()>);
+
+struct GatedOrderBridge {
+    telemetry: Arc<AtomicTelemetryBank>,
+    pause_next_graph_sync: Mutex<Option<PauseSyncHook>>,
+    ops: Mutex<Vec<BridgeOp>>,
+    resident: Mutex<ResidentBridgeState>,
+}
+
+impl GatedOrderBridge {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            telemetry: Arc::new(AtomicTelemetryBank::new(sample_rate)),
+            pause_next_graph_sync: Mutex::new(None),
+            ops: Mutex::new(Vec::new()),
+            resident: Mutex::new(ResidentBridgeState::default()),
+        }
+    }
+
+    fn arm_pause_next_graph_sync(&self) -> (mpsc::Receiver<RevisionId>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.pause_next_graph_sync.lock().expect("pause hook lock") =
+            Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn clear_ops(&self) {
+        self.ops.lock().expect("ops lock").clear();
+    }
+
+    fn observed_ops(&self) -> Vec<BridgeOp> {
+        self.ops.lock().expect("ops lock").clone()
+    }
+
+    fn resident_state(&self) -> ResidentBridgeState {
+        *self.resident.lock().expect("resident lock")
+    }
+}
+
+impl EngineBridge for GatedOrderBridge {
+    fn telemetry(&self) -> Arc<dyn RealtimeTelemetryReader> {
+        Arc::clone(&self.telemetry) as Arc<dyn RealtimeTelemetryReader>
+    }
+
+    fn sync_session_graphs(
+        &self,
+        base_snapshot: &SessionViewSnapshot,
+        preview_snapshot: Option<&SessionViewSnapshot>,
+        active_slot: AbSlot,
+    ) -> Result<(), ProtocolError> {
+        let active_revision = match (active_slot, preview_snapshot) {
+            (AbSlot::PreviewB, Some(preview)) => preview.revision_id,
+            _ => base_snapshot.revision_id,
+        };
+
+        let maybe_hook = self
+            .pause_next_graph_sync
+            .lock()
+            .expect("pause hook lock")
+            .take();
+        if let Some((entered_tx, release_rx)) = maybe_hook {
+            entered_tx
+                .send(active_revision)
+                .expect("signal entered sync_session_graphs");
+            release_rx
+                .recv_timeout(SYNC_TEST_TIMEOUT)
+                .expect("timed out waiting for release_tx in sync_session_graphs");
+        }
+
+        {
+            let mut resident = self.resident.lock().expect("resident lock");
+            resident.has_preview = preview_snapshot.is_some();
+            resident.active_slot = active_slot;
+        }
+        self.ops
+            .lock()
+            .expect("ops lock")
+            .push(BridgeOp::SyncGraphs {
+                active_revision,
+                has_preview: preview_snapshot.is_some(),
+                active_slot,
+            });
+        Ok(())
+    }
+
+    fn apply_transport(
+        &self,
+        transport: &TransportMeta,
+        seek: Option<SamplePos>,
+    ) -> Result<(), ProtocolError> {
+        self.telemetry.set_rt_playing(transport.is_playing);
+        if let Some(pos) = seek {
+            self.telemetry.set_playhead_samples(pos.as_u64());
+        }
+        self.resident.lock().expect("resident lock").is_playing = transport.is_playing;
+        self.ops
+            .lock()
+            .expect("ops lock")
+            .push(BridgeOp::ApplyTransport {
+                is_playing: transport.is_playing,
+                seek,
+            });
+        Ok(())
+    }
+
+    fn set_active_ab_slot(&self, slot: AbSlot) -> Result<(), ProtocolError> {
+        self.resident.lock().expect("resident lock").active_slot = slot;
+        self.ops
+            .lock()
+            .expect("ops lock")
+            .push(BridgeOp::SetActiveAbSlot(slot));
+        Ok(())
+    }
+
+    fn send_live_midi(
+        &self,
+        _target_track_id: Option<&TrackId>,
+        target_track_index: Option<u16>,
+        message: LiveMidiMessage,
+        _source: LiveMidiSource,
+    ) -> Result<(), ProtocolError> {
+        message.validate()?;
+        self.telemetry.record_midi_message(message);
+        self.ops.lock().expect("ops lock").push(BridgeOp::LiveMidi {
+            target_track_index,
+            message,
+        });
+        Ok(())
+    }
+}
+
+fn spawn_snapshot_observer(
+    backend: &SessionBackend,
+) -> (mpsc::Receiver<SessionViewSnapshot>, thread::JoinHandle<()>) {
+    let events_rx = backend.subscribe_events();
+    let (snap_tx, snap_rx) = mpsc::sync_channel(32);
+    let handle = thread::spawn(move || {
+        while let Ok(evt) = events_rx.recv_blocking() {
+            if let BackendEvent::SnapshotUpdated(snap) = evt
+                && snap_tx.send(snap).is_err()
+            {
+                break;
+            }
+        }
+    });
+    (snap_rx, handle)
+}
+
+#[test]
+fn engine_sync_gate_serializes_concurrent_revisions_without_blocking_live_midi_or_snapshots() {
+    let bridge = Arc::new(GatedOrderBridge::new(48_000));
+    let bridge_dyn: Arc<dyn EngineBridge> = Arc::clone(&bridge) as Arc<dyn EngineBridge>;
+    let backend = SessionBackend::with_engine_bridge(SessionState::default(), bridge_dyn);
+
+    let trk_keys = TrackId::new("trk_keys").expect("valid track id");
+    backend
+        .send_command(ProjectCommand::AddTrack {
+            track_id: trk_keys.clone(),
+            name: "Keys".to_owned(),
+            kind: TrackKind::Midi,
+            register_hint: None,
+        })
+        .expect("add track at rev 1");
+    assert_eq!(backend.snapshot().revision_id, RevisionId::new(1));
+
+    let (snap_rx, observer_join) = spawn_snapshot_observer(&backend);
+    let initial_sub_snap = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("initial subscription snapshot");
+    assert_eq!(initial_sub_snap.revision_id, RevisionId::new(1));
+
+    bridge.clear_ops();
+    let (entered_rx, release_tx) = bridge.arm_pause_next_graph_sync();
+
+    // Thread A dispatches a slow graph-compiling command at `rev = 2` (`BeginPreview`).
+    let backend_a = backend.clone();
+    let (done_a_tx, done_a_rx) = mpsc::channel();
+    let thread_a = thread::spawn(move || {
+        let res = backend_a.send_command(ProjectCommand::BeginPreview {
+            summary: "Preview chord".to_owned(),
+        });
+        let _ = done_a_tx.send(res);
+    });
+
+    // Wait until Thread A is paused inside `EngineBridge::sync_session_graphs` (`rev = 2`).
+    let paused_rev = entered_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("Thread A must enter sync_session_graphs");
+    assert_eq!(paused_rev, RevisionId::new(2));
+    let snap_rev_2 = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("SnapshotUpdated for rev 2 must broadcast before graph sync");
+    assert_eq!(snap_rev_2.revision_id, RevisionId::new(2));
+    assert_eq!(snap_rev_2.active_ab_slot, AbSlot::PreviewB);
+
+    // While Thread A holds `engine_sync_gate` inside `sync_session_graphs`, verify on a separate
+    // thread that `backend.snapshot()` AND `ProjectCommand::SendLiveMidi` complete immediately
+    // without blocking (proving `self.inner` was dropped before `execute_engine_sync`).
+    let note_on =
+        LiveMidiMessage::note_on(MidiChannel::CH1, Pitch::MIDDLE_C, 108).expect("valid NoteOn");
+    let backend_probe = backend.clone();
+    let trk_probe = trk_keys.clone();
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let probe_thread = thread::spawn(move || {
+        let snap = backend_probe.snapshot();
+        let midi_res = backend_probe.send_command(ProjectCommand::SendLiveMidi {
+            target_track_id: Some(trk_probe),
+            message: note_on,
+            source: LiveMidiSource::ComputerKeyboard,
+        });
+        let _ = probe_tx.send((snap, midi_res));
+    });
+
+    let (probed_snap, midi_res) = probe_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("snapshot() and SendLiveMidi must not block on engine_sync_gate");
+    probe_thread.join().expect("join probe thread");
+    midi_res.expect("SendLiveMidi must succeed while graph sync is in flight");
+    assert_eq!(probed_snap.revision_id, RevisionId::new(2));
+    assert_eq!(backend.telemetry().midi_in_event_count(), 1);
+    assert_eq!(
+        bridge.observed_ops(),
+        vec![BridgeOp::LiveMidi {
+            target_track_index: Some(0),
+            message: note_on,
+        }],
+        "LiveMidi must reach EngineBridge immediately while rev 2 SyncGraphs is still paused"
+    );
+
+    // Spawn Thread B to dispatch fast commands at `rev = 3` (`SetPlaying(true)`) and
+    // `rev = 4` (`SetAbSlot(AbSlot::OriginalA)`).
+    let backend_b = backend.clone();
+    let (done_b_tx, done_b_rx) = mpsc::channel();
+    let thread_b = thread::spawn(move || {
+        let r1 = backend_b.send_command(ProjectCommand::SetPlaying(true));
+        let r2 = backend_b.send_command(ProjectCommand::SetAbSlot(AbSlot::OriginalA));
+        let _ = done_b_tx.send((r1, r2));
+    });
+
+    // Wait until Thread B has committed `rev = 3` (`SetPlaying(true)`) to `self.inner` and
+    // queued behind Thread A on `engine_sync_gate`.
+    let snap_rev_3 = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("Thread B must commit rev 3 to store before blocking on engine_sync_gate");
+    assert_eq!(snap_rev_3.revision_id, RevisionId::new(3));
+    assert!(snap_rev_3.transport.is_playing);
+
+    // Before unblocking Thread A, `EngineBridge` MUST NOT have observed `rev = 3` or `rev = 4`!
+    assert_eq!(
+        bridge.observed_ops(),
+        vec![BridgeOp::LiveMidi {
+            target_track_index: Some(0),
+            message: note_on,
+        }],
+        "fast commands at rev >= 3 must wait on engine_sync_gate rather than overtaking rev 2"
+    );
+
+    // Unblock Thread A and wait for both threads to finish.
+    release_tx.send(()).expect("release Thread A");
+
+    let snap_rev_4 = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("Thread B must commit rev 4 after rev 3 sync");
+    assert_eq!(snap_rev_4.revision_id, RevisionId::new(4));
+    assert_eq!(snap_rev_4.active_ab_slot, AbSlot::OriginalA);
+
+    done_a_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("Thread A completion")
+        .expect("BeginPreview must succeed");
+    let (res_play, res_slot) = done_b_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("Thread B completion");
+    res_play.expect("SetPlaying(true) must succeed");
+    res_slot.expect("SetAbSlot(OriginalA) must succeed");
+
+    thread_a.join().expect("join Thread A");
+    thread_b.join().expect("join Thread B");
+    drop(snap_rx);
+    let _ = observer_join;
+
+    // Verify `EngineBridge` executed `rev = 2` (`SyncGraphs` + `SetActiveAbSlot(PreviewB)`)
+    // strictly BEFORE `rev = 3` (`ApplyTransport`) and `rev = 4` (`SetActiveAbSlot(OriginalA)`).
+    assert_eq!(
+        bridge.observed_ops(),
+        vec![
+            BridgeOp::LiveMidi {
+                target_track_index: Some(0),
+                message: note_on,
+            },
+            BridgeOp::SyncGraphs {
+                active_revision: RevisionId::new(2),
+                has_preview: true,
+                active_slot: AbSlot::PreviewB,
+            },
+            BridgeOp::SetActiveAbSlot(AbSlot::PreviewB),
+            BridgeOp::ApplyTransport {
+                is_playing: true,
+                seek: None,
+            },
+            BridgeOp::SetActiveAbSlot(AbSlot::OriginalA),
+        ]
+    );
+
+    // Final state on `EngineBridge` matches `backend.snapshot()` at `rev = 4`.
+    let final_snap = backend.snapshot();
+    assert_eq!(final_snap.revision_id, RevisionId::new(4));
+    assert!(final_snap.transport.is_playing);
+    assert_eq!(final_snap.active_ab_slot, AbSlot::OriginalA);
+    assert!(final_snap.has_pending_preview);
+    assert_eq!(
+        bridge.resident_state(),
+        ResidentBridgeState {
+            is_playing: true,
+            active_slot: AbSlot::OriginalA,
+            has_preview: true,
+        }
+    );
+}
+
+#[test]
+fn engine_sync_gate_serializes_open_project_against_concurrent_transport() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "isor_open_sync_gate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_nanos()
+    ));
+    save_isor_folder(&temp_dir, &SessionState::default()).expect("save temp .isor project");
+
+    let bridge = Arc::new(GatedOrderBridge::new(48_000));
+    let bridge_dyn: Arc<dyn EngineBridge> = Arc::clone(&bridge) as Arc<dyn EngineBridge>;
+    let backend = SessionBackend::with_engine_bridge(SessionState::default(), bridge_dyn);
+
+    let (snap_rx, _observer_join) = spawn_snapshot_observer(&backend);
+    let _ = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("initial subscription snapshot");
+
+    bridge.clear_ops();
+    let (entered_rx, release_tx) = bridge.arm_pause_next_graph_sync();
+
+    let backend_a = backend.clone();
+    let open_path = temp_dir.clone();
+    let (done_a_tx, done_a_rx) = mpsc::channel();
+    let thread_a = thread::spawn(move || {
+        let res = backend_a.send_command(ProjectCommand::OpenProject { path: open_path });
+        let _ = done_a_tx.send(res);
+    });
+
+    let paused_rev = entered_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("OpenProject must enter sync_session_graphs");
+    assert_eq!(paused_rev, RevisionId::new(1));
+    let opened_snap = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("OpenProject SnapshotUpdated");
+    assert_eq!(opened_snap.revision_id, RevisionId::new(1));
+    assert!(!opened_snap.transport.is_playing);
+
+    // Non-blocking snapshot read while OpenProject holds `engine_sync_gate`.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let backend_probe = backend.clone();
+    let probe_thread = thread::spawn(move || {
+        let _ = probe_tx.send(backend_probe.snapshot().revision_id);
+    });
+    assert_eq!(
+        probe_rx
+            .recv_timeout(SYNC_TEST_TIMEOUT)
+            .expect("snapshot() must not block during OpenProject sync"),
+        RevisionId::new(1)
+    );
+    probe_thread.join().expect("join probe");
+
+    // Concurrent `SetPlaying(true)` at `rev = 2` must wait on `engine_sync_gate` so `OpenProject`
+    // cannot overwrite `is_playing` back to `false`.
+    let backend_b = backend.clone();
+    let (done_b_tx, done_b_rx) = mpsc::channel();
+    let thread_b = thread::spawn(move || {
+        let res = backend_b.send_command(ProjectCommand::SetPlaying(true));
+        let _ = done_b_tx.send(res);
+    });
+
+    let playing_snap = snap_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("SetPlaying(true) SnapshotUpdated at rev 2");
+    assert_eq!(playing_snap.revision_id, RevisionId::new(2));
+    assert!(playing_snap.transport.is_playing);
+    assert!(
+        bridge.observed_ops().is_empty(),
+        "SetPlaying(true) must not overtake OpenProject on EngineBridge"
+    );
+
+    release_tx.send(()).expect("release OpenProject");
+
+    done_a_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("OpenProject completion")
+        .expect("OpenProject succeeds");
+    done_b_rx
+        .recv_timeout(SYNC_TEST_TIMEOUT)
+        .expect("SetPlaying completion")
+        .expect("SetPlaying succeeds");
+    thread_a.join().expect("join Thread A");
+    thread_b.join().expect("join Thread B");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert_eq!(
+        bridge.observed_ops(),
+        vec![
+            BridgeOp::SyncGraphs {
+                active_revision: RevisionId::new(1),
+                has_preview: false,
+                active_slot: AbSlot::OriginalA,
+            },
+            BridgeOp::ApplyTransport {
+                is_playing: false,
+                seek: Some(SamplePos::ZERO),
+            },
+            BridgeOp::ApplyTransport {
+                is_playing: true,
+                seek: None,
+            },
+        ]
+    );
+    assert!(backend.snapshot().transport.is_playing);
+    assert!(bridge.resident_state().is_playing);
 }
