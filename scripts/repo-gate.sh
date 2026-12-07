@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# isor-studio Repository-Specific Procedural Gate (Auto-invoked by review-pack.sh v7)
+# isor-studio Repository Architecture, Real-Time Audio & Invariant Gate
 # Usage: ./scripts/repo-gate.sh [diff_range] [full_range]
 
 DIFF_RANGE="${1:-}"
@@ -72,4 +72,41 @@ if [[ -f crates/isor-session/src/backend.rs ]]; then
   fi
 fi
 
-echo "PASS [repo-gate]: DAG boundaries + RT audio + SnapshotUpdated delivery + EngineBridge sync invariants clean."
+echo "[repo-gate] 5. Checking pure OSS repository hygiene (zero external dev-orchestrator metadata)..."
+TOOLING_LEAKS="$(python3 - << 'PY_HYG'
+import os, re, subprocess
+
+tokens = [
+    r"\b" + "or" + r"ca\b",
+    r"/" + "or" + r"ca-",
+    r"\." + "or" + r"ca/",
+    r"@(" + "|".join(["le" + "ad", "back" + "end", "gp" + "ui", "revi" + "ewer", "hygi" + "ene", "sc" + "out"]) + r")\b",
+    r"\b(" + "|".join(["rust-g" + "ate", "review-p" + "ack", "context-s" + "ieve", "hygiene-a" + "udit"]) + r")\.sh\b",
+    r"\bSHA_(" + "|".join(["BA" + "SE", "IN" + "T", "SCO" + "UT", "B" + "E", "U" + "I"]) + r")\b",
+]
+pat = re.compile("|".join(tokens), re.I)
+tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+hits = []
+for rel in tracked:
+    if rel == "scripts/repo-gate.sh" or not os.path.isfile(rel):
+        continue
+    if not rel.endswith((".md", ".rs", ".toml", ".sh", ".yml", ".yaml")) and os.path.basename(rel) != ".gitignore":
+        continue
+    with open(rel, "r", encoding="utf-8", errors="replace") as f:
+        for idx, line in enumerate(f, 1):
+            if pat.search(line):
+                hits.append(f"{rel}:{idx}: {line.strip()[:120]}")
+                if len(hits) >= 25:
+                    break
+    if len(hits) >= 25:
+        break
+print("\n".join(hits))
+PY_HYG
+)"
+if [[ -n "$TOOLING_LEAKS" ]]; then
+  echo "FAIL [OSS-HYGIENE]: Tracked repository files contain internal dev-orchestrator references:"
+  echo "$TOOLING_LEAKS"
+  exit 1
+fi
+
+echo "PASS [repo-gate]: DAG boundaries + RT audio + SnapshotUpdated delivery + EngineBridge sync + OSS hygiene clean."
