@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use isor_core::{BarBeat, ClipId, CoreError, NoteId, SamplePos, Scale, SectionId, TimeSignature, TrackId};
+use isor_core::{
+    BarBeat, ClipId, CoreError, DeviceId, NoteId, SamplePos, Scale, SectionId, TimeSignature,
+    TrackId,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::format::FormatError;
 use crate::midi::{LiveMidiMessage, LiveMidiSource};
+use crate::rack::{CoreRackSpec, MacroBinding, RackFxSpec, RackInstrumentSpec};
 use crate::score::{CompiledMidiClip, HumanizeSpec, MidiNotePatch, MidiNoteSpec, ScoreDiagnostic};
 use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
@@ -191,6 +195,59 @@ pub enum ProjectCommand {
         clip_id: ClipId,
         groove: Option<String>,
         humanize: HumanizeSpec,
+    },
+
+    // --- Built-in Core Rack & 8-Knob Smart Macro Editing (Slice 04) ---
+    SetTrackRack {
+        track_id: TrackId,
+        rack: Option<CoreRackSpec>,
+    },
+    SetRackInstrument {
+        track_id: TrackId,
+        instrument: RackInstrumentSpec,
+    },
+    SetRackInstrumentParam {
+        track_id: TrackId,
+        param: String,
+        value: f64,
+    },
+    AddRackFx {
+        track_id: TrackId,
+        fx: RackFxSpec,
+        index: Option<usize>,
+    },
+    RemoveRackFx {
+        track_id: TrackId,
+        device_id: DeviceId,
+    },
+    ReorderRackFx {
+        track_id: TrackId,
+        device_id: DeviceId,
+        target_index: usize,
+    },
+    SetRackFxEnabled {
+        track_id: TrackId,
+        device_id: DeviceId,
+        enabled: bool,
+    },
+    SetRackFxParam {
+        track_id: TrackId,
+        device_id: DeviceId,
+        param: String,
+        value: f64,
+    },
+    SetMacroValue {
+        track_id: TrackId,
+        slot: u8,
+        value: f64,
+    },
+    SetMacroBinding {
+        track_id: TrackId,
+        binding: MacroBinding,
+    },
+    RemoveMacroBinding {
+        track_id: TrackId,
+        slot: u8,
     },
 
     // --- Atomic A/B Preview & Musical Diff ---

@@ -12,10 +12,15 @@ use crate::commands::{
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
 };
 use crate::format::{
-    FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MIN_CEILING_DBTP, MIN_GAIN_DB,
-    MIN_HPF_HZ, round_bpm, round_db_f32, validate_f32_range,
+    FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MIN_CEILING_DBTP,
+    MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
+    validate_f32_range, validate_f64_range,
 };
 use crate::midi::{LiveMidiMessage, LiveMidiRecord};
+use crate::rack::{
+    CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE,
+    MacroBinding, MacroTargetDevice, MacroTargetRef, RackFxSpec, RackInstrumentKind,
+};
 use crate::score::{
     CompiledMidiClip, CompiledMidiNote, HumanizeSpec, ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY,
     MIN_MIDI_VELOCITY, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
@@ -23,7 +28,7 @@ use crate::score::{
 };
 use crate::snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
-    SongSection, TrackKind, TrackSnapshot, TransportMeta,
+    SongSection, TrackKind, TrackSnapshot, TransportMeta, topological_sidechain_order,
 };
 use crate::telemetry::{
     AtomicTelemetryBank, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS, RealtimeTelemetryReader,
@@ -424,6 +429,38 @@ where
     Ok(())
 }
 
+fn mutate_mock_track_rack<F>(
+    doc: &mut MockDocState,
+    track_id: &TrackId,
+    f: F,
+) -> Result<(), ProtocolError>
+where
+    F: FnOnce(&mut CoreRackSpec) -> Result<(), ProtocolError>,
+{
+    let mut track_list = doc.tracks.to_vec();
+    let track_slot = track_list
+        .iter_mut()
+        .find(|t| t.id == *track_id)
+        .ok_or_else(|| ProtocolError::NotFound {
+            kind: "TrackId",
+            id: track_id.to_string(),
+        })?;
+
+    let mut next_rack = (*track_slot.resolved_rack()).clone();
+    f(&mut next_rack)?;
+    next_rack.validate()?;
+
+    let mut next_track = (**track_slot).clone();
+    if next_track.rack_file.is_none() {
+        next_track.rack_file = Some(Arc::from(format!("{RACKS_DIR}/{track_id}.rack.toml")));
+    }
+    next_track.rack = Some(Arc::new(next_rack));
+    next_track.validate()?;
+    *track_slot = Arc::new(next_track);
+    doc.tracks = Arc::from(track_list);
+    Ok(())
+}
+
 /// Deterministic in-memory [`StudioBackendHandle`] for headless UI (`#[gpui::test]`) and contract testing.
 #[derive(Clone)]
 pub struct MockStudioBackend {
@@ -504,6 +541,9 @@ impl MockStudioBackend {
     }
 
     pub fn push_snapshot(&self, next: SessionViewSnapshot) {
+        if topological_sidechain_order(&next.tracks).is_err() {
+            return;
+        }
         let mut guard = lock_unpoisoned(&self.inner);
         guard.revision_id = next.revision_id;
         guard.is_playing = next.transport.is_playing;
@@ -854,6 +894,7 @@ impl StudioBackendHandle for MockStudioBackend {
                     let mut updated = (**slot).clone();
                     updated.sidechain = sidechain.clone();
                     *slot = Arc::new(updated);
+                    let _ = topological_sidechain_order(&list)?;
                     doc.tracks = Arc::from(list);
                     Ok(())
                 })?;
@@ -1273,6 +1314,334 @@ impl StudioBackendHandle for MockStudioBackend {
                             .collect();
                         notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
                         clip.notes = Arc::from(notes);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetTrackRack { track_id, rack } => {
+                if let Some(spec) = rack {
+                    spec.validate()?;
+                }
+                guard.mutate_target_doc(|doc| {
+                    let mut track_list = doc.tracks.to_vec();
+                    let track_slot = track_list
+                        .iter_mut()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    let mut next_track = (**track_slot).clone();
+                    match rack {
+                        Some(spec) => {
+                            if next_track.rack_file.is_none() {
+                                next_track.rack_file =
+                                    Some(Arc::from(format!("{RACKS_DIR}/{track_id}.rack.toml")));
+                            }
+                            next_track.rack = Some(Arc::new(spec.clone()));
+                        }
+                        None => {
+                            next_track.rack = None;
+                        }
+                    }
+                    next_track.validate()?;
+                    *track_slot = Arc::new(next_track);
+                    doc.tracks = Arc::from(track_list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::SetRackInstrument {
+                track_id,
+                instrument,
+            } => {
+                instrument.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut next_macros = rack.macros.to_vec();
+                        for binding in &mut next_macros {
+                            let kept: Vec<MacroTargetRef> = binding
+                                .targets
+                                .iter()
+                                .filter(|t| match t.device {
+                                    MacroTargetDevice::Fx(_) => true,
+                                    MacroTargetDevice::Instrument => match instrument.kind {
+                                        RackInstrumentKind::Core(core_kind) => {
+                                            core_kind.param_descriptor(&t.param).is_some()
+                                                || instrument.params.contains_key(t.param.as_ref())
+                                        }
+                                        RackInstrumentKind::ExternalPlugin(_) => {
+                                            !t.param.trim().is_empty()
+                                        }
+                                    },
+                                })
+                                .cloned()
+                                .collect();
+                            binding.targets = Arc::from(kept);
+                        }
+                        *rack = CoreRackSpec::new(
+                            instrument.clone(),
+                            rack.fx_chain.to_vec(),
+                            next_macros,
+                        )?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetRackInstrumentParam {
+                track_id,
+                param,
+                value,
+            } => {
+                let trimmed = param.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "instrument.params.key",
+                    }));
+                }
+                validate_f64_range(
+                    "instrument.params",
+                    *value,
+                    MIN_RACK_PARAM_VALUE,
+                    MAX_RACK_PARAM_VALUE,
+                )?;
+                let rounded = round_norm_f64(*value);
+                let key = trimmed.to_owned();
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        rack.instrument.params.insert(key, rounded);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::AddRackFx {
+                track_id,
+                fx,
+                index,
+            } => {
+                fx.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        if rack.fx_chain.iter().any(|existing| existing.id == fx.id) {
+                            return Err(ProtocolError::Format(FormatError::DuplicateId {
+                                kind: "DeviceId",
+                                id: fx.id.to_string(),
+                            }));
+                        }
+                        let mut chain = rack.fx_chain.to_vec();
+                        match index {
+                            Some(idx) => {
+                                if *idx > chain.len() {
+                                    return Err(ProtocolError::InvalidCommand(format!(
+                                        "FX insert index {idx} out of bounds ({})",
+                                        chain.len()
+                                    )));
+                                }
+                                chain.insert(*idx, fx.clone());
+                            }
+                            None => chain.push(fx.clone()),
+                        }
+                        *rack =
+                            CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::RemoveRackFx {
+                track_id,
+                device_id,
+            } => {
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let prev_len = rack.fx_chain.len();
+                        let next_chain: Vec<RackFxSpec> = rack
+                            .fx_chain
+                            .iter()
+                            .filter(|f| f.id != *device_id)
+                            .cloned()
+                            .collect();
+                        if next_chain.len() == prev_len {
+                            return Err(ProtocolError::NotFound {
+                                kind: "DeviceId",
+                                id: device_id.to_string(),
+                            });
+                        }
+                        let removed_target = MacroTargetDevice::Fx(device_id.clone());
+                        let mut next_macros = rack.macros.to_vec();
+                        for binding in &mut next_macros {
+                            let kept: Vec<MacroTargetRef> = binding
+                                .targets
+                                .iter()
+                                .filter(|t| t.device != removed_target)
+                                .cloned()
+                                .collect();
+                            binding.targets = Arc::from(kept);
+                        }
+                        *rack = CoreRackSpec::new(rack.instrument.clone(), next_chain, next_macros)?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::ReorderRackFx {
+                track_id,
+                device_id,
+                target_index,
+            } => {
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut chain = rack.fx_chain.to_vec();
+                        let from_idx = chain
+                            .iter()
+                            .position(|f| f.id == *device_id)
+                            .ok_or_else(|| ProtocolError::NotFound {
+                                kind: "DeviceId",
+                                id: device_id.to_string(),
+                            })?;
+                        if *target_index >= chain.len() {
+                            return Err(ProtocolError::InvalidCommand(format!(
+                                "FX reorder index {target_index} out of bounds ({})",
+                                chain.len()
+                            )));
+                        }
+                        let item = chain.remove(from_idx);
+                        chain.insert(*target_index, item);
+                        *rack =
+                            CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetRackFxEnabled {
+                track_id,
+                device_id,
+                enabled,
+            } => {
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut chain = rack.fx_chain.to_vec();
+                        let fx_slot = chain
+                            .iter_mut()
+                            .find(|f| f.id == *device_id)
+                            .ok_or_else(|| ProtocolError::NotFound {
+                                kind: "DeviceId",
+                                id: device_id.to_string(),
+                            })?;
+                        fx_slot.enabled = *enabled;
+                        rack.fx_chain = Arc::from(chain);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetRackFxParam {
+                track_id,
+                device_id,
+                param,
+                value,
+            } => {
+                let trimmed = param.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "fx_chain.params.key",
+                    }));
+                }
+                validate_f64_range(
+                    "fx_chain.params",
+                    *value,
+                    MIN_RACK_PARAM_VALUE,
+                    MAX_RACK_PARAM_VALUE,
+                )?;
+                let rounded = round_norm_f64(*value);
+                let key = trimmed.to_owned();
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut chain = rack.fx_chain.to_vec();
+                        let fx_slot = chain
+                            .iter_mut()
+                            .find(|f| f.id == *device_id)
+                            .ok_or_else(|| ProtocolError::NotFound {
+                                kind: "DeviceId",
+                                id: device_id.to_string(),
+                            })?;
+                        fx_slot.params.insert(key, rounded);
+                        rack.fx_chain = Arc::from(chain);
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetMacroValue {
+                track_id,
+                slot,
+                value,
+            } => {
+                if *slot == 0 || *slot > MAX_MACRO_SLOTS {
+                    return Err(ProtocolError::Format(FormatError::InvalidMacroSlot(*slot)));
+                }
+                validate_f64_range("macros.value", *value, 0.0, 1.0)?;
+                let rounded = round_norm_f64(*value);
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut macros = rack.macros.to_vec();
+                        if let Some(existing) = macros.iter_mut().find(|m| m.slot == *slot) {
+                            existing.value = rounded;
+                        } else {
+                            let label = DEFAULT_CORE_MACRO_LABELS
+                                .get(usize::from(slot.saturating_sub(1)))
+                                .copied()
+                                .unwrap_or("Macro");
+                            macros.push(MacroBinding::new(*slot, label, rounded, Vec::new())?);
+                            macros.sort_by_key(|m| m.slot);
+                        }
+                        *rack = CoreRackSpec::new(
+                            rack.instrument.clone(),
+                            rack.fx_chain.to_vec(),
+                            macros,
+                        )?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::SetMacroBinding { track_id, binding } => {
+                binding.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let mut macros = rack.macros.to_vec();
+                        if let Some(existing) = macros.iter_mut().find(|m| m.slot == binding.slot) {
+                            *existing = binding.clone();
+                        } else {
+                            macros.push(binding.clone());
+                        }
+                        *rack = CoreRackSpec::new(
+                            rack.instrument.clone(),
+                            rack.fx_chain.to_vec(),
+                            macros,
+                        )?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::RemoveMacroBinding { track_id, slot } => {
+                if *slot == 0 || *slot > MAX_MACRO_SLOTS {
+                    return Err(ProtocolError::Format(FormatError::InvalidMacroSlot(*slot)));
+                }
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, track_id, |rack| {
+                        let prev_len = rack.macros.len();
+                        let filtered: Vec<MacroBinding> = rack
+                            .macros
+                            .iter()
+                            .filter(|m| m.slot != *slot)
+                            .cloned()
+                            .collect();
+                        if filtered.len() == prev_len {
+                            return Err(ProtocolError::NotFound {
+                                kind: "MacroSlot",
+                                id: slot.to_string(),
+                            });
+                        }
+                        *rack = CoreRackSpec::new(
+                            rack.instrument.clone(),
+                            rack.fx_chain.to_vec(),
+                            filtered,
+                        )?;
                         Ok(())
                     })
                 })?;

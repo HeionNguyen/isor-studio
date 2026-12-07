@@ -5,6 +5,7 @@ pub mod commands;
 pub mod format;
 pub mod midi;
 pub mod mock;
+pub mod rack;
 pub mod score;
 pub mod snapshot;
 pub mod telemetry;
@@ -30,6 +31,12 @@ pub use midi::{
     RtMidiEvent,
 };
 pub use mock::{MOCK_MAX_TRACK_METERS, MockStudioBackend, MockTelemetry};
+pub use rack::{
+    CoreFxKind, CoreInstrumentKind, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, DelaySyncDivision,
+    MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef,
+    RESERVED_INSTRUMENT_DEVICE_ID, RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
+    RackParamDescriptor,
+};
 pub use score::{
     CompiledMidiClip, CompiledMidiNote, DEFAULT_MIDI_VELOCITY, GridResolution, HumanizeSpec,
     ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY, MAX_STRUM_MS, MAX_TIMING_JITTER_MS,
@@ -39,6 +46,7 @@ pub use score::{
 pub use snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
     SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
+    topological_sidechain_order, valid_sidechain_sources,
 };
 pub use telemetry::{
     AtomicTelemetryBank, EngineBridge, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS,
