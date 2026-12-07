@@ -187,6 +187,7 @@ fn live_midi_stopped_and_playing_and_decay_zero_alloc() {
             is_playing: true,
             seek: Some(SamplePos::ZERO.as_u64()),
             loop_samples: None,
+            epoch: 1,
         });
         let _ = bounce.send_live_midi_rt(RtMidiEvent {
             message: note_on_a4,
@@ -258,6 +259,7 @@ fn loop_range_wrap_around_zero_alloc() {
             is_playing: true,
             seek: Some(24_000),
             loop_samples: Some((0, 48_000)),
+            epoch: 1,
         });
         bounce.process_interleaved(&mut block, 2);
         let mid_bar_peak = bounce.telemetry().master_meter().peak_l;
@@ -267,6 +269,7 @@ fn loop_range_wrap_around_zero_alloc() {
             is_playing: true,
             seek: Some(47_500),
             loop_samples: Some((0, 48_000)),
+            epoch: 2,
         });
         bounce.process_interleaved(&mut block, 2);
         let pos_after_wrap = bounce.playhead_samples();
@@ -304,6 +307,7 @@ fn hot_swap_compiled_graph_retires_to_gc_zero_alloc_zero_dealloc() {
                 is_playing: true,
                 seek: Some(0),
                 loop_samples: None,
+                epoch: 1,
             });
             let _ = bounce.push_graph_update(GraphUpdate {
                 slot_a: g1,

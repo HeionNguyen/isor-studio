@@ -1,6 +1,7 @@
 //! Wait-free real-time audio processor driving transport, graph swaps, live MIDI, and telemetry.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::graph::{
     CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES, compute_stereo_peak_rms, sanitize_sample,
 };
@@ -14,11 +15,12 @@ use rtrb::{Consumer, Producer, PushError};
 /// Control-plane transport and A/B commands delivered lock-free to [`RtProcessor`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RtCommand {
-    /// Updates playback transport state, optional playhead seek, and active loop bounds.
+    /// Updates playback transport state, optional playhead seek, active loop bounds, and epoch.
     UpdateTransport {
         is_playing: bool,
         seek: Option<u64>,
         loop_samples: Option<(u64, u64)>,
+        epoch: u64,
     },
     /// Switches active `OriginalA <-> PreviewB` crossfade target without stopping transport.
     SetAbSlot(AbSlot),
@@ -40,6 +42,9 @@ pub struct RtProcessor {
     monitor_left: Box<[f32]>,
     monitor_right: Box<[f32]>,
     telemetry: Arc<AtomicTelemetryBank>,
+    transport_epoch: Arc<AtomicU64>,
+    rt_publish_seq: Arc<AtomicU64>,
+    applied_transport_epoch: u64,
     sample_rate: u32,
     playhead_samples: u64,
     is_playing: bool,
@@ -63,6 +68,8 @@ impl RtProcessor {
         monitor_left: Box<[f32]>,
         monitor_right: Box<[f32]>,
         telemetry: Arc<AtomicTelemetryBank>,
+        transport_epoch: Arc<AtomicU64>,
+        rt_publish_seq: Arc<AtomicU64>,
     ) -> Self {
         let sr = sample_rate.max(1);
         telemetry.set_sample_rate(sr);
@@ -79,6 +86,9 @@ impl RtProcessor {
             monitor_left,
             monitor_right,
             telemetry,
+            transport_epoch,
+            rt_publish_seq,
+            applied_transport_epoch: 0,
             sample_rate: sr,
             playhead_samples: 0,
             is_playing: false,
@@ -258,10 +268,12 @@ impl RtProcessor {
                     is_playing,
                     seek,
                     loop_samples,
+                    epoch,
                 } => {
                     let was_playing = self.is_playing;
                     self.is_playing = is_playing;
                     self.loop_override = Some(loop_samples);
+                    self.applied_transport_epoch = epoch;
 
                     if let Some(target_pos) = seek {
                         self.playhead_samples = target_pos;
@@ -362,8 +374,12 @@ impl RtProcessor {
     }
 
     fn publish_transport_telemetry(&self) {
-        self.telemetry.set_playhead_samples(self.playhead_samples);
         self.telemetry.set_sample_rate(self.sample_rate);
-        self.telemetry.set_rt_playing(self.is_playing);
+        self.rt_publish_seq.fetch_add(1, Ordering::SeqCst);
+        if self.applied_transport_epoch == self.transport_epoch.load(Ordering::SeqCst) {
+            self.telemetry.set_playhead_samples(self.playhead_samples);
+            self.telemetry.set_rt_playing(self.is_playing);
+        }
+        self.rt_publish_seq.fetch_add(1, Ordering::SeqCst);
     }
 }
