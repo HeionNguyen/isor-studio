@@ -16,9 +16,9 @@ use isor_protocol::{
 use isor_ui_kit::PeakMeter;
 use isor_workspace::{
     ComputerMidiController, ComputerMidiKeyOutcome, DEFAULT_BASE_MIDI,
-    DEFAULT_COMPUTER_MIDI_VELOCITY, IsorWorkspace, MAX_BASE_MIDI, MIN_BASE_MIDI,
-    QWERTY_CHROMATIC_KEYS, clamp_transport_bpm, cycle_scale_mode, cycle_scale_root,
-    cycle_time_signature, format_rt_cpu_percent,
+    DEFAULT_COMPUTER_MIDI_VELOCITY, DEFAULT_MIDI_WAKE_FRAMES, IsorWorkspace, MAX_BASE_MIDI,
+    MIN_BASE_MIDI, QWERTY_CHROMATIC_KEYS, Zone1TelemetryPaintState, clamp_transport_bpm,
+    cycle_scale_mode, cycle_scale_root, cycle_time_signature, format_rt_cpu_percent,
 };
 
 fn build_transport_midi_fixture() -> SessionViewSnapshot {
@@ -72,6 +72,16 @@ fn key_down(vcx: &mut VisualTestContext, key_spec: &str, is_held: bool) {
 fn key_up(vcx: &mut VisualTestContext, key_spec: &str) {
     let keystroke = Keystroke::parse(key_spec).unwrap_or_else(|e| panic!("bad keystroke: {e}"));
     vcx.simulate_event(KeyUpEvent { keystroke });
+}
+
+fn drive_paint_frame(vcx: &mut VisualTestContext, frame_step: u32) {
+    let width = if frame_step.is_multiple_of(2) {
+        1280.0
+    } else {
+        1281.0
+    };
+    vcx.simulate_resize(size(px(width), px(760.0)));
+    vcx.run_until_parked();
 }
 
 #[test]
@@ -156,6 +166,29 @@ fn computer_midi_and_transport_helpers_respect_all_bounds() {
         let _ = ctrl.handle_key_down("x", false, false);
     }
     assert_eq!(ctrl.base_midi(), MAX_BASE_MIDI);
+
+    // Lock-free MIDI wake countdown (`fetch_max` extension + atomic decrement to 0)
+    let wake_probe = Zone1TelemetryPaintState::new();
+    assert_eq!(wake_probe.midi_wake_frames_remaining(), 0);
+    assert!(!wake_probe.consume_midi_wake_frame());
+    wake_probe.kick_midi_wake(8);
+    assert_eq!(wake_probe.midi_wake_frames_remaining(), 8);
+    wake_probe.kick_midi_wake(4);
+    assert_eq!(
+        wake_probe.midi_wake_frames_remaining(),
+        8,
+        "smaller kick must never shorten an active larger wake window"
+    );
+    wake_probe.kick_midi_wake(DEFAULT_MIDI_WAKE_FRAMES);
+    assert_eq!(
+        wake_probe.midi_wake_frames_remaining(),
+        DEFAULT_MIDI_WAKE_FRAMES
+    );
+    for expected_after in (0..DEFAULT_MIDI_WAKE_FRAMES).rev() {
+        assert!(wake_probe.consume_midi_wake_frame());
+        assert_eq!(wake_probe.midi_wake_frames_remaining(), expected_after);
+    }
+    assert!(!wake_probe.consume_midi_wake_frame());
 }
 
 #[gpui::test]
@@ -651,4 +684,168 @@ fn telemetry_120hz_updates_produce_zero_entity_rerenders_and_paint_accurately(
     assert!(!paint_state.last_midi_requested_frame());
     assert!(!paint_state.last_cpu_requested_frame());
     assert!(!timeline_probe.last_requested_animation_frame());
+}
+
+#[gpui::test]
+fn stopped_cmd_k_live_midi_wakes_120hz_paint_loop_without_entity_rerenders_and_settles_to_idle(
+    cx: &mut TestAppContext,
+) {
+    let snap = build_transport_midi_fixture();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    let paint_state = view.read_with(vcx, |ws, _| Arc::clone(ws.telemetry_paint_state()));
+    let mut resize_step = 0_u32;
+
+    // Transport is stopped and silent -> 0 idle animation frames requested.
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+    assert!(!backend.mock_telemetry().is_rt_playing());
+    assert_eq!(paint_state.midi_wake_frames_remaining(), 0);
+    assert!(!paint_state.last_midi_active());
+    assert!(!paint_state.last_midi_requested_frame());
+
+    // Arm `Cmd+K` while transport remains stopped.
+    vcx.simulate_keystrokes("cmd-k");
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.is_computer_keyboard_armed()));
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+    assert_eq!(paint_state.midi_wake_frames_remaining(), 0);
+    assert!(!paint_state.last_midi_requested_frame());
+
+    // 1. Fire `KeyDown` (+ held key-repeat) while stopped:
+    //    MUST arm `midi_wake_frames`, schedule a next-frame wake, and dispatch `SendLiveMidi`
+    //    with ZERO `IsorWorkspace::render_count()` increment!
+    assert_eq!(paint_state.input_wake_schedule_count(), 0);
+    let renders_before_keydown = view.read_with(vcx, |ws, _| ws.render_count());
+    key_down(vcx, "a", false);
+    key_down(vcx, "a", true);
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_keydown,
+        "Cmd+K KeyDown note press must NEVER emit cx.notify() or increment IsorWorkspace::render_count()"
+    );
+    assert_eq!(paint_state.input_wake_schedule_count(), 1);
+    assert_eq!(
+        paint_state.midi_wake_frames_remaining(),
+        DEFAULT_MIDI_WAKE_FRAMES
+    );
+    assert_eq!(backend.recorded_live_midi().len(), 1);
+    assert!(backend.mock_telemetry().midi_in_active());
+
+    // 2. Subsequent paint passes while `midi_in_active == true` observe `last_midi_active() == true`,
+    //    sustain `request_animation_frame()`, and preserve the post-release wake window.
+    for _ in 0..3 {
+        let midi_paints_before = paint_state.midi_paint_count();
+        resize_step += 1;
+        drive_paint_frame(vcx, resize_step);
+        assert!(paint_state.midi_paint_count() > midi_paints_before);
+        assert!(paint_state.last_midi_active());
+        assert!(paint_state.last_midi_requested_frame());
+        assert_eq!(
+            paint_state.midi_wake_frames_remaining(),
+            DEFAULT_MIDI_WAKE_FRAMES
+        );
+    }
+
+    // Partially consume 2 wake frames so we also verify `KeyUp` refreshes the full wake window,
+    // and assert `render_count()` invariance across `KeyUp` + another `KeyDown`/`KeyUp` tap!
+    assert!(paint_state.consume_midi_wake_frame());
+    assert!(paint_state.consume_midi_wake_frame());
+    assert_eq!(
+        paint_state.midi_wake_frames_remaining(),
+        DEFAULT_MIDI_WAKE_FRAMES - 2
+    );
+
+    let renders_before_keyup_and_tap = view.read_with(vcx, |ws, _| ws.render_count());
+    let wakes_before_keyup_and_tap = paint_state.input_wake_schedule_count();
+    key_up(vcx, "a");
+    key_down(vcx, "w", false);
+    key_up(vcx, "w");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_keyup_and_tap,
+        "Cmd+K KeyUp and note tap must NEVER emit cx.notify() or increment IsorWorkspace::render_count()"
+    );
+    assert_eq!(
+        paint_state.input_wake_schedule_count(),
+        wakes_before_keyup_and_tap + 3
+    );
+    assert_eq!(backend.recorded_live_midi().len(), 4);
+    assert!(!backend.mock_telemetry().midi_in_active());
+    assert_eq!(
+        paint_state.midi_wake_frames_remaining(),
+        DEFAULT_MIDI_WAKE_FRAMES
+    );
+
+    // Sustain `request_animation_frame()` across the entire `midi_wake_frames` post-release decay window.
+    for consumed in 1..=DEFAULT_MIDI_WAKE_FRAMES {
+        let midi_paints_before = paint_state.midi_paint_count();
+        resize_step += 1;
+        drive_paint_frame(vcx, resize_step);
+        assert!(paint_state.midi_paint_count() > midi_paints_before);
+        assert!(!paint_state.last_midi_active());
+        assert!(
+            paint_state.last_midi_requested_frame(),
+            "wake frame {consumed}/{DEFAULT_MIDI_WAKE_FRAMES} must continue requesting animation frames"
+        );
+        assert_eq!(
+            paint_state.midi_wake_frames_remaining(),
+            DEFAULT_MIDI_WAKE_FRAMES - consumed
+        );
+    }
+    assert_eq!(paint_state.midi_wake_frames_remaining(), 0);
+
+    // 3. Once `midi_in_active == false` and `midi_wake_frames_remaining() == 0`,
+    //    the very next paint pass requests `0` animation frames (clean idle return).
+    let midi_paints_before_idle = paint_state.midi_paint_count();
+    resize_step += 1;
+    drive_paint_frame(vcx, resize_step);
+    assert!(paint_state.midi_paint_count() > midi_paints_before_idle);
+    assert!(!paint_state.last_midi_active());
+    assert_eq!(paint_state.midi_wake_frames_remaining(), 0);
+    assert!(
+        !paint_state.last_midi_requested_frame(),
+        "MidiInLedElement must return to 0 idle FPS once active MIDI and wake countdown drain"
+    );
+    assert!(!paint_state.last_clock_requested_frame());
+    assert!(!paint_state.last_cpu_requested_frame());
+
+    // 4. Focusing `ChatInput` while holding a `Cmd+K` note while stopped emits `AllNotesOff`
+    //    and kicks `midi_wake_frames` (`> 0`).
+    key_down(vcx, "e", false);
+    vcx.run_until_parked();
+    assert!(backend.mock_telemetry().midi_in_active());
+
+    // Drain wake frames to 0 while the note is still held so we isolate the `AllNotesOff` kick on ChatInput focus.
+    while paint_state.consume_midi_wake_frame() {}
+    assert_eq!(paint_state.midi_wake_frames_remaining(), 0);
+    let wakes_before_chat_focus = paint_state.input_wake_schedule_count();
+
+    let chat_input_bounds = vcx
+        .debug_bounds("crew-chat-input")
+        .unwrap_or_else(|| panic!("missing crew-chat-input"));
+    vcx.simulate_click(chat_input_bounds.center(), Modifiers::none());
+    key_up(vcx, "e");
+    vcx.run_until_parked();
+
+    assert!(vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
+    assert_eq!(
+        backend.recorded_live_midi().last().map(|r| r.message),
+        Some(LiveMidiMessage::AllNotesOff { channel: None })
+    );
+    assert!(!backend.mock_telemetry().midi_in_active());
+    assert!(paint_state.input_wake_schedule_count() > wakes_before_chat_focus);
+    assert!(
+        paint_state.midi_wake_frames_remaining() > 0,
+        "focusing ChatInput while holding a Cmd+K note must flush AllNotesOff and kick midi_wake_frames (> 0)"
+    );
 }

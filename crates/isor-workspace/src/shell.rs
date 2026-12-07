@@ -36,8 +36,8 @@ use crate::state::{
     compute_timeline_bar_span, crew_role_tag, format_playhead_clocks, parse_crew_chat_request,
 };
 use crate::transport_bar::{
-    Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode, cycle_scale_root,
-    cycle_time_signature, render_zone1_transport_bar, step_transport_bpm,
+    DEFAULT_MIDI_WAKE_FRAMES, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
+    cycle_scale_root, cycle_time_signature, render_zone1_transport_bar, step_transport_bpm,
 };
 
 /// Single-Window 4-Zone Linear GPUI Shell for `isor-studio`.
@@ -149,8 +149,10 @@ impl IsorWorkspace {
 
         let workspace_focus = cx.focus_handle();
         let chat_input_focus = cx.focus_handle();
-        let on_chat_focus = cx.on_focus(&chat_input_focus, window, |ws, _, cx| {
-            ws.flush_computer_midi_notes(cx);
+        let on_chat_focus = cx.on_focus(&chat_input_focus, window, |ws, window, cx| {
+            if ws.flush_computer_midi_notes(cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
             cx.notify();
         });
         let on_chat_blur = cx.on_blur(&chat_input_focus, window, |_, _, cx| {
@@ -251,9 +253,13 @@ impl IsorWorkspace {
         self.selected_track_id.as_ref()
     }
 
-    pub fn select_track(&mut self, track_id: Option<TrackId>, cx: &mut Context<Self>) {
+    fn select_track_with_flush(
+        &mut self,
+        track_id: Option<TrackId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.selected_track_id != track_id {
-            self.flush_computer_midi_notes(cx);
+            let flushed = self.flush_computer_midi_notes(cx);
             self.selected_track_id = track_id;
             let active_track = self
                 .selected_track_id
@@ -266,7 +272,14 @@ impl IsorWorkspace {
             });
             self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
             cx.notify();
+            flushed
+        } else {
+            false
         }
+    }
+
+    pub fn select_track(&mut self, track_id: Option<TrackId>, cx: &mut Context<Self>) {
+        let _ = self.select_track_with_flush(track_id, cx);
     }
 
     #[must_use]
@@ -279,14 +292,18 @@ impl IsorWorkspace {
         &self.piano_roll
     }
 
-    /// Selects `(track_id, clip_id)` and optionally opens Zone 3 Tab 1 (`PianoRoll`).
-    pub fn select_clip(
+    fn select_clip_with_flush(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
         open_piano_roll: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let flushed = if self.selected_track_id.as_ref() == Some(&track_id) {
+            false
+        } else {
+            self.flush_computer_midi_notes(cx)
+        };
         self.selected_track_id = Some(track_id.clone());
         self.selected_clip_id = Some(clip_id.clone());
         let active_track = self
@@ -304,6 +321,18 @@ impl IsorWorkspace {
             self.layout.active_inspector_tab = InspectorTab::PianoRoll;
         }
         cx.notify();
+        flushed
+    }
+
+    /// Selects `(track_id, clip_id)` and optionally opens Zone 3 Tab 1 (`PianoRoll`).
+    pub fn select_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        open_piano_roll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.select_clip_with_flush(track_id, clip_id, open_piano_roll, cx);
     }
 
     #[must_use]
@@ -348,7 +377,9 @@ impl IsorWorkspace {
 
     /// Ensures Zone 4 Crew Dock is open and moves keyboard focus into the chat prompt input.
     pub fn focus_chat_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_computer_midi_notes(cx);
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
         if !self.layout.crew_dock_open {
             self.layout.crew_dock_open = true;
         }
@@ -571,6 +602,8 @@ impl IsorWorkspace {
     }
 
     pub(crate) fn dispatch_live_midi(&mut self, message: LiveMidiMessage, cx: &mut Context<Self>) {
+        self.zone1_paint_state
+            .kick_midi_wake(DEFAULT_MIDI_WAKE_FRAMES);
         let target_track_id = self
             .selected_track_id
             .as_ref()
@@ -586,15 +619,23 @@ impl IsorWorkspace {
         );
     }
 
-    pub(crate) fn flush_computer_midi_notes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn flush_computer_midi_notes(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(all_off) = self.computer_midi.release_all_held_notes() {
             self.dispatch_live_midi(all_off, cx);
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn toggle_computer_keyboard_command(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_computer_keyboard_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(all_off) = self.computer_midi.toggle_armed() {
             self.dispatch_live_midi(all_off, cx);
+            self.zone1_paint_state.schedule_next_frame_wake(window);
         }
         cx.notify();
     }
@@ -638,10 +679,10 @@ impl IsorWorkspace {
     fn on_toggle_computer_keyboard_action(
         &mut self,
         _: &ToggleComputerKeyboard,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_computer_keyboard_command(cx);
+        self.toggle_computer_keyboard_command(window, cx);
     }
 
     pub(crate) fn on_undo_action(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
@@ -674,7 +715,9 @@ impl IsorWorkspace {
     ) {
         self.layout.crew_dock_open = !self.layout.crew_dock_open;
         if self.layout.crew_dock_open {
-            self.flush_computer_midi_notes(cx);
+            if self.flush_computer_midi_notes(cx) {
+                self.zone1_paint_state.schedule_next_frame_wake(window);
+            }
             self.chat_input_focus.focus(window);
         } else {
             self.workspace_focus.focus(window);
@@ -785,11 +828,13 @@ impl IsorWorkspace {
             ComputerMidiKeyOutcome::StateChanged { midi } => {
                 if let Some(msg) = midi {
                     self.dispatch_live_midi(msg, cx);
+                    self.zone1_paint_state.schedule_next_frame_wake(window);
                 }
                 cx.notify();
             }
             ComputerMidiKeyOutcome::EmitMidi(msg) => {
                 self.dispatch_live_midi(msg, cx);
+                self.zone1_paint_state.schedule_next_frame_wake(window);
             }
         }
     }
@@ -797,11 +842,12 @@ impl IsorWorkspace {
     fn on_workspace_key_up(
         &mut self,
         event: &KeyUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(msg) = self.computer_midi.handle_key_up(event.keystroke.key.as_str()) {
             self.dispatch_live_midi(msg, cx);
+            self.zone1_paint_state.schedule_next_frame_wake(window);
         }
     }
 
@@ -937,11 +983,15 @@ impl IsorWorkspace {
             None
         })
         .telemetry(Arc::clone(&self.telemetry))
-        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), _, cx| {
-            ws.select_clip(tid.clone(), cid.clone(), true, cx);
+        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), window, cx| {
+            if ws.select_clip_with_flush(tid.clone(), cid.clone(), true, cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
         }))
-        .on_select_track(cx.listener(|ws, tid: &TrackId, _, cx| {
-            ws.select_track(Some(tid.clone()), cx);
+        .on_select_track(cx.listener(|ws, tid: &TrackId, window, cx| {
+            if ws.select_track_with_flush(Some(tid.clone()), cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
         }));
         if idx == 0 {
             clip_lane = clip_lane.playhead_probe(Arc::clone(&self.timeline_playhead_probe));
@@ -971,8 +1021,10 @@ impl IsorWorkspace {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                        ws.select_track(Some(track_id_select.clone()), cx);
+                    .on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
+                        if ws.select_track_with_flush(Some(track_id_select.clone()), cx) {
+                            ws.zone1_paint_state.schedule_next_frame_wake(window);
+                        }
                     }))
                     .child(
                         div()
@@ -1566,7 +1618,9 @@ impl IsorWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _: &MouseDownEvent, window, cx| {
-                                ws.flush_computer_midi_notes(cx);
+                                if ws.flush_computer_midi_notes(cx) {
+                                    ws.zone1_paint_state.schedule_next_frame_wake(window);
+                                }
                                 ws.chat_input_focus.focus(window);
                                 cx.notify();
                             }),

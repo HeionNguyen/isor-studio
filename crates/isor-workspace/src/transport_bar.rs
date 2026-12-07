@@ -29,6 +29,11 @@ use crate::state::{TOP_BAR_HEIGHT_PX, scale_mode_label};
 /// Canonical studio time signatures cycled by the Zone 1 meter control.
 pub const TIME_SIGNATURE_PRESETS: [(u8, u8); 4] = [(4, 4), (3, 4), (6, 8), (5, 4)];
 
+/// Default 120Hz animation-frame wake window (`16` frames `~133 ms`) armed on live MIDI input
+/// so Zone 1/2 telemetry elements paint smoothly across async background dispatch, CoreAudio
+/// buffer latency, and synth ADSR release decay while transport is stopped, then settle to `0` FPS.
+pub const DEFAULT_MIDI_WAKE_FRAMES: u32 = 16;
+
 /// Canonical scale mode cycle order for the Zone 1 Scale Mode selector.
 pub const SCALE_MODE_CYCLE: [ScaleMode; 13] = [
     ScaleMode::Ionian,
@@ -118,6 +123,9 @@ pub struct Zone1TelemetryPaintState {
     last_midi_active: AtomicBool,
     last_midi_event_count: AtomicU64,
     last_midi_requested_frame: AtomicBool,
+    midi_wake_frames: AtomicU32,
+    wake_callback_pending: AtomicBool,
+    input_wake_schedule_count: AtomicU64,
 
     cpu_paint_count: AtomicU64,
     last_rt_cpu_permille: AtomicU16,
@@ -139,6 +147,9 @@ impl Zone1TelemetryPaintState {
             last_midi_active: AtomicBool::new(false),
             last_midi_event_count: AtomicU64::new(0),
             last_midi_requested_frame: AtomicBool::new(false),
+            midi_wake_frames: AtomicU32::new(0),
+            wake_callback_pending: AtomicBool::new(false),
+            input_wake_schedule_count: AtomicU64::new(0),
             cpu_paint_count: AtomicU64::new(0),
             last_rt_cpu_permille: AtomicU16::new(0),
             last_xrun_count: AtomicU32::new(0),
@@ -157,6 +168,7 @@ impl Zone1TelemetryPaintState {
     }
 
     pub fn record_midi_paint(&self, active: bool, event_count: u64, requested_frame: bool) {
+        self.wake_callback_pending.store(false, Ordering::Release);
         self.last_midi_active.store(active, Ordering::Relaxed);
         self.last_midi_event_count
             .store(event_count, Ordering::Relaxed);
@@ -231,6 +243,59 @@ impl Zone1TelemetryPaintState {
     #[must_use]
     pub fn last_midi_requested_frame(&self) -> bool {
         self.last_midi_requested_frame.load(Ordering::Relaxed)
+    }
+
+    /// Extends or arms the post-MIDI animation-frame wake countdown to at least `frames`.
+    pub fn kick_midi_wake(&self, frames: u32) {
+        self.midi_wake_frames.fetch_max(frames, Ordering::AcqRel);
+    }
+
+    /// Remaining post-MIDI animation frames before `MidiInLedElement` returns to `0` idle FPS.
+    #[must_use]
+    pub fn midi_wake_frames_remaining(&self) -> u32 {
+        self.midi_wake_frames.load(Ordering::Acquire)
+    }
+
+    /// Atomically consumes one wake frame if `midi_wake_frames > 0`, returning `true` when consumed.
+    pub fn consume_midi_wake_frame(&self) -> bool {
+        let mut current = self.midi_wake_frames.load(Ordering::Acquire);
+        while let Some(next) = current.checked_sub(1) {
+            match self.midi_wake_frames.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
+
+    /// Monotonic count of next-frame animation wakeups scheduled from live MIDI input/flush handlers.
+    #[must_use]
+    pub fn input_wake_schedule_count(&self) -> u64 {
+        self.input_wake_schedule_count.load(Ordering::Acquire)
+    }
+
+    /// Schedules a coalesced next-frame redraw on `window` from a `DrawPhase::None` event handler
+    /// without emitting `cx.notify()`.
+    ///
+    /// In `gpui = "0.2.2"`, `Window::request_animation_frame()` calls `Window::current_view()`,
+    /// which panics outside `request_layout`/`prepaint`/`paint`. Scheduling `window.refresh()` via
+    /// `window.on_next_frame(...)` wakes the very next macOS `CVDisplayLink` VSync (`window.rs:1026`),
+    /// after which `MidiInLedElement::paint` sustains 120Hz frames via `window.request_animation_frame()`.
+    pub fn schedule_next_frame_wake(self: &Arc<Self>, window: &Window) {
+        self.input_wake_schedule_count
+            .fetch_add(1, Ordering::AcqRel);
+        if !self.wake_callback_pending.swap(true, Ordering::AcqRel) {
+            let state = Arc::clone(self);
+            window.on_next_frame(move |window, _cx| {
+                state.wake_callback_pending.store(false, Ordering::Release);
+                window.refresh();
+            });
+        }
     }
 
     #[must_use]
@@ -629,11 +694,12 @@ impl Element for MidiInLedElement {
     ) {
         let active = self.telemetry.midi_in_active();
         let event_count = self.telemetry.midi_in_event_count();
-        if active {
+        let request_frame = active || self.paint_state.consume_midi_wake_frame();
+        if request_frame {
             window.request_animation_frame();
         }
         self.paint_state
-            .record_midi_paint(active, event_count, active);
+            .record_midi_paint(active, event_count, request_frame);
 
         let w = f32::from(bounds.size.width);
         let h = f32::from(bounds.size.height);
@@ -1037,8 +1103,8 @@ pub(crate) fn render_zone1_transport_bar(
                         })
                         .active(cmd_k_armed)
                         .debug_selector("transport-cmd-k-toggle")
-                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                            ws.toggle_computer_keyboard_command(cx);
+                        .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                            ws.toggle_computer_keyboard_command(window, cx);
                         })),
                 )
                 .child(

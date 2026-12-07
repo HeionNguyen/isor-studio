@@ -32,7 +32,8 @@ pub use state::{
     crew_role_tag, format_playhead_clocks, parse_crew_chat_request, scale_mode_label,
 };
 pub use transport_bar::{
-    DualPlayheadClockElement, MidiInLedElement, RtCpuReadoutElement, SCALE_MODE_CYCLE,
-    TIME_SIGNATURE_PRESETS, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
-    cycle_scale_root, cycle_time_signature, format_rt_cpu_percent, step_transport_bpm,
+    DEFAULT_MIDI_WAKE_FRAMES, DualPlayheadClockElement, MidiInLedElement, RtCpuReadoutElement,
+    SCALE_MODE_CYCLE, TIME_SIGNATURE_PRESETS, Zone1TelemetryPaintState, clamp_transport_bpm,
+    cycle_scale_mode, cycle_scale_root, cycle_time_signature, format_rt_cpu_percent,
+    step_transport_bpm,
 };
