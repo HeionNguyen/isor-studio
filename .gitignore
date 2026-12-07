@@ -7,7 +7,7 @@
 .AppleDouble
 .LSOverride
 
-# Orca & Local Agent Ephemeral Symlinks / Caches
+# Local Agent & Tooling Ephemeral Caches
 .agents/
 .claude/
 .isor-cache/

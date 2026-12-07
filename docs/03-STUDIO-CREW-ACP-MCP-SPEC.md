@@ -2,7 +2,7 @@
 
 ## 1. Kiến trúc Tầng `crates/isor-harness` (Pure ACP CLI ở MVP)
 
-`isor-studio` vận hành như một **ACP Host độc lập** (không yêu cầu người dùng cuối cài đặt ứng dụng `stablyai/orca`), kết nối trực tiếp tới các tiến trình dòng lệnh tuân thủ **Agent Client Protocol (`agent-client-protocol`)** sẵn có trên máy Mac của người dùng như `antigravity-cli` (`agy acp`), `codex`, `claude-code`.
+`isor-studio` vận hành như một **ACP Host độc lập**, kết nối trực tiếp tới các tiến trình dòng lệnh tuân thủ **Agent Client Protocol (`agent-client-protocol`)** sẵn có trên máy Mac của người dùng như `antigravity-cli` (`agy acp`), `codex`, `claude-code`.
 
 ### 1.1. Trait Trừu tượng hóa `AgentProvider` (Sẵn sàng Mở rộng Hậu MVP)
 Mặc dù bản MVP khóa cứng **chỉ cài đặt `AcpCliProvider`**, toàn bộ bộ định tuyến `Studio Crew` giao tiếp qua trait bất đồng bộ gọn nhẹ để giai đoạn `M4+` có thể cắm thêm API Key hoặc Local LLM mà không sửa đổi logic điều phối:
@@ -23,7 +23,7 @@ pub trait AgentProvider: Send + Sync + 'static {
   - Sau khi hoàn thành lượt, giữ ấm trong khoảng chờ `idle_ttl = 180s` (phòng trường hợp người dùng tinh chỉnh liên tiếp), sau đó tự động đóng phiên ACP để trả lại RAM.
 - **Quy tắc Vệ sinh Tiến trình Bắt buộc (`Zero Orphan Guarantee`):**
   - Đặt toàn bộ tiến trình CLI con vào nhóm tiến trình được quản lý (`kill_on_drop(true)` + theo dõi PID). Khi người dùng đổi dự án hoặc thoát `isor-studio`, gửi tín hiệu đóng phiên ACP sạch trong `500ms` rồi thu hồi triệt để tiến trình còn sót.
-- **Khóa chặt Cấu hình Khởi chạy `ACP` (Kế thừa thực nghiệm từ Orca v6):**
+- **Khóa chặt Cấu hình Khởi chạy `ACP` (Scoped MCP Isolation):**
   - Chỉ truyền **duy nhất 1 máy chủ MCP nội bộ** (`mcpServers: [isor-mcp-scoped]`) ứng với đúng vai trò của bot đó; tắt toàn bộ MCP ngoài để không làm phình token hệ thống.
   - Truyền đường dẫn socket cục bộ qua biến môi trường `ISOR_SESSION_SOCKET` và mã vai trò `ISOR_CREW_ROLE` để các CLI agent ưa dùng shell có thể gọi thẳng nhị phân `isor-cli` với cùng tập quyền hạn.
 
@@ -32,7 +32,7 @@ pub trait AgentProvider: Send + Sync + 'static {
 ## 2. Cơ chế Điều phối 4 Bot `Studio Crew` ("1 Phòng Thu — 2 Chế độ Gọi")
 
 ### 2.1. Quy tắc Phân tích Cú pháp Bàn giao An toàn (`AST-Safe Handoff`)
-`isor-harness` áp dụng chính xác kỷ luật chống kích hoạt nhầm đã được kiểm chứng của Orca v6:
+`isor-harness` áp dụng quy tắc phân tách cú pháp chống kích hoạt nhầm giữa văn bản hội thoại và lệnh chuyển tiếp vai trò:
 - Mọi tên bot nhắc tới trong câu giải thích cho người dùng phải bọc trong dấu backtick (ví dụ `` `@composer` ``, `` `@sound` ``).
 - Bộ điều phối `CrewRouter` của `isor-harness` **chỉ đánh thức bot tiếp theo** khi các dòng văn bản thuần cuối cùng của phản hồi bắt đầu ngay tại **cột 1** bằng `@composer`, `@sound`, hoặc `@mixer` (tối đa `3` vòng chuyển tiếp mỗi lượt chat để chống lặp vô hạn).
 

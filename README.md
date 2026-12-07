@@ -27,19 +27,17 @@ Thay vì tạo ra một file âm thanh trộn sẵn kiểu "hộp đen" khó ch�
 
 ---
 
-## 3. Bản đồ Bộ Tài liệu Chuẩn hóa (Dành cho Phát triển trên Orca Agent v6)
+## 3. Kiến trúc & Bản đồ Tài liệu Kỹ thuật
 
-Bộ tài liệu này được cấu trúc chuẩn hóa theo mô hình **5 Bot Local-First v6** (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`):
-
-| Tài liệu | Nội dung Chính | Đối tượng Đọc Chính |
-| :--- | :--- | :--- |
-| [`AGENTS.md`](AGENTS.md) | **Hiến pháp Kỹ thuật:** Phân vùng Crate DAG, bất biến `P0` cho Real-Time Audio & GPUI, quy tắc kiểm thử headless | Cả 5 Bot Orca (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`) |
-| [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) | Định vị sản phẩm, ranh giới trong/ngoài MVP, thiết kế chi tiết cửa sổ 4 vùng GPUI và luồng UX A/B Musical Diff | Chủ dự án, `@lead`, `@gpui` |
-| [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) | Kiến trúc kỹ thuật 14 Crates, hợp đồng `isor-protocol`, đồ thị âm thanh `CoreAudio` không khóa, Core Rack & Sandbox CLAP/VST3 | `@lead`, `@backend`, `@reviewer` |
-| [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) | Cơ chế điều phối 4 Bot `Studio Crew`, quản lý tiến trình `ACP`, bộ lọc *Musical Context Sieve* (`<20ms`) và danh mục MCP/CLI Tools | `@lead`, `@backend`, `@gpui` |
-| [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) | Đặc tả cấu trúc thư mục `<name>.isor/`, ngữ pháp `IsorScore` v1, thuật toán Groove/Humanizer và luồng Xuất/Nhập WAV/FLAC/Stems/MIDI | `@lead`, `@backend` |
-| [`docs/05-ORCA-SLICE-ROADMAP.md`](docs/05-ORCA-SLICE-ROADMAP.md) | Lộ trình 13 Vertical Slices (`Slice 00` -> `Slice 12`) chia sẵn phạm vi công việc & tiêu chí nghiệm thu cho từng PR trên Orca | Chủ dự án, `@lead` |
-| [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) | Hướng dẫn thiết lập môi trường macOS (`sccache`, worktrees), khởi tạo bộ nhớ 5 lớp cho 5 Bot và câu lệnh mở màn trên Orca | Chủ dự án, `@hygiene`, `@reviewer` |
+| Tài liệu | Nội dung Chính |
+| :--- | :--- |
+| [`AGENTS.md`](AGENTS.md) | **Hiến pháp Kỹ thuật:** Phân vùng Crate DAG, bất biến `P0` cho Real-Time Audio & GPUI, quy tắc kiểm thử headless & an toàn kiểu dữ liệu |
+| [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) | Định vị sản phẩm, ranh giới trong/ngoài MVP, thiết kế chi tiết cửa sổ 4 vùng GPUI và luồng UX A/B Musical Diff |
+| [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) | Kiến trúc kỹ thuật 14 Crates, hợp đồng `isor-protocol`, đồ thị âm thanh `CoreAudio` không khóa, Core Rack & Sandbox CLAP/VST3 |
+| [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) | Cơ chế điều phối 4 vai trò `Studio Crew`, quản lý tiến trình `ACP`, bộ lọc *Musical Context Sieve* (`<20ms`) và danh mục MCP/CLI Tools |
+| [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) | Đặc tả cấu trúc thư mục `<name>.isor/`, ngữ pháp `IsorScore` v1, thuật toán Groove/Humanizer và luồng Xuất/Nhập WAV/FLAC/Stems/MIDI |
+| [`docs/05-ARCHITECTURE-ROADMAP.md`](docs/05-ARCHITECTURE-ROADMAP.md) | Lộ trình 13 Vertical Slices kiến trúc (`Slice 00` -> `Slice 12`) và tiêu chí nghiệm thu kỹ thuật cho từng cột mốc |
+| [`docs/06-DEVELOPMENT-GUIDE.md`](docs/06-DEVELOPMENT-GUIDE.md) | Hướng dẫn thiết lập môi trường biên dịch macOS (`sccache`, `cargo-nextest`), kiểm thử headless và quy trình kiểm định chất lượng |
 
 ---
 

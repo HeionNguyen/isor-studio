@@ -2,18 +2,18 @@
 
 `isor-studio` is a local-first, native macOS Agentic DAW (`GPL-3.0-or-later`) built in **Rust + GPUI (`Metal`) + `CoreAudio`** and orchestrated at runtime by a 4-role ACP Studio Crew (`@producer`, `@composer`, `@sound`, `@mixer`) operating over open `<name>.isor/` project folders.
 
-All automated agents (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`) MUST enforce the disjoint crate boundaries and `P0` invariants below.
+All contributors and automated coding agents MUST enforce the disjoint crate boundaries and `P0` invariants below.
 
 ---
 
 ## 1. Disjoint Workspace Crate Partition (Strict DAG — Zero Cycles)
 
-| Owner Bot | Tier | Workspace Crate Paths | Allowed Internal Dependencies | Forbidden Dependencies (`P0` Violation) |
+| Architectural Layer | Tier | Workspace Crate Paths | Allowed Internal Dependencies | Forbidden Dependencies (`P0` Violation) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`@lead`** | `<shared-crates>` | `crates/isor-core`, `crates/isor-protocol` | `isor-protocol` -> `isor-core` only | `gpui`, `cpal`, `midir`, `clack-host`, `vst3`, `rusqlite`, `tokio` process/IO |
-| **`@lead`** | `<binary-glue>` | `crates/isor-app` *(thin wiring `main.rs` <= 150 lines, touched at `@lead` integration)* | Workspace crates needed to boot app | Business logic, DSP math, or custom UI layout trees |
-| **`@backend`** | `<backend-crates>` | `crates/isor-session`, `crates/isor-score`, `crates/isor-engine`, `crates/isor-plugin-host`, `crates/isor-plugin-bridge`, `crates/isor-catalog`, `crates/isor-analysis`, `crates/isor-harness`, `crates/isor-cli` | `isor-core`, `isor-protocol`, and acyclic peer `<backend-crates>` per `docs/02-SYSTEM-ARCHITECTURE.md` | **`gpui`**, UI crates (`isor-*-ui`, `isor-workspace`, `isor-ui-kit`) |
-| **`@gpui`** | `<ui-crates>` | `crates/isor-ui-kit`, `crates/isor-timeline-ui`, `crates/isor-mixer-ui`, `crates/isor-chat-ui`, `crates/isor-workspace` | `isor-core`, `isor-protocol`, `gpui`, and `isor-ui-kit` -> domain UI crates -> `isor-workspace` | **`cpal`**, **`midir`**, **`clack-host`**, **`vst3`**, **`rusqlite`**, or any `<backend-crates>` |
+| **Shared Core & Protocol** | `<shared-crates>` | `crates/isor-core`, `crates/isor-protocol` | `isor-protocol` -> `isor-core` only | `gpui`, `cpal`, `midir`, `clack-host`, `vst3`, `rusqlite`, `tokio` process/IO |
+| **Application Entrypoint** | `<binary-glue>` | `crates/isor-app` *(thin wiring `main.rs` <= 150 lines, touched at workspace integration)* | Workspace crates needed to boot app | Business logic, DSP math, or custom UI layout trees |
+| **Backend & Audio Runtime** | `<backend-crates>` | `crates/isor-session`, `crates/isor-score`, `crates/isor-engine`, `crates/isor-plugin-host`, `crates/isor-plugin-bridge`, `crates/isor-catalog`, `crates/isor-analysis`, `crates/isor-harness`, `crates/isor-cli` | `isor-core`, `isor-protocol`, and acyclic peer `<backend-crates>` per `docs/02-SYSTEM-ARCHITECTURE.md` | **`gpui`**, UI crates (`isor-*-ui`, `isor-workspace`, `isor-ui-kit`) |
+| **GPUI Desktop UI** | `<ui-crates>` | `crates/isor-ui-kit`, `crates/isor-timeline-ui`, `crates/isor-mixer-ui`, `crates/isor-chat-ui`, `crates/isor-workspace` | `isor-core`, `isor-protocol`, `gpui`, and `isor-ui-kit` -> domain UI crates -> `isor-workspace` | **`cpal`**, **`midir`**, **`clack-host`**, **`vst3`**, **`rusqlite`**, or any `<backend-crates>` |
 
 - **Boundary rule:** `<ui-crates>` communicate with `<backend-crates>` **exclusively** through traits, bounded channels, and immutable `Arc` snapshots/telemetry types defined in `crates/isor-protocol`.
 
@@ -24,7 +24,7 @@ All automated agents (`@lead`, `@backend`, `@gpui`, `@reviewer`, `@hygiene`) MUS
 Applies to `crates/isor-engine/src/rt/**` and `crates/isor-plugin-bridge/src/rt/**`:
 1. **Zero Heap Allocations or Deallocations:** Never allocate (`Box::new`, `Vec::push`, `String`, `HashMap`) or drop the final `Arc`/`Box` on the audio callback thread. Reclaim retired `CompiledGraph` and buffer nodes exclusively via a lock-free return queue (`rtrb` / `basedrop`) drained on a non-RT collector thread.
 2. **Zero Blocking Primitives:** Never call `std::sync::{Mutex, RwLock}`, `parking_lot` blocking locks, `Condvar`, `thread::sleep`, file/socket I/O, `println!`/`tracing` syscalls, or dynamic dispatch allocations inside the RT callback. Use pre-allocated arenas, `Atomic*` (`Ordering::Acquire`/`Release`/`Relaxed`), and bounded SPSC `rtrb` ring buffers.
-3. **Mandatory Deterministic Verification:** Every `isor-engine` DSP/graph slice MUST pass an offline bounce unit/integration test guarded by `assert_no_alloc` (zero audio hardware required in CI/`rust-gate.sh`).
+3. **Mandatory Deterministic Verification:** Every `isor-engine` DSP/graph slice MUST pass an offline bounce unit/integration test guarded by `assert_no_alloc` (zero audio hardware required in headless CI and `cargo test --workspace --locked`).
 4. **Out-of-Process Third-Party Plugins:** CLAP and VST3 plugins execute inside `isor-plugin-bridge` over POSIX shared memory (`shm_open` + `mmap`). A hung or crashed plugin worker MUST auto-bypass cleanly without stalling the CoreAudio callback or crashing the main process.
 
 ---
@@ -35,13 +35,13 @@ Applies to all `<ui-crates>`:
 1. **Foreground Thread Purity:** Never perform disk I/O, `.isor/` TOML/score parsing, SQLite queries, IPC socket waits, or subprocess operations on the GPUI foreground thread. Dispatch all I/O and heavy work onto `cx.background_executor()`.
 2. **Zero Entity-Tree Thrashing at 120Hz:** Do NOT emit GPUI entity notifications (`cx.notify()`) on every audio buffer for playhead position or Peak/RMS meters. Poll lock-free `AtomicU64` playhead sample counters and `rtrb` meter snapshots directly inside animation-frame custom `Element` paint passes.
 3. **Floating Plugin Windows Only:** Never embed third-party C++/Cocoa VST3/CLAP `NSView` surfaces inline inside GPUI layout trees. Host native plugin editors strictly in separate floating child OS windows managed via `isor-plugin-bridge`, while rendering the 8-Knob Smart Macro Rack natively in GPUI.
-4. **Headless Testability:** Every `<ui-crates>` slice MUST verify state transitions, actions, and layout state via deterministic `#[gpui::test]` tests driven by mock `isor-protocol` backends (keep OS desktop windows closed during `rust-gate.sh`).
+4. **Headless Testability:** Every `<ui-crates>` slice MUST verify state transitions, actions, and layout state via deterministic `#[gpui::test]` tests driven by mock `isor-protocol` backends (keep OS desktop windows closed during `cargo test --workspace --locked`).
 
 ---
 
 ## 4. Production Rust, Concurrency & ACP Harness Invariants
 
-1. **Zero Panics in Production Code:** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and `dbg!()` are strictly forbidden in non-test `*.rs` files (enforced automatically by `review-pack.sh`). Return typed `thiserror` / protocol `Result` errors.
+1. **Zero Panics in Production Code:** `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, and `dbg!()` are strictly forbidden in non-test `*.rs` files (enforced automatically by CI static gates). Return typed `thiserror` / protocol `Result` errors.
 2. **Async Lock Hygiene & Bounded Queues:** Never hold synchronous `Mutex`/`RwLock` guards across `.await` points. All inter-task channels (`tokio::sync::mpsc`, `async_channel`, `rtrb`) MUST have explicit capacity bounds and clean cancellation/shutdown handling. State-snapshot channels (`BackendEvent::SnapshotUpdated`) MUST broadcast inside the state-mutating critical section via `async_channel::Sender::force_send` (evicting the oldest stale snapshot on overflow, never tail-dropping the newest revision via `try_send`), and UI consumers MUST ignore snapshots with `revision_id < current.revision_id`. While `has_pending_preview` is `true`, `base_state` `Undo`/`Redo` MUST be disabled (`can_undo = false`, `can_redo = false`) and rejected until `AcceptPreview` or `RevertPreview` completes.
 3. **ACP Subprocess Lifecycle (`crates/isor-harness`):**
    - MVP supports external **ACP CLI Harnesses only** (`antigravity-cli` / `agy acp`, `codex`, `claude-code`) behind the extensible `AgentProvider` trait.
@@ -53,14 +53,18 @@ Applies to all `<ui-crates>`:
 
 ---
 
-## 5. Authoritative Documentation & Reference Map (On-Demand Closed Loop)
+## 5. Authoritative Documentation & Reference Map
 
-Open only the specification or verified reference sheet needed for your active slice `contract.md` (if an external crate reference is missing under `docs/refs/`, trigger the `needs_lead: reference_gap` loop):
+Consult the specification or verified crate reference sheet relevant to the active change (when introducing a new external framework/FFI crate, add a compiler-verified reference sheet under `docs/refs/`):
 - [`docs/refs/gpui-0.2.2.md`](docs/refs/gpui-0.2.2.md) — Verified `gpui = "0.2.2"` API signatures (`Render`, `Element` `inspector_id`/`source_location`, Rust 2024 `Context::spawn`, `#[gpui::test]` `VisualTestContext`).
-- [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary & Hard Real-Time Audio procedural checks (auto-invoked by `review-pack.sh`).
+- [`docs/refs/cpal-0.16.0.md`](docs/refs/cpal-0.16.0.md) — Verified `cpal = "0.16.0"` macOS CoreAudio stream & headless fallback semantics.
+- [`docs/refs/midir-0.10.3.md`](docs/refs/midir-0.10.3.md) — Verified `midir = "0.10.3"` macOS CoreMIDI lock-free input callback patterns.
+- [`docs/refs/rtrb-0.4.1.md`](docs/refs/rtrb-0.4.1.md) — Verified `rtrb = "0.4.1"` wait-free SPSC ring-buffer contracts.
+- [`docs/refs/assert_no_alloc-1.1.2.md`](docs/refs/assert_no_alloc-1.1.2.md) — Verified `assert_no_alloc = "1.1.2"` RT audio allocation guard setup.
+- [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary, Hard Real-Time Audio & synchronization invariant checks.
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
 - [`docs/03-STUDIO-CREW-ACP-MCP-SPEC.md`](docs/03-STUDIO-CREW-ACP-MCP-SPEC.md) — 4-Bot Studio Crew (`1 Room — 2 Modes`), ACP pool lifecycle, `<20ms` Musical Context Sieve, scoped MCP/CLI tools.
 - [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) — `<name>.isor/` TOML schemas, `IsorScore` symbolic grammar, Groove/Humanizer engine, WAV/FLAC/Stem/MIDI I/O.
-- [`docs/05-ORCA-SLICE-ROADMAP.md`](docs/05-ORCA-SLICE-ROADMAP.md) — Ordered vertical slices (`Slice 00` – `Slice 12`) partitioned for `@lead`, `@backend`, and `@gpui`.
-- [`docs/06-ORCA-V6-PLAYBOOK.md`](docs/06-ORCA-V6-PLAYBOOK.md) — macOS Cargo/sccache setup, 5-bot memory seeds, and Orca kickoff prompts.
+- [`docs/05-ARCHITECTURE-ROADMAP.md`](docs/05-ARCHITECTURE-ROADMAP.md) — Ordered vertical architecture milestones (`Slice 00` – `Slice 12`) across Shared, Backend, and GPUI layers.
+- [`docs/06-DEVELOPMENT-GUIDE.md`](docs/06-DEVELOPMENT-GUIDE.md) — macOS build environment (`sccache`, `cargo-nextest`), headless verification gates, and contributor workflow.

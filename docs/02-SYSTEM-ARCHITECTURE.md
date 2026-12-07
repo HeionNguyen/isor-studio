@@ -2,16 +2,16 @@
 
 ## 1. Bản đồ 14 Crates Không Chu trình (Strict DAG)
 
-Toàn bộ workspace `isor-studio` tuân thủ phân vùng cứng phục vụ quy trình phát triển song song của 5 Bot Orca v6 (xem [`AGENTS.md`](../AGENTS.md)):
+Toàn bộ workspace `isor-studio` tuân thủ kiến trúc phân tầng không chu trình (Strict DAG — xem [`AGENTS.md`](../AGENTS.md)):
 
 ```mermaid
 flowchart TB
-    subgraph Shared["<shared-crates> (Sở hữu: @lead)"]
+    subgraph Shared["<shared-crates> (Shared Core & Protocol)"]
         C1["isor-core\nTime (Tick/BarBeat/Sample), Pitch/Scale, IDs, Error"]
         C2["isor-protocol\nSessionSnapshot, ProjectCommand, Telemetry, Crew Events, Traits"]
     end
 
-    subgraph Backend["<backend-crates> (Sở hữu: @backend — 0 GPUI Dep)"]
+    subgraph Backend["<backend-crates> (Backend & Audio Runtime — 0 GPUI Dep)"]
         B1["isor-score\nIsorScore DSL Parser, Music Theory, Groove/Humanizer -> MIDI"]
         B2["isor-session\nImmutable Arc Store, Undo/Redo, A/B Preview, .isor Folder I/O"]
         B3["isor-plugin-host\nCLAP/VST3 Scanner, Shm Master Ring, Crash Watchdog"]
@@ -23,7 +23,7 @@ flowchart TB
         B9["isor-cli\nStateless Unix-Socket CLI Client for Shell-First ACP Agents"]
     end
 
-    subgraph UI["<ui-crates> (Sở hữu: @gpui — 0 Audio/Plugin/DB Dep)"]
+    subgraph UI["<ui-crates> (GPUI Desktop UI — 0 Audio/Plugin/DB Dep)"]
         U1["isor-ui-kit\nMetal Theme, Rotary Knobs, Faders, Peak Meters, Pill Cards"]
         U2["isor-timeline-ui\nSong-Block Ruler, Chord Track, Waveform Mipmap & Piano Roll Elements"]
         U3["isor-mixer-ui\n8-Knob Smart Macro Rack, Device Strip, Mixer Console"]
@@ -31,7 +31,7 @@ flowchart TB
         U5["isor-workspace\nSingle-Window 4-Zone Shell, Keybindings, Background Bridges"]
     end
 
-    subgraph Glue["<binary-glue> (Sở hữu: @lead lúc tích hợp)"]
+    subgraph Glue["<binary-glue> (Thin macOS Entrypoint)"]
         App["isor-app\nThin macOS Entrypoint Wiring Backend Runtime <-> GPUI App"]
     end
 
@@ -55,7 +55,7 @@ flowchart TB
 
 ## 2. Hợp đồng Giao tiếp Trung tâm (`crates/isor-protocol`)
 
-`@lead` định nghĩa và khóa toàn bộ các cấu trúc dữ liệu bất biến và kênh giao tiếp tại `isor-protocol`:
+Tầng hợp đồng trung tâm định nghĩa toàn bộ các cấu trúc dữ liệu bất biến và kênh giao tiếp giữa Backend và GPUI tại `isor-protocol`:
 
 ```rust
 // Mẫu kiến trúc cốt lõi trong crates/isor-protocol/src/lib.rs
