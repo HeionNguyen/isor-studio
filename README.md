@@ -43,6 +43,29 @@ Bộ tài liệu này được cấu trúc chuẩn hóa theo mô hình **5 Bot L
 
 ---
 
-## 4. Giấy phép
+## 4. Tiến độ Triển khai & Chạy Thử (macOS)
+
+- **Đã hoàn thành (`Slice 00` – `Slice 04`):** Khung 14 crates chuẩn DAG (`isor-core`, `isor-protocol`), lưu trữ thư mục `<name>.isor/` kèm `Undo/Redo` & nhánh `Preview A/B` (`isor-session`), trình biên dịch `IsorScore v1` + Piano Roll (`isor-score`, `isor-timeline-ui`), đồ thị `CoreAudio`/`CoreMIDI` không cấp phát heap (`assert_no_alloc`) kèm trọn bộ **Built-in Core Rack** 4 nhạc cụ (`IsorDrum`, `IsorKeys`, `IsorPoly`, `IsorLoop`), 5 FX (`ParametricEq4`, `SidechainComp`, `TapeSaturator`, `ChorusDelay`, `LushReverb`), định tuyến Sidechain không chu trình, **8-Knob Smart Macro Rack**, **120Hz Mixer Console** (`isor-engine`, `isor-mixer-ui`, `isor-workspace`) và ứng dụng desktop `isor-app`.
+
+### Chạy ứng dụng bản địa macOS
+
+```bash
+# Mở cửa sổ GPUI với dự án mẫu 4 rãnh "Midnight Core Showcase" (CoreAudio, tự lùi về headless nếu thiếu thiết bị âm thanh)
+cargo run -p isor-app
+
+# Mở ứng dụng và phát nhạc mẫu ngay lập tức
+cargo run -p isor-app -- --autoplay
+
+# Mở một thư mục dự án <name>.isor/ có sẵn
+cargo run -p isor-app -- path/to/project.isor
+
+# Kiểm tra khởi động & biên dịch đồ thị âm thanh không cần cửa sổ (CI / headless, trả về mã thoát 0)
+cargo run -p isor-app -- --verify-boot
+# Hoặc ép chế độ engine headless bằng cờ --headless / biến môi trường ISOR_HEADLESS=1
+```
+
+---
+
+## 5. Giấy phép
 
 Dự án được phát hành dưới giấy phép **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — xem chi tiết tại [`LICENSE`](LICENSE).
