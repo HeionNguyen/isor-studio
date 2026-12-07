@@ -1,5 +1,6 @@
 //! Control-plane `AudioEngine` coordinator implementing `isor_protocol::EngineBridge`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
@@ -67,6 +68,8 @@ pub struct AudioEngine {
     control: Mutex<ControlState>,
     gc: Option<GarbageCollector>,
     telemetry: Arc<AtomicTelemetryBank>,
+    transport_epoch: Arc<AtomicU64>,
+    rt_publish_seq: Arc<AtomicU64>,
     mode: AudioHostMode,
     midi_port_names: Vec<String>,
 }
@@ -85,9 +88,13 @@ impl AudioEngine {
     pub fn start(config: EngineConfig) -> Result<Self, EngineError> {
         let initial_sr = config.preferred_sample_rate.max(1);
         let telemetry = Arc::new(AtomicTelemetryBank::new(initial_sr));
+        let transport_epoch = Arc::new(AtomicU64::new(0));
+        let rt_publish_seq = Arc::new(AtomicU64::new(0));
 
         let (audio_host, wiring) = AudioHost::start(
             Arc::clone(&telemetry),
+            Arc::clone(&transport_epoch),
+            Arc::clone(&rt_publish_seq),
             initial_sr,
             config.preferred_buffer_frames,
             config.force_headless,
@@ -113,6 +120,8 @@ impl AudioEngine {
             control: Mutex::new(control),
             gc: Some(gc),
             telemetry,
+            transport_epoch,
+            rt_publish_seq,
             mode,
             midi_port_names,
         })
@@ -214,13 +223,6 @@ impl EngineBridge for AudioEngine {
         let loop_samples =
             GraphCompiler::compile_loop_samples(transport, sr).map_err(ProtocolError::from)?;
 
-        // Update atomic telemetry immediately so readers observe seek / play transitions with zero lag,
-        // while the RT processor applies the exact sample-accurate command on the next block.
-        self.telemetry.set_rt_playing(transport.is_playing);
-        if let Some(pos) = seek {
-            self.telemetry.set_playhead_samples(pos.as_u64());
-        }
-
         let mut guard = self.lock_control()?;
 
         // If `apply_transport` changed BPM or TimeSignature relative to the cached graph snapshot,
@@ -260,12 +262,39 @@ impl EngineBridge for AudioEngine {
             }
         }
 
+        if guard.cmd_tx.is_full() {
+            return Err(ProtocolError::from(EngineError::CommandQueueFull));
+        }
+
+        let epoch = self.transport_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut spins = 0_u32;
+        while (self.rt_publish_seq.load(Ordering::SeqCst) & 1) != 0 {
+            if spins < 10_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+                if spins >= 20_000 {
+                    break;
+                }
+                spins += 1;
+            }
+        }
+
+        // Publish control-plane telemetry only after `transport_epoch` has fenced out any
+        // pre-update RT callback tick, preventing stale `playhead_samples` / `is_rt_playing` clobbers.
+        if let Some(pos) = seek {
+            self.telemetry.set_playhead_samples(pos.as_u64());
+        }
+        self.telemetry.set_rt_playing(transport.is_playing);
+
         guard
             .cmd_tx
             .push(RtCommand::UpdateTransport {
                 is_playing: transport.is_playing,
                 seek: seek.map(SamplePos::as_u64),
                 loop_samples,
+                epoch,
             })
             .map_err(|_| EngineError::CommandQueueFull)
             .map_err(ProtocolError::from)?;

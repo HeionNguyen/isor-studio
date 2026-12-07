@@ -1,6 +1,7 @@
 //! Deterministic hardware-free offline bounce harness driving [`RtProcessor`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
 use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
@@ -27,6 +28,7 @@ pub struct OfflineBounce {
     hw_midi_tx: Producer<RtMidiEvent>,
     garbage_rx: Consumer<Box<CompiledGraph>>,
     telemetry: Arc<AtomicTelemetryBank>,
+    transport_epoch: Arc<AtomicU64>,
 }
 
 impl OfflineBounce {
@@ -35,6 +37,8 @@ impl OfflineBounce {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(1);
         let telemetry = Arc::new(AtomicTelemetryBank::new(sr));
+        let transport_epoch = Arc::new(AtomicU64::new(0));
+        let rt_publish_seq = Arc::new(AtomicU64::new(0));
         let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(DEFAULT_CMD_QUEUE_CAPACITY);
         let (graph_tx, graph_rx) = RingBuffer::<GraphUpdate>::new(DEFAULT_GRAPH_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) =
@@ -54,6 +58,8 @@ impl OfflineBounce {
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             Arc::clone(&telemetry),
+            Arc::clone(&transport_epoch),
+            rt_publish_seq,
         );
 
         Self {
@@ -64,6 +70,7 @@ impl OfflineBounce {
             hw_midi_tx,
             garbage_rx,
             telemetry,
+            transport_epoch,
         }
     }
 
@@ -93,6 +100,7 @@ impl OfflineBounce {
                 is_playing: base_snapshot.transport.is_playing,
                 seek: Some(0),
                 loop_samples,
+                epoch: 0,
             })
             .map_err(|_| EngineError::CommandQueueFull)?;
         Ok(bounce)
@@ -117,6 +125,11 @@ impl OfflineBounce {
 
     /// Enqueues a real-time transport or A/B slot command (wait-free, zero heap allocation).
     pub fn send_rt_command(&mut self, cmd: RtCommand) -> Result<(), PushError<RtCommand>> {
+        if !self.cmd_tx.is_full()
+            && let RtCommand::UpdateTransport { epoch, .. } = cmd
+        {
+            self.transport_epoch.store(epoch, Ordering::SeqCst);
+        }
         self.cmd_tx.push(cmd)
     }
 

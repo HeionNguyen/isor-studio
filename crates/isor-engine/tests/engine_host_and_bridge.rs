@@ -90,6 +90,7 @@ fn compiler_expands_loop_bars_without_duplicating_already_expanded_clips() {
         is_playing: true,
         seek: Some(96_000),
         loop_samples: None,
+        epoch: 1,
     });
     let mut buf = vec![0.0_f32; 512 * 2];
     bounce.process_interleaved(&mut buf, 2);
@@ -301,4 +302,187 @@ fn default_audio_engine_start_and_drop_never_panics() {
     let engine = AudioEngine::start(EngineConfig::default()).expect("default AudioEngine start");
     assert!(engine.sample_rate() > 0);
     drop(engine);
+}
+
+#[test]
+fn transport_seek_race_across_rt_ticks_and_graph_recompiles() {
+    let engine = AudioEngine::start_headless(48_000).expect("start headless AudioEngine");
+    let telemetry = engine.telemetry();
+
+    let base_snap = SessionViewSnapshot {
+        tracks: Arc::from([
+            make_midi_track("trk_bass", 36, 0.0, -0.25, false, false, Some(1), 8),
+            make_midi_track("trk_lead", 64, -3.0, 0.25, false, false, Some(2), 8),
+        ]),
+        ..SessionViewSnapshot::default()
+    };
+    let mut preview_snap = base_snap.clone();
+    preview_snap.tracks = Arc::from([
+        make_midi_track("trk_bass", 48, 0.0, -0.25, false, false, Some(1), 8),
+        make_midi_track("trk_lead", 76, -3.0, 0.25, false, false, Some(2), 8),
+    ]);
+
+    engine
+        .sync_session_graphs(&base_snap, Some(&preview_snap), AbSlot::OriginalA)
+        .expect("initial graph sync");
+
+    // Allow initial headless RT ticks to begin polling and publishing telemetry.
+    std::thread::sleep(Duration::from_millis(8));
+
+    // Phase 1: 128 stopped seeks interleaved with yields, 1..3 ms micro-pauses, 4 ms full-tick
+    // waits, and BPM shifts that force `GraphCompiler::compile` inside `apply_transport`.
+    let mut stopped_transport = base_snap.transport.clone();
+    stopped_transport.is_playing = false;
+    stopped_transport.loop_range = None;
+
+    for i in 0_u64..128 {
+        // Alternate high and low non-zero targets so both stale `0` AND stale previous-seek
+        // clobbers are caught deterministically.
+        let target = if i % 2 == 0 {
+            (i + 1) * 10_000 + 37
+        } else {
+            (i + 1) * 131 + 19
+        };
+        if i % 8 == 0 {
+            stopped_transport.bpm = if (i / 8) % 2 == 0 { 128.0 } else { 120.0 };
+        }
+
+        engine
+            .apply_transport(&stopped_transport, Some(SamplePos::new(target)))
+            .expect("apply stopped seek");
+        assert_eq!(
+            telemetry.playhead_samples(),
+            target,
+            "stopped seek #{i} clobbered immediately after apply_transport"
+        );
+        assert!(
+            !telemetry.is_rt_playing(),
+            "stopped seek #{i} must keep is_rt_playing == false"
+        );
+
+        std::thread::yield_now();
+        assert_eq!(
+            telemetry.playhead_samples(),
+            target,
+            "stopped seek #{i} clobbered across thread yield"
+        );
+
+        if i % 4 == 0 {
+            std::thread::sleep(Duration::from_millis((i % 3) + 1));
+            assert_eq!(
+                telemetry.playhead_samples(),
+                target,
+                "stopped seek #{i} clobbered across 1..3ms micro-pause"
+            );
+        }
+        if i % 16 == 15 {
+            std::thread::sleep(Duration::from_millis(6));
+            assert_eq!(
+                telemetry.playhead_samples(),
+                target,
+                "stopped seek #{i} clobbered after full headless RT tick"
+            );
+            assert!(!telemetry.is_rt_playing());
+        }
+    }
+
+    // Phase 2: 128 playing seeks (64 forward + 64 backward from a high playhead) across active
+    // RT ticks and graph recompilations, verifying zero stale pre-seek regressions.
+    let mut playing_transport = stopped_transport.clone();
+    playing_transport.is_playing = true;
+    playing_transport.loop_range = None;
+
+    for i in 0_u64..64 {
+        let target = (i + 1) * 50_000 + 11;
+        if i % 8 == 0 {
+            playing_transport.bpm = if (i / 8) % 2 == 0 { 132.0 } else { 124.0 };
+        }
+
+        engine
+            .apply_transport(&playing_transport, Some(SamplePos::new(target)))
+            .expect("apply playing forward seek");
+        assert!(
+            telemetry.is_rt_playing(),
+            "playing seek #{i} must keep is_rt_playing == true"
+        );
+        let immediate_pos = telemetry.playhead_samples();
+        assert!(
+            immediate_pos >= target,
+            "playing forward seek #{i} regressed below target {target}: got {immediate_pos}"
+        );
+
+        std::thread::yield_now();
+        if i % 4 == 0 {
+            std::thread::sleep(Duration::from_millis((i % 3) + 1));
+        }
+        let post_pos = telemetry.playhead_samples();
+        assert!(
+            post_pos >= immediate_pos,
+            "playing forward seek #{i} regressed from {immediate_pos} to {post_pos} (target={target})"
+        );
+    }
+
+    for i in 0_u64..64 {
+        // Seed playhead far ahead at 50,000,000 samples, then seek backward to a low sample pos
+        // so any mid-flight RT callback publishing pre-seek playhead (>= 50,000,000) is caught.
+        let high_seed = 50_000_000 + i * 1_000;
+        engine
+            .apply_transport(&playing_transport, Some(SamplePos::new(high_seed)))
+            .expect("seed high playhead");
+        if i % 4 == 0 {
+            std::thread::sleep(Duration::from_millis(6));
+        } else {
+            std::thread::yield_now();
+        }
+
+        let low_target = 10_000 + i * 500;
+        if i % 8 == 0 {
+            playing_transport.bpm = if (i / 8) % 2 == 0 { 126.0 } else { 118.0 };
+        }
+        engine
+            .apply_transport(&playing_transport, Some(SamplePos::new(low_target)))
+            .expect("apply playing backward seek");
+
+        let immediate_pos = telemetry.playhead_samples();
+        assert!(
+            (low_target..10_000_000).contains(&immediate_pos),
+            "playing backward seek #{i} to {low_target} clobbered by pre-seek playhead: got {immediate_pos}"
+        );
+
+        std::thread::yield_now();
+        if i % 4 == 1 {
+            std::thread::sleep(Duration::from_millis((i % 3) + 1));
+        }
+        let post_pos = telemetry.playhead_samples();
+        assert!(
+            (immediate_pos..10_000_000).contains(&post_pos),
+            "playing backward seek #{i} regressed or jumped to stale high seed: {immediate_pos} -> {post_pos}"
+        );
+    }
+
+    // Phase 3: Confirm `RtProcessor` drains the final `UpdateTransport`, matches `transport_epoch`,
+    // and resumes live playhead advancement while playing, then halts cleanly when stopped.
+    let resume_target = 25_000_u64;
+    engine
+        .apply_transport(&playing_transport, Some(SamplePos::new(resume_target)))
+        .expect("seek before live advancement check");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while telemetry.playhead_samples() <= resume_target && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let advanced = telemetry.playhead_samples();
+    assert!(
+        advanced > resume_target && advanced < 10_000_000,
+        "RtProcessor must resume live playhead advancement from {resume_target}, got {advanced}"
+    );
+
+    stopped_transport.is_playing = false;
+    engine
+        .apply_transport(&stopped_transport, Some(SamplePos::new(7_777)))
+        .expect("final stop and seek");
+    assert_eq!(telemetry.playhead_samples(), 7_777);
+    assert!(!telemetry.is_rt_playing());
+    std::thread::sleep(Duration::from_millis(12));
+    assert_eq!(telemetry.playhead_samples(), 7_777);
+    assert!(!telemetry.is_rt_playing());
 }

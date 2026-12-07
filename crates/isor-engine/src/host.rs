@@ -1,7 +1,7 @@
 //! Dedicated CoreAudio output host thread (`cpal`) with automatic headless CI fallback.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -87,6 +87,8 @@ impl AudioHost {
     /// Starts the dedicated `isor-audio-host` thread (falling back cleanly to `Headless` on CI).
     pub fn start(
         telemetry: Arc<AtomicTelemetryBank>,
+        transport_epoch: Arc<AtomicU64>,
+        rt_publish_seq: Arc<AtomicU64>,
         preferred_sample_rate: u32,
         preferred_buffer_frames: u32,
         force_headless: bool,
@@ -103,6 +105,8 @@ impl AudioHost {
                 if !force_headless
                     && let Some((stream, mode, wiring)) = try_open_coreaudio_stream(
                         &telemetry,
+                        &transport_epoch,
+                        &rt_publish_seq,
                         preferred_buffer_frames,
                         &fault_flag,
                     )
@@ -113,7 +117,12 @@ impl AudioHost {
                     return;
                 }
 
-                let (mut processor, wiring) = build_processor_and_wiring(&telemetry, fallback_sr);
+                let (mut processor, wiring) = build_processor_and_wiring(
+                    &telemetry,
+                    &transport_epoch,
+                    &rt_publish_seq,
+                    fallback_sr,
+                );
                 let mode = AudioHostMode::Headless {
                     sample_rate: fallback_sr,
                 };
@@ -182,9 +191,12 @@ impl Drop for AudioHost {
 
 fn build_processor_and_wiring(
     telemetry: &Arc<AtomicTelemetryBank>,
+    transport_epoch: &Arc<AtomicU64>,
+    rt_publish_seq: &Arc<AtomicU64>,
     sample_rate: u32,
 ) -> (RtProcessor, HostWiring) {
     let sr = sample_rate.max(1);
+    rt_publish_seq.store(0, Ordering::SeqCst);
     let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(DEFAULT_CMD_QUEUE_CAPACITY);
     let (graph_tx, graph_rx) = RingBuffer::<GraphUpdate>::new(DEFAULT_GRAPH_QUEUE_CAPACITY);
     let (garbage_tx, garbage_rx) =
@@ -205,6 +217,8 @@ fn build_processor_and_wiring(
         vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
         vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
         Arc::clone(telemetry),
+        Arc::clone(transport_epoch),
+        Arc::clone(rt_publish_seq),
     );
 
     let wiring = HostWiring {
@@ -220,6 +234,8 @@ fn build_processor_and_wiring(
 
 fn try_open_coreaudio_stream(
     telemetry: &Arc<AtomicTelemetryBank>,
+    transport_epoch: &Arc<AtomicU64>,
+    rt_publish_seq: &Arc<AtomicU64>,
     preferred_buffer_frames: u32,
     fault_flag: &Arc<AtomicBool>,
 ) -> Option<(Stream, AudioHostMode, HostWiring)> {
@@ -255,7 +271,8 @@ fn try_open_coreaudio_stream(
         .name()
         .unwrap_or_else(|_| "CoreAudio Output".to_owned());
 
-    let (processor, wiring) = build_processor_and_wiring(telemetry, sample_rate);
+    let (processor, wiring) =
+        build_processor_and_wiring(telemetry, transport_epoch, rt_publish_seq, sample_rate);
     let stream_res = match sample_format {
         SampleFormat::F32 => build_f32_stream(
             &device,
