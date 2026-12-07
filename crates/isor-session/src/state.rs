@@ -9,12 +9,12 @@ use isor_core::{
 };
 use isor_protocol::{
     AbSlot, ChordEvent, ChordTrackTomlDto, CompiledMidiClip, DEFAULT_MAX_UNDO_DEPTH, FormatError,
-    HumanizeSpec, ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ,
-    MIN_GAIN_DB, MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto, MidiNotePatch, MidiNoteSpec,
-    MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary, ProjectCommand, ProtocolError, SCORES_DIR,
-    ScoreClipMode, ScoreDiagnostic, SectionTomlDto, SessionTomlDto, SessionViewSnapshot,
-    SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind, TrackSnapshot, TrackTomlDto,
-    TransportMeta, round_bpm, round_db_f32,
+    HumanizeSpec, ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LiveMidiMessage, LoopRange,
+    MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB, MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto,
+    MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary,
+    ProjectCommand, ProtocolError, SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto,
+    SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection,
+    TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
 };
 use isor_score::{
     AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
@@ -1819,7 +1819,45 @@ impl SessionStore {
     /// Builds an `O(1)` structural-sharing [`SessionViewSnapshot`] for GPUI subscribers.
     #[must_use]
     pub fn snapshot(&self) -> SessionViewSnapshot {
-        let state = self.active_state();
+        self.build_snapshot_for_state(self.active_state())
+    }
+
+    /// Builds an `O(1)` [`SessionViewSnapshot`] specifically for `OriginalA` (`base_state`).
+    #[must_use]
+    pub fn base_snapshot(&self) -> SessionViewSnapshot {
+        self.build_snapshot_for_state(&self.base_state)
+    }
+
+    /// Builds an `O(1)` [`SessionViewSnapshot`] for `PreviewB` when a preview branch is active.
+    #[must_use]
+    pub fn preview_snapshot(&self) -> Option<SessionViewSnapshot> {
+        self.preview
+            .as_ref()
+            .map(|branch| self.build_snapshot_for_state(&branch.state))
+    }
+
+    /// Validates a live MIDI message and resolves `target_track_id` against the active track list
+    /// without mutating session state, history, or `revision_id`.
+    pub fn resolve_live_midi_track(
+        &self,
+        target_track_id: Option<&TrackId>,
+        message: LiveMidiMessage,
+    ) -> Result<Option<u16>, ProtocolError> {
+        message.validate()?;
+        let Some(track_id) = target_track_id else {
+            return Ok(None);
+        };
+        let tracks = self.active_state().tracks();
+        let Some(pos) = tracks.iter().position(|t| &t.id == track_id) else {
+            return Err(ProtocolError::NotFound {
+                kind: "track",
+                id: track_id.as_str().to_owned(),
+            });
+        };
+        Ok(u16::try_from(pos).ok())
+    }
+
+    fn build_snapshot_for_state(&self, state: &SessionState) -> SessionViewSnapshot {
         let pending_diff = self
             .preview
             .as_ref()
@@ -1930,6 +1968,15 @@ impl SessionStore {
                     lr.validate()?;
                 }
                 self.loop_range = loop_range;
+            }
+            ProjectCommand::SendLiveMidi {
+                target_track_id,
+                message,
+                ..
+            } => {
+                let _ = self.resolve_live_midi_track(target_track_id.as_ref(), message)?;
+                // Ephemeral real-time command: zero revision bump and zero history mutation.
+                return Ok(self.snapshot());
             }
             ProjectCommand::AddTrack {
                 track_id,

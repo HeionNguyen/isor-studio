@@ -5,9 +5,12 @@ use gpui::{
     App, Bounds, ClickEvent, CursorStyle, ElementId, SharedString, Window, canvas, div, fill,
     point, px, size,
 };
-use isor_core::SectionId;
-use isor_protocol::{LoopRange, SongSection};
+use isor_core::{SectionId, TempoMap};
+use isor_protocol::{LoopRange, RealtimeTelemetryReader, SongSection};
 use isor_ui_kit::{StudioTheme, parse_hex_color};
+
+use crate::clip_lane::TimelinePlayheadOverlay;
+use crate::transport_clock::PlayheadPaintProbe;
 
 type LoopToggleCallback = Box<dyn Fn(&Option<LoopRange>, &mut Window, &mut App) + 'static>;
 
@@ -23,6 +26,21 @@ pub fn section_horizontal_bounds_px(section: &SongSection, pixels_per_bar: f32) 
     let len = f64::from(section.length_bars.max(1));
     let left_px = (start_zero * ppb) as f32;
     let width_px = ((len * ppb) as f32).max(1.0);
+    (left_px, width_px)
+}
+
+/// Computes `(left_px, width_px)` for a [`LoopRange`] bracket `[start_bar .. end_bar)` from bar `1`.
+#[must_use]
+pub fn loop_horizontal_bounds_px(loop_range: LoopRange, pixels_per_bar: f32) -> (f32, f32) {
+    let ppb = if pixels_per_bar.is_finite() && pixels_per_bar > 0.0 {
+        f64::from(pixels_per_bar)
+    } else {
+        48.0
+    };
+    let start_zero = f64::from(loop_range.start_bar.saturating_sub(1));
+    let span_bars = f64::from(loop_range.end_bar.saturating_sub(loop_range.start_bar).max(1));
+    let left_px = (start_zero * ppb) as f32;
+    let width_px = ((span_bars * ppb) as f32).max(1.0);
     (left_px, width_px)
 }
 
@@ -49,13 +67,31 @@ pub fn toggle_section_loop_range(
     LoopRange::new(start_bar, end_bar, next_enabled).ok()
 }
 
+/// Toggles an existing [`LoopRange`]'s `enabled` state, or initializes an enabled [`LoopRange`]
+/// from the first [`SongSection`] (falling back to bars `1..5` when `sections` is empty).
+#[must_use]
+pub fn toggle_or_init_loop_range(
+    current: Option<LoopRange>,
+    sections: &[SongSection],
+) -> Option<LoopRange> {
+    if let Some(lr) = current {
+        return LoopRange::new(lr.start_bar, lr.end_bar, !lr.enabled).ok();
+    }
+    if let Some(first) = sections.first()
+        && let Some(section_lr) = toggle_section_loop_range(None, first)
+    {
+        return Some(section_lr);
+    }
+    LoopRange::new(1, 5, true).ok()
+}
+
 /// Formats the deterministic `debug_selector` for a [`SongSection`] block.
 #[must_use]
 pub fn section_block_selector(section_id: &SectionId) -> String {
     format!("section-block-{section_id}")
 }
 
-/// Zone 2 Song-Block Ruler displaying bar grid ticks, active loop highlight, and clickable section blocks.
+/// Zone 2 Song-Block Ruler displaying bar grid ticks, active/inactive loop bracket span, and clickable section blocks.
 #[derive(IntoElement)]
 pub struct SongBlockRuler {
     id: ElementId,
@@ -64,6 +100,10 @@ pub struct SongBlockRuler {
     total_bars: u64,
     pixels_per_bar: f32,
     header_width_px: f32,
+    telemetry: Option<Arc<dyn RealtimeTelemetryReader>>,
+    tempo_map: Option<Arc<TempoMap>>,
+    is_playing: bool,
+    playhead_probe: Option<Arc<PlayheadPaintProbe>>,
     on_loop_change: Option<LoopToggleCallback>,
 }
 
@@ -86,6 +126,10 @@ impl SongBlockRuler {
                 48.0
             },
             header_width_px: 200.0,
+            telemetry: None,
+            tempo_map: None,
+            is_playing: false,
+            playhead_probe: None,
             on_loop_change: None,
         }
     }
@@ -101,6 +145,30 @@ impl SongBlockRuler {
         if width_px.is_finite() && width_px >= 0.0 {
             self.header_width_px = width_px;
         }
+        self
+    }
+
+    #[must_use]
+    pub fn telemetry(mut self, reader: Arc<dyn RealtimeTelemetryReader>) -> Self {
+        self.telemetry = Some(reader);
+        self
+    }
+
+    #[must_use]
+    pub fn tempo_map(mut self, tempo_map: Arc<TempoMap>) -> Self {
+        self.tempo_map = Some(tempo_map);
+        self
+    }
+
+    #[must_use]
+    pub fn is_playing(mut self, is_playing: bool) -> Self {
+        self.is_playing = is_playing;
+        self
+    }
+
+    #[must_use]
+    pub fn playhead_probe(mut self, probe: Arc<PlayheadPaintProbe>) -> Self {
+        self.playhead_probe = Some(probe);
         self
     }
 
@@ -134,16 +202,22 @@ impl RenderOnce for SongBlockRuler {
                     return;
                 }
 
-                if let Some(lr) = active_loop
-                    && lr.enabled
-                {
-                    let loop_x = origin_x + (lr.start_bar.saturating_sub(1) as f32) * ppb;
-                    let loop_w = (lr.end_bar.saturating_sub(lr.start_bar) as f32) * ppb;
+                if let Some(lr) = active_loop {
+                    let (rel_x, loop_w) = loop_horizontal_bounds_px(lr, ppb);
+                    let loop_x = origin_x + rel_x;
                     let clamped_x = loop_x.max(origin_x);
                     let clamped_end = (loop_x + loop_w).min(origin_x + width);
                     if clamped_end > clamped_x {
-                        let mut loop_tint = theme.accent_loop;
-                        loop_tint.a = 0.16;
+                        let bracket_color = if lr.enabled {
+                            theme.accent_loop
+                        } else {
+                            theme.border_strong
+                        };
+                        let mut loop_tint = bracket_color;
+                        loop_tint.a = if lr.enabled { 0.16 } else { 0.06 };
+                        let bar_h: f32 = if lr.enabled { 2.0 } else { 1.5 };
+                        let cap_h: f32 = if lr.enabled { 7.0 } else { 5.0 };
+
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(px(clamped_x), px(origin_y)),
@@ -154,10 +228,29 @@ impl RenderOnce for SongBlockRuler {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(px(clamped_x), px(origin_y)),
-                                size(px(clamped_end - clamped_x), px(2.0)),
+                                size(px(clamped_end - clamped_x), px(bar_h)),
                             ),
-                            theme.accent_loop,
+                            bracket_color,
                         ));
+                        if loop_x >= origin_x {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(clamped_x), px(origin_y)),
+                                    size(px(2.0), px(cap_h.min(height))),
+                                ),
+                                bracket_color,
+                            ));
+                        }
+                        if loop_x + loop_w <= origin_x + width {
+                            let right_cap_x = (clamped_end - 2.0).max(clamped_x);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(right_cap_x), px(origin_y)),
+                                    size(px(2.0), px(cap_h.min(height))),
+                                ),
+                                bracket_color,
+                            ));
+                        }
                     }
                 }
 
@@ -200,6 +293,44 @@ impl RenderOnce for SongBlockRuler {
             .relative()
             .overflow_hidden()
             .child(ruler_grid);
+
+        if let Some(lr) = active_loop {
+            let (loop_left_px, loop_width_px) = loop_horizontal_bounds_px(lr, ppb);
+            let state_selector = if lr.enabled {
+                "timeline-loop-bracket-active"
+            } else {
+                "timeline-loop-bracket-inactive"
+            };
+            let mut bracket = div()
+                .id("timeline-loop-bracket")
+                .debug_selector(|| "timeline-loop-bracket".to_owned())
+                .absolute()
+                .top(px(0.0))
+                .left(px(loop_left_px))
+                .w(px(loop_width_px.max(4.0)))
+                .h(px(3.0))
+                .bg(if lr.enabled {
+                    theme.accent_loop
+                } else {
+                    theme.border_strong
+                })
+                .cursor(CursorStyle::PointingHand)
+                .child(
+                    div()
+                        .id(state_selector)
+                        .debug_selector(move || state_selector.to_owned())
+                        .size_full(),
+                );
+            if let Some(ref cb) = shared_cb {
+                let cb = Arc::clone(cb);
+                bracket = bracket.on_click(move |_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let next = LoopRange::new(lr.start_bar, lr.end_bar, !lr.enabled).ok();
+                    cb(&next, window, cx);
+                });
+            }
+            lane = lane.child(bracket);
+        }
 
         if self.sections.is_empty() {
             lane = lane.child(
@@ -280,6 +411,26 @@ impl RenderOnce for SongBlockRuler {
 
                 lane = lane.child(block);
             }
+        }
+
+        if let Some(telemetry) = self.telemetry {
+            let tm = self.tempo_map.unwrap_or_default();
+            let ts = tm.time_signature_at(isor_core::Tick::ZERO);
+            let ticks_per_bar = ts.ticks_per_bar(tm.ppq());
+            let mut overlay = TimelinePlayheadOverlay::new(
+                telemetry,
+                tm.bpm_at(isor_core::Tick::ZERO),
+                ticks_per_bar,
+                tm.ppq(),
+                ppb,
+            )
+            .with_id("timeline-ruler-playhead-overlay")
+            .tempo_map(tm)
+            .is_playing(self.is_playing);
+            if let Some(probe) = self.playhead_probe {
+                overlay = overlay.paint_probe(probe);
+            }
+            lane = lane.child(overlay);
         }
 
         div()
