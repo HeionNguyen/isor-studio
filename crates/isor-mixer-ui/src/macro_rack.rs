@@ -279,8 +279,8 @@ impl RenderOnce for MacroRackView {
             .flex()
             .flex_col()
             .size_full()
-            .gap(px(8.0))
-            .p(px(8.0))
+            .gap(px(4.0))
+            .p(px(4.0))
             .bg(theme.panel_primary)
             .overflow_hidden()
             .child(header)
@@ -412,9 +412,9 @@ fn render_header(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .px(px(8.0))
-        .py(px(4.0))
+        .gap(px(6.0))
+        .px(px(6.0))
+        .py(px(3.0))
         .rounded(px(5.0))
         .bg(theme.surface_chrome)
         .border_1()
@@ -434,9 +434,9 @@ fn render_macro_bank(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(6.0))
+        .gap(px(4.0))
+        .px(px(8.0))
+        .py(px(3.0))
         .rounded(px(5.0))
         .bg(theme.panel_secondary)
         .border_1()
@@ -456,7 +456,7 @@ fn render_macro_bank(
             norm_f32,
         )
         .default_value(0.5)
-        .diameter(px(32.0))
+        .diameter(px(24.0))
         .value_text(SharedString::from(format!("{value:.2}")));
 
         if let Some(sel) = selector {
@@ -591,7 +591,7 @@ fn render_instrument_card(
                 norm_f32,
             )
             .default_value(default_norm)
-            .diameter(px(28.0))
+            .diameter(px(22.0))
             .value_text(SharedString::from(format_rack_param_value(
                 desc,
                 current_val,
@@ -635,8 +635,8 @@ fn render_instrument_card(
         .flex_col()
         .w(px(192.0))
         .flex_shrink_0()
-        .gap(px(6.0))
-        .p(px(8.0))
+        .gap(px(4.0))
+        .p(px(6.0))
         .rounded(px(5.0))
         .bg(theme.surface_elevated)
         .border_1()
@@ -865,7 +865,7 @@ fn render_fx_card(
                 norm_f32,
             )
             .default_value(default_norm)
-            .diameter(px(28.0))
+            .diameter(px(22.0))
             .disabled(!fx.enabled)
             .value_text(SharedString::from(format_rack_param_value(
                 desc,
@@ -912,8 +912,8 @@ fn render_fx_card(
         .flex_col()
         .w(px(192.0))
         .flex_shrink_0()
-        .gap(px(6.0))
-        .p(px(8.0))
+        .gap(px(4.0))
+        .p(px(6.0))
         .rounded(px(5.0))
         .bg(if fx.enabled {
             theme.surface_elevated

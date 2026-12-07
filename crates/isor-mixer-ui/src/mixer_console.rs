@@ -274,8 +274,8 @@ impl RenderOnce for MixerConsoleView {
             .debug_selector(move || root_sel.to_owned())
             .flex()
             .size_full()
-            .gap(px(10.0))
-            .p(px(8.0))
+            .gap(px(8.0))
+            .p(px(4.0))
             .bg(theme.panel_primary)
             .overflow_hidden()
             .child(meter_hook)
@@ -450,7 +450,7 @@ fn render_track_strip(
     )
     .bipolar(true)
     .default_value(0.5)
-    .diameter(px(28.0));
+    .diameter(px(22.0));
     if let Some(sel) = mixer_pan_selector(track_idx) {
         pan_knob = pan_knob.debug_selector(sel);
     }
@@ -471,8 +471,8 @@ fn render_track_strip(
         SharedString::from(format!("mixer-fader-{track_idx}")),
         track.gain_db,
     )
-    .length(px(96.0))
-    .thickness(px(18.0))
+    .length(px(64.0))
+    .thickness(px(16.0))
     .show_readout(false);
     if let Some(sel) = mixer_fader_selector(track_idx) {
         fader = fader.debug_selector(sel);
@@ -494,8 +494,8 @@ fn render_track_strip(
         telemetry,
         track_idx,
     )
-    .w(px(12.0))
-    .h(px(96.0));
+    .w(px(10.0))
+    .h(px(64.0));
 
     let gain_label = SharedString::from(format_gain_db(track.gain_db));
 
@@ -505,10 +505,10 @@ fn render_track_strip(
         .flex_col()
         .items_center()
         .justify_between()
-        .w(px(116.0))
+        .w(px(124.0))
         .flex_shrink_0()
-        .gap(px(4.0))
-        .p(px(6.0))
+        .gap(px(2.0))
+        .p(px(4.0))
         .rounded(px(5.0))
         .bg(if is_selected {
             theme.panel_active
@@ -521,17 +521,23 @@ fn render_track_strip(
         } else {
             theme.border_subtle
         })
-        .child(select_btn)
-        .child(badge)
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(mute_btn)
-                .child(solo_btn),
+                .child(select_btn)
+                .child(badge),
         )
-        .child(hpf_btn)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .child(mute_btn)
+                .child(solo_btn)
+                .child(hpf_btn),
+        )
         .child(sc_btn)
         .child(pan_knob)
         .child(
@@ -606,8 +612,8 @@ fn render_master_strip(
     }
 
     let mut master_fader = Fader::from_db("mixer-master-fader", master_gain_db)
-        .length(px(108.0))
-        .thickness(px(20.0))
+        .length(px(80.0))
+        .thickness(px(18.0))
         .show_readout(false)
         .debug_selector(MIXER_MASTER_FADER_SELECTOR);
     if let Some(cb) = shared_cmd {
@@ -621,8 +627,8 @@ fn render_master_strip(
     let master_reader: Arc<dyn RealtimeTelemetryReader> =
         Arc::new(MasterTelemetryMeterView(telemetry));
     let master_meter = PeakMeter::from_telemetry("mixer-master-meter", master_reader, 0)
-        .w(px(14.0))
-        .h(px(108.0));
+        .w(px(12.0))
+        .h(px(80.0));
 
     div()
         .id("mixer-master-strip")
@@ -631,10 +637,10 @@ fn render_master_strip(
         .flex_col()
         .items_center()
         .justify_between()
-        .w(px(144.0))
+        .w(px(148.0))
         .flex_shrink_0()
-        .gap(px(5.0))
-        .p(px(8.0))
+        .gap(px(3.0))
+        .p(px(6.0))
         .rounded(px(5.0))
         .bg(theme.surface_chrome)
         .border_1()

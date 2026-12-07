@@ -1,11 +1,16 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Task, Window, div, px,
+    AnyElement, App, Bounds, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
 };
 use isor_core::{ClipId, SamplePos, Scale, TempoMap, TrackId};
+use isor_mixer_ui::{
+    MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames,
+};
 use isor_protocol::{
     AbSlot, BackendEvent, CrewChatRequest, CrewRole, LiveMidiMessage, LiveMidiSource, LoopRange,
     ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind,
@@ -16,8 +21,7 @@ use isor_timeline_ui::{
     build_transport_tempo_map, format_dual_playhead_clock, toggle_or_init_loop_range,
 };
 use isor_ui_kit::{
-    Fader, FaderChangeEvent, NormalizedValue, PeakMeter, RotaryKnob, StudioButton,
-    StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
+    PeakMeter, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
 };
 
 use crate::actions::{
@@ -32,13 +36,57 @@ use crate::backend_bridge::{
 };
 use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
 use crate::state::{
-    ChatEntry, DEFAULT_MACRO_LABELS, InspectorTab, TRACK_HEADER_WIDTH_PX, WorkspaceLayoutConfig,
+    ChatEntry, InspectorTab, TRACK_HEADER_WIDTH_PX, WorkspaceLayoutConfig,
     compute_timeline_bar_span, crew_role_tag, format_playhead_clocks, parse_crew_chat_request,
 };
 use crate::transport_bar::{
     DEFAULT_MIDI_WAKE_FRAMES, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
     cycle_scale_root, cycle_time_signature, render_zone1_transport_bar, step_transport_bpm,
 };
+
+/// Default native macOS desktop window width in logical pixels (`1440px`).
+pub const DEFAULT_WORKSPACE_WINDOW_WIDTH_PX: f32 = 1440.0;
+
+/// Default native macOS desktop window height in logical pixels (`900px`).
+pub const DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX: f32 = 900.0;
+
+/// Opens the native Dark Metal 4-zone `ISOR Studio` desktop window (`1440x900` centered)
+/// wired to `backend` and `initial_snapshot`.
+///
+/// Exported so `crates/isor-app/src/main.rs` remains a thin `<= 150`-line binary launcher
+/// with zero custom UI layout trees (`AGENTS.md` §1).
+pub fn open_workspace_window<B: StudioBackendHandle>(
+    cx: &mut App,
+    backend: B,
+    initial_snapshot: SessionViewSnapshot,
+) -> gpui::Result<WindowHandle<IsorWorkspace>> {
+    if !cx.has_global::<StudioTheme>() {
+        cx.set_global(StudioTheme::dark_metal());
+    }
+    register_workspace_keybindings(cx);
+
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(DEFAULT_WORKSPACE_WINDOW_WIDTH_PX),
+            px(DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX),
+        ),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(SharedString::from("ISOR Studio")),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.0), px(12.0))),
+        }),
+        ..WindowOptions::default()
+    };
+
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| IsorWorkspace::new(backend, initial_snapshot, window, cx))
+    })
+}
 
 /// Single-Window 4-Zone Linear GPUI Shell for `isor-studio`.
 pub struct IsorWorkspace {
@@ -50,11 +98,12 @@ pub struct IsorWorkspace {
     pub(crate) computer_midi: ComputerMidiController,
     zone1_paint_state: Arc<Zone1TelemetryPaintState>,
     timeline_playhead_probe: Arc<PlayheadPaintProbe>,
+    mixer_meter_probe: Arc<MixerMeterPaintProbe>,
+    mixer_wake_frames: Arc<AtomicU32>,
     render_count: usize,
     selected_track_id: Option<TrackId>,
     selected_clip_id: Option<ClipId>,
     piano_roll: Entity<PianoRollState>,
-    macro_values: [NormalizedValue; 8],
     explicit_crew_target: Option<CrewRole>,
     chat_draft: String,
     chat_log: Vec<ChatEntry>,
@@ -191,11 +240,12 @@ impl IsorWorkspace {
             computer_midi: ComputerMidiController::new(),
             zone1_paint_state: Arc::new(Zone1TelemetryPaintState::new()),
             timeline_playhead_probe: Arc::new(PlayheadPaintProbe::new()),
+            mixer_meter_probe: Arc::new(MixerMeterPaintProbe::new()),
+            mixer_wake_frames: Arc::new(AtomicU32::new(0)),
             render_count: 0,
             selected_track_id,
             selected_clip_id,
             piano_roll,
-            macro_values: [NormalizedValue::HALF; 8],
             explicit_crew_target: None,
             chat_draft: String::new(),
             chat_log: Vec::new(),
@@ -429,6 +479,12 @@ impl IsorWorkspace {
         &self.timeline_playhead_probe
     }
 
+    /// Lock-free atomic probe recording Zone 3 Tab 3 `MixerConsoleView` 120Hz meter paint passes.
+    #[must_use]
+    pub fn mixer_meter_probe(&self) -> &Arc<MixerMeterPaintProbe> {
+        &self.mixer_meter_probe
+    }
+
     /// Returns the cached [`TempoMap`] synchronized with `self.snapshot.transport`.
     #[must_use]
     pub fn current_tempo_map(&self) -> Arc<TempoMap> {
@@ -604,6 +660,7 @@ impl IsorWorkspace {
     pub(crate) fn dispatch_live_midi(&mut self, message: LiveMidiMessage, cx: &mut Context<Self>) {
         self.zone1_paint_state
             .kick_midi_wake(DEFAULT_MIDI_WAKE_FRAMES);
+        arm_mixer_wake_frames(&self.mixer_wake_frames, DEFAULT_MIDI_WAKE_FRAMES);
         let target_track_id = self
             .selected_track_id
             .as_ref()
@@ -1144,10 +1201,8 @@ impl IsorWorkspace {
 
         let tab_body = match active_tab {
             InspectorTab::PianoRoll => self.render_piano_roll_tab(selected_track, cx),
-            InspectorTab::MacroRackAndDevices => {
-                self.render_macro_rack_tab(selected_track, theme, cx)
-            }
-            InspectorTab::Mixer => self.render_mixer_tab(theme, cx),
+            InspectorTab::MacroRackAndDevices => self.render_macro_rack_tab(selected_track, cx),
+            InspectorTab::Mixer => self.render_mixer_tab(selected_track, cx),
         };
 
         div()
@@ -1196,7 +1251,7 @@ impl IsorWorkspace {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p(px(10.0))
+                    .p(px(4.0))
                     .overflow_hidden()
                     .child(tab_body),
             )
@@ -1229,192 +1284,37 @@ impl IsorWorkspace {
     fn render_macro_rack_tab(
         &self,
         selected_track: Option<&Arc<TrackSnapshot>>,
-        theme: &StudioTheme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let rack_title = match selected_track.and_then(|t| t.rack_file.as_ref()) {
-            Some(rack) => format!("8-Knob Smart Macro Rack — {rack}"),
-            None => "8-Knob Smart Macro Rack — Default Core Chain".to_owned(),
-        };
-
-        let knobs: Vec<_> = DEFAULT_MACRO_LABELS
-            .into_iter()
-            .enumerate()
-            .map(|(slot_idx, label)| {
-                let current = self.macro_values[slot_idx].get();
-                RotaryKnob::new(
-                    SharedString::from(format!("macro-knob-{slot_idx}")),
-                    label,
-                    current,
-                )
-                .default_value(0.5)
-                .on_change(cx.listener(
-                    move |ws, next_val: &NormalizedValue, _, cx| {
-                        ws.macro_values[slot_idx] = *next_val;
-                        cx.notify();
-                    },
-                ))
-            })
-            .collect();
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(rack_title)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(16.0))
-                    .children(knobs),
-            )
+        MacroRackView::new("workspace-macro-rack", selected_track.cloned())
+            .on_command(cx.listener(|ws, cmd: &ProjectCommand, _, cx| {
+                ws.dispatch_project_command(cmd.clone(), cx);
+            }))
             .into_any_element()
     }
 
-    fn render_mixer_tab(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let strips: Vec<_> = self
-            .snapshot
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(idx, track)| {
-                let track_id_gain = track.id.clone();
-                let track_id_pan = track.id.clone();
-                let pan_norm = RotaryKnob::pan_to_normalized(track.pan).get();
-                div()
-                    .w(px(76.0))
-                    .h_full()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.panel_secondary)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(track.name.to_string())),
-                    )
-                    .child(
-                        RotaryKnob::new(
-                            SharedString::from(format!("mixer-pan-{}", track.id)),
-                            "Pan",
-                            pan_norm,
-                        )
-                        .diameter(px(26.0))
-                        .bipolar(true)
-                        .default_value(0.5)
-                        .on_change(cx.listener(
-                            move |ws, norm_val: &NormalizedValue, _, cx| {
-                                let pan = RotaryKnob::normalized_to_pan(*norm_val);
-                                ws.dispatch_project_command(
-                                    ProjectCommand::SetTrackPan {
-                                        track_id: track_id_pan.clone(),
-                                        pan,
-                                    },
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                Fader::from_db(
-                                    SharedString::from(format!("mixer-fader-{}", track.id)),
-                                    track.gain_db,
-                                )
-                                .length(px(86.0))
-                                .on_change(cx.listener(
-                                    move |ws, evt: &FaderChangeEvent, _, cx| {
-                                        ws.dispatch_project_command(
-                                            ProjectCommand::SetTrackGainDb {
-                                                track_id: track_id_gain.clone(),
-                                                gain_db: evt.gain_db,
-                                            },
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .child(
-                                PeakMeter::from_telemetry(
-                                    SharedString::from(format!("mixer-meter-{}", track.id)),
-                                    Arc::clone(&self.telemetry),
-                                    idx,
-                                )
-                                .w(px(8.0))
-                                .h(px(86.0)),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let master_gain = self.snapshot.master.gain_db;
-        let master_ceiling = self.snapshot.master.limiter_ceiling_dbtp;
-
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .overflow_hidden()
-            .children(strips)
-            .child(
-                div()
-                    .w(px(92.0))
-                    .h_full()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.surface_elevated)
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.accent_primary)
-                            .child("Master"),
-                    )
-                    .child(
-                        Fader::from_db("mixer-master-fader", master_gain)
-                            .length(px(96.0))
-                            .on_change(cx.listener(|ws, evt: &FaderChangeEvent, _, cx| {
-                                ws.dispatch_project_command(
-                                    ProjectCommand::SetMasterGainDb(evt.gain_db),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(format!("Ceil {master_ceiling:.1} dBTP"))),
-                    ),
-            )
-            .into_any_element()
+    fn render_mixer_tab(
+        &self,
+        selected_track: Option<&Arc<TrackSnapshot>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        MixerConsoleView::new(
+            "workspace-mixer-console",
+            self.snapshot.clone(),
+            Arc::clone(&self.telemetry),
+        )
+        .selected_track_id(selected_track.map(|t| t.id.clone()))
+        .wake_frames(Arc::clone(&self.mixer_wake_frames))
+        .paint_probe(Arc::clone(&self.mixer_meter_probe))
+        .on_command(cx.listener(|ws, cmd: &ProjectCommand, _, cx| {
+            ws.dispatch_project_command(cmd.clone(), cx);
+        }))
+        .on_select_track(cx.listener(|ws, tid: &TrackId, window, cx| {
+            if ws.select_track_with_flush(Some(tid.clone()), cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
+        }))
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)]
