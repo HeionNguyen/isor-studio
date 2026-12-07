@@ -5,6 +5,12 @@ actions!(
     [
         /// Toggles transport playback (`Space`, suppressed when `ChatInput` is focused).
         TogglePlay,
+        /// Seeks transport playhead back to `1.1.000` / `SamplePos::ZERO` (`Home` / `Enter` outside `ChatInput`).
+        ReturnToStart,
+        /// Toggles or initializes the arrangement `LoopRange` (`L` when `!ChatInput && !ComputerKeyboard`).
+        ToggleLoop,
+        /// Arms or disarms Mac `Cmd+K` musical typing (`Cmd+K`).
+        ToggleComputerKeyboard,
         /// Reverts the last committed session revision (`Cmd+Z`).
         Undo,
         /// Re-applies the last undone session revision (`Cmd+Shift+Z`).
@@ -35,6 +41,9 @@ pub const KEY_CONTEXT_PENDING_PREVIEW: &str = "HasPendingPreview";
 /// Key context tag attached to the Zone 4 Studio Crew chat input field.
 pub const KEY_CONTEXT_CHAT_INPUT: &str = "ChatInput";
 
+/// Key context flag added when `Cmd+K` Mac musical typing is armed.
+pub const KEY_CONTEXT_COMPUTER_KEYBOARD: &str = "ComputerKeyboard";
+
 struct WorkspaceKeybindingsInstalled;
 
 impl Global for WorkspaceKeybindingsInstalled {}
@@ -47,6 +56,14 @@ pub fn register_workspace_keybindings(cx: &mut App) {
     cx.set_global(WorkspaceKeybindingsInstalled);
     cx.bind_keys([
         KeyBinding::new("space", TogglePlay, Some("IsorWorkspace && !ChatInput")),
+        KeyBinding::new("home", ReturnToStart, Some("IsorWorkspace && !ChatInput")),
+        KeyBinding::new("enter", ReturnToStart, Some("IsorWorkspace && !ChatInput")),
+        KeyBinding::new(
+            "l",
+            ToggleLoop,
+            Some("IsorWorkspace && !ChatInput && !ComputerKeyboard"),
+        ),
+        KeyBinding::new("cmd-k", ToggleComputerKeyboard, Some("IsorWorkspace")),
         KeyBinding::new("cmd-z", Undo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-z", Redo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-e", ToggleBottomDrawer, Some("IsorWorkspace")),

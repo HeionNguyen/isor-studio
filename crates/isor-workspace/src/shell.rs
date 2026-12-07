@@ -3,40 +3,54 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseDownEvent, SharedString, Subscription, Task, Window, div, px,
+    KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Task, Window, div, px,
 };
-use isor_core::{ClipId, SamplePos, Scale, TrackId};
+use isor_core::{ClipId, SamplePos, Scale, TempoMap, TrackId};
 use isor_protocol::{
-    AbSlot, BackendEvent, CrewChatRequest, CrewRole, LoopRange, ProjectCommand,
-    RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot,
-    async_channel,
+    AbSlot, BackendEvent, CrewChatRequest, CrewRole, LiveMidiMessage, LiveMidiSource, LoopRange,
+    ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind,
+    TrackSnapshot, async_channel,
 };
-use isor_timeline_ui::{ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, SongBlockRuler};
+use isor_timeline_ui::{
+    ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, PlayheadPaintProbe, SongBlockRuler,
+    build_transport_tempo_map, format_dual_playhead_clock, toggle_or_init_loop_range,
+};
 use isor_ui_kit::{
     Fader, FaderChangeEvent, NormalizedValue, PeakMeter, RotaryKnob, StudioButton,
     StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
 };
 
 use crate::actions::{
-    AcceptPreviewAction, BlurChat, FocusChat, KEY_CONTEXT_CHAT_INPUT, KEY_CONTEXT_PENDING_PREVIEW,
-    KEY_CONTEXT_WORKSPACE, Redo, RevertPreviewAction, ToggleAbPreview, ToggleBottomDrawer,
-    ToggleCrewDock, TogglePlay, Undo, register_workspace_keybindings,
+    AcceptPreviewAction, BlurChat, FocusChat, KEY_CONTEXT_CHAT_INPUT,
+    KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_PENDING_PREVIEW, KEY_CONTEXT_WORKSPACE, Redo,
+    ReturnToStart, RevertPreviewAction, ToggleAbPreview, ToggleBottomDrawer,
+    ToggleComputerKeyboard, ToggleCrewDock, ToggleLoop, TogglePlay, Undo,
+    register_workspace_keybindings,
 };
 use crate::backend_bridge::{
     BackendDispatchJob, DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend,
 };
+use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
 use crate::state::{
-    ChatEntry, DEFAULT_MACRO_LABELS, InspectorTab, TOP_BAR_HEIGHT_PX, TRACK_HEADER_WIDTH_PX,
-    WorkspaceLayoutConfig, compute_timeline_bar_span, crew_role_tag, format_playhead_clocks,
-    parse_crew_chat_request, scale_mode_label,
+    ChatEntry, DEFAULT_MACRO_LABELS, InspectorTab, TRACK_HEADER_WIDTH_PX, WorkspaceLayoutConfig,
+    compute_timeline_bar_span, crew_role_tag, format_playhead_clocks, parse_crew_chat_request,
+};
+use crate::transport_bar::{
+    DEFAULT_MIDI_WAKE_FRAMES, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
+    cycle_scale_root, cycle_time_signature, render_zone1_transport_bar, step_transport_bpm,
 };
 
 /// Single-Window 4-Zone Linear GPUI Shell for `isor-studio`.
 pub struct IsorWorkspace {
-    telemetry: Arc<dyn RealtimeTelemetryReader>,
+    pub(crate) telemetry: Arc<dyn RealtimeTelemetryReader>,
     dispatch_tx: async_channel::Sender<BackendDispatchJob>,
-    snapshot: SessionViewSnapshot,
-    layout: WorkspaceLayoutConfig,
+    pub(crate) snapshot: SessionViewSnapshot,
+    tempo_map: Arc<TempoMap>,
+    pub(crate) layout: WorkspaceLayoutConfig,
+    pub(crate) computer_midi: ComputerMidiController,
+    zone1_paint_state: Arc<Zone1TelemetryPaintState>,
+    timeline_playhead_probe: Arc<PlayheadPaintProbe>,
+    render_count: usize,
     selected_track_id: Option<TrackId>,
     selected_clip_id: Option<ClipId>,
     piano_roll: Entity<PianoRollState>,
@@ -135,13 +149,23 @@ impl IsorWorkspace {
 
         let workspace_focus = cx.focus_handle();
         let chat_input_focus = cx.focus_handle();
-        let on_chat_focus = cx.on_focus(&chat_input_focus, window, |_, _, cx| {
+        let on_chat_focus = cx.on_focus(&chat_input_focus, window, |ws, window, cx| {
+            if ws.flush_computer_midi_notes(cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
             cx.notify();
         });
         let on_chat_blur = cx.on_blur(&chat_input_focus, window, |_, _, cx| {
             cx.notify();
         });
         workspace_focus.focus(window);
+
+        let tempo_map = Arc::new(build_transport_tempo_map(
+            initial_snapshot.transport.bpm,
+            initial_snapshot.transport.time_signature,
+            initial_snapshot.transport.ppq,
+            telemetry.sample_rate(),
+        ));
 
         let selected_track_id = initial_snapshot.tracks.first().map(|t| t.id.clone());
         let initial_track_ref = selected_track_id
@@ -162,7 +186,12 @@ impl IsorWorkspace {
             telemetry,
             dispatch_tx,
             snapshot: initial_snapshot,
+            tempo_map,
             layout: WorkspaceLayoutConfig::default(),
+            computer_midi: ComputerMidiController::new(),
+            zone1_paint_state: Arc::new(Zone1TelemetryPaintState::new()),
+            timeline_playhead_probe: Arc::new(PlayheadPaintProbe::new()),
+            render_count: 0,
             selected_track_id,
             selected_clip_id,
             piano_roll,
@@ -224,8 +253,13 @@ impl IsorWorkspace {
         self.selected_track_id.as_ref()
     }
 
-    pub fn select_track(&mut self, track_id: Option<TrackId>, cx: &mut Context<Self>) {
+    fn select_track_with_flush(
+        &mut self,
+        track_id: Option<TrackId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.selected_track_id != track_id {
+            let flushed = self.flush_computer_midi_notes(cx);
             self.selected_track_id = track_id;
             let active_track = self
                 .selected_track_id
@@ -238,7 +272,14 @@ impl IsorWorkspace {
             });
             self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
             cx.notify();
+            flushed
+        } else {
+            false
         }
+    }
+
+    pub fn select_track(&mut self, track_id: Option<TrackId>, cx: &mut Context<Self>) {
+        let _ = self.select_track_with_flush(track_id, cx);
     }
 
     #[must_use]
@@ -251,14 +292,18 @@ impl IsorWorkspace {
         &self.piano_roll
     }
 
-    /// Selects `(track_id, clip_id)` and optionally opens Zone 3 Tab 1 (`PianoRoll`).
-    pub fn select_clip(
+    fn select_clip_with_flush(
         &mut self,
         track_id: TrackId,
         clip_id: ClipId,
         open_piano_roll: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let flushed = if self.selected_track_id.as_ref() == Some(&track_id) {
+            false
+        } else {
+            self.flush_computer_midi_notes(cx)
+        };
         self.selected_track_id = Some(track_id.clone());
         self.selected_clip_id = Some(clip_id.clone());
         let active_track = self
@@ -276,6 +321,18 @@ impl IsorWorkspace {
             self.layout.active_inspector_tab = InspectorTab::PianoRoll;
         }
         cx.notify();
+        flushed
+    }
+
+    /// Selects `(track_id, clip_id)` and optionally opens Zone 3 Tab 1 (`PianoRoll`).
+    pub fn select_clip(
+        &mut self,
+        track_id: TrackId,
+        clip_id: ClipId,
+        open_piano_roll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.select_clip_with_flush(track_id, clip_id, open_piano_roll, cx);
     }
 
     #[must_use]
@@ -320,6 +377,9 @@ impl IsorWorkspace {
 
     /// Ensures Zone 4 Crew Dock is open and moves keyboard focus into the chat prompt input.
     pub fn focus_chat_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
         if !self.layout.crew_dock_open {
             self.layout.crew_dock_open = true;
         }
@@ -331,6 +391,58 @@ impl IsorWorkspace {
     pub fn focus_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_focus.focus(window);
         cx.notify();
+    }
+
+    /// Monotonic count of [`Render::render`] invocations on [`IsorWorkspace`].
+    #[must_use]
+    pub const fn render_count(&self) -> usize {
+        self.render_count
+    }
+
+    /// Whether `Cmd+K` Mac musical typing is currently armed.
+    #[must_use]
+    pub const fn is_computer_keyboard_armed(&self) -> bool {
+        self.computer_midi.is_armed()
+    }
+
+    /// Current base MIDI pitch for `Cmd+K` musical typing (`60 = C4`).
+    #[must_use]
+    pub const fn computer_keyboard_base_midi(&self) -> u8 {
+        self.computer_midi.base_midi()
+    }
+
+    /// Current Note-On velocity (`1..=127`) for `Cmd+K` musical typing.
+    #[must_use]
+    pub const fn computer_keyboard_velocity(&self) -> u8 {
+        self.computer_midi.velocity()
+    }
+
+    /// Lock-free atomic state recording the latest Zone 1 custom `Element::paint` telemetry reads.
+    #[must_use]
+    pub fn telemetry_paint_state(&self) -> &Arc<Zone1TelemetryPaintState> {
+        &self.zone1_paint_state
+    }
+
+    /// Lock-free atomic probe recording Zone 2 `TimelinePlayheadOverlay` paint passes.
+    #[must_use]
+    pub fn timeline_playhead_probe(&self) -> &Arc<PlayheadPaintProbe> {
+        &self.timeline_playhead_probe
+    }
+
+    /// Returns the cached [`TempoMap`] synchronized with `self.snapshot.transport`.
+    #[must_use]
+    pub fn current_tempo_map(&self) -> Arc<TempoMap> {
+        Arc::clone(&self.tempo_map)
+    }
+
+    /// Formats `(Bar.Beat.Tick, mm:ss.ms)` from lock-free telemetry and the active [`TempoMap`].
+    #[must_use]
+    pub fn formatted_dual_playhead_clock(&self) -> (String, String) {
+        format_dual_playhead_clock(
+            self.telemetry.playhead_samples(),
+            self.telemetry.sample_rate(),
+            &self.tempo_map,
+        )
     }
 
     /// Formats the current `Bar.Beat.Tick` transport display from lock-free telemetry.
@@ -401,6 +513,17 @@ impl IsorWorkspace {
                     st.sync_with_track(active_track);
                 });
                 self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
+                if (next.transport.bpm - self.snapshot.transport.bpm).abs() > f64::EPSILON
+                    || next.transport.time_signature != self.snapshot.transport.time_signature
+                    || next.transport.ppq != self.snapshot.transport.ppq
+                {
+                    self.tempo_map = Arc::new(build_transport_tempo_map(
+                        next.transport.bpm,
+                        next.transport.time_signature,
+                        next.transport.ppq,
+                        self.telemetry.sample_rate(),
+                    ));
+                }
                 self.snapshot = next;
             }
             BackendEvent::TurnStarted { turn_id, role } => {
@@ -427,11 +550,94 @@ impl IsorWorkspace {
         cx.notify();
     }
 
-    // --- GPUI Action Listeners ---
+    // --- Transport, Computer MIDI & GPUI Action Listeners ---
 
-    fn toggle_play_command(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_play_command(&mut self, cx: &mut Context<Self>) {
         let next_playing = !self.snapshot.transport.is_playing;
         self.dispatch_project_command(ProjectCommand::SetPlaying(next_playing), cx);
+    }
+
+    pub(crate) fn return_to_start_command(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_project_command(ProjectCommand::Seek(SamplePos::ZERO), cx);
+    }
+
+    pub(crate) fn toggle_loop_command(&mut self, cx: &mut Context<Self>) {
+        let next_loop =
+            toggle_or_init_loop_range(self.snapshot.transport.loop_range, &self.snapshot.sections);
+        self.dispatch_project_command(ProjectCommand::SetLoopRange(next_loop), cx);
+    }
+
+    /// Clamps `raw_bpm` strictly into `1.0..=999.0` and dispatches [`ProjectCommand::SetBpm`].
+    pub fn set_bpm_clamped(&mut self, raw_bpm: f64, cx: &mut Context<Self>) {
+        let clamped = clamp_transport_bpm(raw_bpm);
+        self.dispatch_project_command(ProjectCommand::SetBpm(clamped), cx);
+    }
+
+    pub(crate) fn step_bpm_command(&mut self, delta_bpm: f64, cx: &mut Context<Self>) {
+        let next_bpm = step_transport_bpm(self.snapshot.transport.bpm, delta_bpm);
+        self.dispatch_project_command(ProjectCommand::SetBpm(next_bpm), cx);
+    }
+
+    pub(crate) fn cycle_time_signature_command(&mut self, cx: &mut Context<Self>) {
+        let next_ts = cycle_time_signature(self.snapshot.transport.time_signature);
+        self.dispatch_project_command(ProjectCommand::SetTimeSignature(next_ts), cx);
+    }
+
+    pub(crate) fn cycle_scale_root_command(&mut self, cx: &mut Context<Self>) {
+        let scale = self.snapshot.transport.scale;
+        let next = Scale::new(cycle_scale_root(scale.root), scale.mode, scale.scale_lock);
+        self.dispatch_project_command(ProjectCommand::SetScale(next), cx);
+    }
+
+    pub(crate) fn cycle_scale_mode_command(&mut self, cx: &mut Context<Self>) {
+        let scale = self.snapshot.transport.scale;
+        let next = Scale::new(scale.root, cycle_scale_mode(scale.mode), scale.scale_lock);
+        self.dispatch_project_command(ProjectCommand::SetScale(next), cx);
+    }
+
+    pub(crate) fn toggle_scale_lock_command(&mut self, cx: &mut Context<Self>) {
+        let scale = self.snapshot.transport.scale;
+        let next = Scale::new(scale.root, scale.mode, !scale.scale_lock);
+        self.dispatch_project_command(ProjectCommand::SetScale(next), cx);
+    }
+
+    pub(crate) fn dispatch_live_midi(&mut self, message: LiveMidiMessage, cx: &mut Context<Self>) {
+        self.zone1_paint_state
+            .kick_midi_wake(DEFAULT_MIDI_WAKE_FRAMES);
+        let target_track_id = self
+            .selected_track_id
+            .as_ref()
+            .filter(|tid| self.snapshot.tracks.iter().any(|t| &t.id == *tid))
+            .cloned();
+        self.dispatch_project_command(
+            ProjectCommand::SendLiveMidi {
+                target_track_id,
+                message,
+                source: LiveMidiSource::ComputerKeyboard,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn flush_computer_midi_notes(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(all_off) = self.computer_midi.release_all_held_notes() {
+            self.dispatch_live_midi(all_off, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn toggle_computer_keyboard_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(all_off) = self.computer_midi.toggle_armed() {
+            self.dispatch_live_midi(all_off, cx);
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+        cx.notify();
     }
 
     fn on_toggle_play_action(
@@ -446,14 +652,47 @@ impl IsorWorkspace {
         self.toggle_play_command(cx);
     }
 
-    fn on_undo_action(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot.can_undo {
+    fn on_return_to_start_action(
+        &mut self,
+        _: &ReturnToStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_input_focus.is_focused(window) {
+            return;
+        }
+        self.return_to_start_command(cx);
+    }
+
+    fn on_toggle_loop_action(
+        &mut self,
+        _: &ToggleLoop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_input_focus.is_focused(window) || self.computer_midi.is_armed() {
+            return;
+        }
+        self.toggle_loop_command(cx);
+    }
+
+    fn on_toggle_computer_keyboard_action(
+        &mut self,
+        _: &ToggleComputerKeyboard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_computer_keyboard_command(window, cx);
+    }
+
+    pub(crate) fn on_undo_action(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.can_undo && !self.snapshot.has_pending_preview {
             self.dispatch_project_command(ProjectCommand::Undo, cx);
         }
     }
 
-    fn on_redo_action(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot.can_redo {
+    pub(crate) fn on_redo_action(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.can_redo && !self.snapshot.has_pending_preview {
             self.dispatch_project_command(ProjectCommand::Redo, cx);
         }
     }
@@ -468,7 +707,7 @@ impl IsorWorkspace {
         cx.notify();
     }
 
-    fn on_toggle_crew_dock_action(
+    pub(crate) fn on_toggle_crew_dock_action(
         &mut self,
         _: &ToggleCrewDock,
         window: &mut Window,
@@ -476,6 +715,9 @@ impl IsorWorkspace {
     ) {
         self.layout.crew_dock_open = !self.layout.crew_dock_open;
         if self.layout.crew_dock_open {
+            if self.flush_computer_midi_notes(cx) {
+                self.zone1_paint_state.schedule_next_frame_wake(window);
+            }
             self.chat_input_focus.focus(window);
         } else {
             self.workspace_focus.focus(window);
@@ -566,250 +808,53 @@ impl IsorWorkspace {
         }
     }
 
+    fn on_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_input_focus.is_focused(window) {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        let has_cmd_mods = mods.platform || mods.control || mods.alt;
+        match self.computer_midi.handle_key_down(
+            event.keystroke.key.as_str(),
+            event.is_held,
+            has_cmd_mods,
+        ) {
+            ComputerMidiKeyOutcome::Unhandled | ComputerMidiKeyOutcome::ConsumedNoMidi => {}
+            ComputerMidiKeyOutcome::StateChanged { midi } => {
+                if let Some(msg) = midi {
+                    self.dispatch_live_midi(msg, cx);
+                    self.zone1_paint_state.schedule_next_frame_wake(window);
+                }
+                cx.notify();
+            }
+            ComputerMidiKeyOutcome::EmitMidi(msg) => {
+                self.dispatch_live_midi(msg, cx);
+                self.zone1_paint_state.schedule_next_frame_wake(window);
+            }
+        }
+    }
+
+    fn on_workspace_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(msg) = self.computer_midi.handle_key_up(event.keystroke.key.as_str()) {
+            self.dispatch_live_midi(msg, cx);
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+    }
+
     // --- Zone Renderers ---
 
-    #[allow(clippy::too_many_lines)]
     fn render_zone1_top_bar(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
-        let transport = &self.snapshot.transport;
-        let (_, bbt_clock, wall_clock) = format_playhead_clocks(
-            self.telemetry.playhead_samples(),
-            self.telemetry.sample_rate(),
-            transport.bpm,
-            transport.time_signature,
-            transport.ppq,
-        );
-        let cpu_pct = f32::from(self.telemetry.rt_cpu_load_permille()) * 0.1;
-
-        let bpm_label = if (transport.bpm.fract()).abs() < 0.005 {
-            format!("{:.0} BPM", transport.bpm)
-        } else {
-            format!("{:.2} BPM", transport.bpm)
-        };
-        let ts_label = format!("{}", transport.time_signature);
-        let scale = transport.scale;
-        let key_label = format!(
-            "Key: {} {}{}",
-            scale.root,
-            scale_mode_label(scale.mode),
-            if scale.scale_lock { " [Lock]" } else { "" }
-        );
-
-        let loop_label = match transport.loop_range {
-            Some(lr) if lr.enabled => format!("Loop {}..{}", lr.start_bar, lr.end_bar),
-            Some(lr) => format!("Loop {}..{} (Off)", lr.start_bar, lr.end_bar),
-            None => "Loop Off".to_owned(),
-        };
-        let loop_active = transport.loop_range.is_some_and(|lr| lr.enabled);
-
-        let ab_label = match (
-            self.snapshot.has_pending_preview,
-            self.snapshot.active_ab_slot,
-        ) {
-            (false, _) => "A (Main)",
-            (true, AbSlot::OriginalA) => "A: Original",
-            (true, AbSlot::PreviewB) => "B: Preview *",
-        };
-
-        div()
-            .id("zone-1-top-bar")
-            .debug_selector(|| "zone-1-top-bar".to_owned())
-            .h(px(TOP_BAR_HEIGHT_PX))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(12.0))
-            .bg(theme.surface_chrome)
-            .border_b_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        StudioButton::new(
-                            "transport-play-btn",
-                            if transport.is_playing { "Stop" } else { "Play" },
-                        )
-                        .variant(StudioButtonVariant::Play)
-                        .active(transport.is_playing)
-                        .debug_selector("transport-play-toggle")
-                        .on_click(cx.listener(
-                            |ws, _: &ClickEvent, _, cx| {
-                                ws.toggle_play_command(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        StudioButton::new("transport-rewind-btn", "|<")
-                            .size(StudioButtonSize::Compact)
-                            .variant(StudioButtonVariant::Ghost)
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.dispatch_project_command(
-                                    ProjectCommand::Seek(SamplePos::ZERO),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        StudioButton::new("transport-loop-btn", loop_label)
-                            .size(StudioButtonSize::Compact)
-                            .active(loop_active)
-                            .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                                if let Some(mut lr) = ws.snapshot.transport.loop_range {
-                                    lr.enabled = !lr.enabled;
-                                    ws.dispatch_project_command(
-                                        ProjectCommand::SetLoopRange(Some(lr)),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_input)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.accent_primary)
-                                    .child(SharedString::from(bbt_clock)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(wall_clock)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_input)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(bpm_label)),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface_input)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(ts_label)),
-                    )
-                    .child(
-                        StudioButton::new("top-scale-lock-btn", key_label)
-                            .size(StudioButtonSize::Compact)
-                            .active(scale.scale_lock)
-                            .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                                let flipped = Scale::new(scale.root, scale.mode, !scale.scale_lock);
-                                ws.dispatch_project_command(ProjectCommand::SetScale(flipped), cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(SharedString::from(format!(
-                                "{} (r{})",
-                                transport.title, self.snapshot.revision_id
-                            ))),
-                    )
-                    .child(
-                        StudioButton::new("top-undo-btn", "Undo")
-                            .size(StudioButtonSize::Compact)
-                            .disabled(!self.snapshot.can_undo)
-                            .debug_selector("top-undo-btn")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
-                                ws.on_undo_action(&Undo, window, cx);
-                            })),
-                    )
-                    .child(
-                        StudioButton::new("top-redo-btn", "Redo")
-                            .size(StudioButtonSize::Compact)
-                            .disabled(!self.snapshot.can_redo)
-                            .debug_selector("top-redo-btn")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
-                                ws.on_redo_action(&Redo, window, cx);
-                            })),
-                    )
-                    .child(
-                        StudioButton::new("top-ab-indicator", ab_label)
-                            .size(StudioButtonSize::Compact)
-                            .variant(StudioButtonVariant::PreviewB)
-                            .active(
-                                self.snapshot.has_pending_preview
-                                    && self.snapshot.active_ab_slot == AbSlot::PreviewB,
-                            )
-                            .disabled(!self.snapshot.has_pending_preview)
-                            .debug_selector("top-ab-indicator")
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.dispatch_project_command(ProjectCommand::ToggleAbSlot, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(format!("{cpu_pct:.1}% RT"))),
-                    )
-                    .child(
-                        StudioButton::new("top-drawer-toggle", "Inspector")
-                            .size(StudioButtonSize::Compact)
-                            .variant(StudioButtonVariant::Ghost)
-                            .active(self.layout.bottom_drawer_open)
-                            .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                ws.layout.bottom_drawer_open = !ws.layout.bottom_drawer_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        StudioButton::new("top-crew-toggle", "Crew")
-                            .size(StudioButtonSize::Compact)
-                            .variant(StudioButtonVariant::Ghost)
-                            .active(self.layout.crew_dock_open)
-                            .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
-                                ws.on_toggle_crew_dock_action(&ToggleCrewDock, window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
+        render_zone1_transport_bar(self, theme, cx)
     }
 
     fn render_zone2_timeline(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -920,7 +965,7 @@ impl IsorWorkspace {
         let current_mute = track.mute;
         let current_solo = track.solo;
 
-        let clip_lane = MidiClipLane::new(
+        let mut clip_lane = MidiClipLane::new(
             SharedString::from(format!("timeline-lane-{}", track.id)),
             Arc::clone(track),
             self.snapshot.transport.time_signature,
@@ -929,6 +974,8 @@ impl IsorWorkspace {
             self.layout.pixels_per_bar,
         )
         .bpm(self.snapshot.transport.bpm)
+        .is_playing(self.snapshot.transport.is_playing)
+        .tempo_map(Arc::clone(&self.tempo_map))
         .track_selected(is_selected)
         .selected_clip_id(if is_selected {
             self.selected_clip_id.clone()
@@ -936,12 +983,19 @@ impl IsorWorkspace {
             None
         })
         .telemetry(Arc::clone(&self.telemetry))
-        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), _, cx| {
-            ws.select_clip(tid.clone(), cid.clone(), true, cx);
+        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), window, cx| {
+            if ws.select_clip_with_flush(tid.clone(), cid.clone(), true, cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
         }))
-        .on_select_track(cx.listener(|ws, tid: &TrackId, _, cx| {
-            ws.select_track(Some(tid.clone()), cx);
+        .on_select_track(cx.listener(|ws, tid: &TrackId, window, cx| {
+            if ws.select_track_with_flush(Some(tid.clone()), cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
         }));
+        if idx == 0 {
+            clip_lane = clip_lane.playhead_probe(Arc::clone(&self.timeline_playhead_probe));
+        }
 
         div()
             .id(SharedString::from(format!("track-row-{}", track.id)))
@@ -967,8 +1021,10 @@ impl IsorWorkspace {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                        ws.select_track(Some(track_id_select.clone()), cx);
+                    .on_click(cx.listener(move |ws, _: &ClickEvent, window, cx| {
+                        if ws.select_track_with_flush(Some(track_id_select.clone()), cx) {
+                            ws.zone1_paint_state.schedule_next_frame_wake(window);
+                        }
                     }))
                     .child(
                         div()
@@ -1562,6 +1618,9 @@ impl IsorWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|ws, _: &MouseDownEvent, window, cx| {
+                                if ws.flush_computer_midi_notes(cx) {
+                                    ws.zone1_paint_state.schedule_next_frame_wake(window);
+                                }
                                 ws.chat_input_focus.focus(window);
                                 cx.notify();
                             }),
@@ -1711,6 +1770,8 @@ impl Focusable for IsorWorkspace {
 
 impl Render for IsorWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count = self.render_count.saturating_add(1);
+
         let theme = StudioTheme::global_or_default(cx);
         let chat_focused = self.chat_input_focus.is_focused(window);
         let mut root_context = String::from(KEY_CONTEXT_WORKSPACE);
@@ -1721,6 +1782,9 @@ impl Render for IsorWorkspace {
         if chat_focused {
             root_context.push(' ');
             root_context.push_str(KEY_CONTEXT_CHAT_INPUT);
+        } else if self.computer_midi.is_armed() {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_COMPUTER_KEYBOARD);
         }
 
         let top_bar = self.render_zone1_top_bar(&theme, cx);
@@ -1768,6 +1832,9 @@ impl Render for IsorWorkspace {
             .key_context(root_context.as_str())
             .track_focus(&self.workspace_focus)
             .on_action(cx.listener(Self::on_toggle_play_action))
+            .on_action(cx.listener(Self::on_return_to_start_action))
+            .on_action(cx.listener(Self::on_toggle_loop_action))
+            .on_action(cx.listener(Self::on_toggle_computer_keyboard_action))
             .on_action(cx.listener(Self::on_undo_action))
             .on_action(cx.listener(Self::on_redo_action))
             .on_action(cx.listener(Self::on_toggle_bottom_drawer_action))
@@ -1777,6 +1844,8 @@ impl Render for IsorWorkspace {
             .on_action(cx.listener(Self::on_toggle_ab_action))
             .on_action(cx.listener(Self::on_accept_preview_action))
             .on_action(cx.listener(Self::on_revert_preview_action))
+            .on_key_down(cx.listener(Self::on_workspace_key_down))
+            .on_key_up(cx.listener(Self::on_workspace_key_up))
             .flex()
             .flex_col()
             .overflow_hidden()

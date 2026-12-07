@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod format;
+pub mod midi;
 pub mod mock;
 pub mod score;
 pub mod snapshot;
@@ -24,6 +25,10 @@ pub use format::{
     SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto, TrackTomlDto,
     round_bpm, round_db_f32, round_norm_f32, round_norm_f64, validate_relative_isor_path,
 };
+pub use midi::{
+    LiveMidiMessage, LiveMidiRecord, LiveMidiSource, MAX_PITCH_BEND, MIN_PITCH_BEND, MidiChannel,
+    RtMidiEvent,
+};
 pub use mock::{MOCK_MAX_TRACK_METERS, MockStudioBackend, MockTelemetry};
 pub use score::{
     CompiledMidiClip, CompiledMidiNote, DEFAULT_MIDI_VELOCITY, GridResolution, HumanizeSpec,
@@ -35,7 +40,10 @@ pub use snapshot::{
     AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
     SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
 };
-pub use telemetry::{RealtimeTelemetryReader, StereoPeakRms};
+pub use telemetry::{
+    AtomicTelemetryBank, EngineBridge, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS,
+    MasterTelemetryMeterView, RealtimeTelemetryReader, StereoPeakRms,
+};
 
 /// Asynchronous boundary trait through which GPUI dispatches commands and subscribes to Backend state.
 pub trait StudioBackendHandle: Clone + Send + Sync + 'static {

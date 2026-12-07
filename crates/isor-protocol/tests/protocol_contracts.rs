@@ -804,3 +804,421 @@ fn slice02_midi_clip_note_editing_scale_lock_and_structural_sharing() -> Result<
 
     Ok(())
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MidiTomlEnvelope {
+    channel: isor_protocol::MidiChannel,
+    source: isor_protocol::LiveMidiSource,
+    message: isor_protocol::LiveMidiMessage,
+}
+
+struct LegacyMinimalTelemetry;
+
+impl isor_protocol::RealtimeTelemetryReader for LegacyMinimalTelemetry {
+    fn playhead_samples(&self) -> u64 {
+        1_024
+    }
+
+    fn sample_rate(&self) -> u32 {
+        44_100
+    }
+
+    fn read_track_meters(&self, out: &mut [StereoPeakRms]) {
+        out.fill(StereoPeakRms::SILENCE);
+    }
+
+    fn rt_cpu_load_permille(&self) -> u16 {
+        80
+    }
+}
+
+#[test]
+fn slice03_midi_validation_serde_and_midi1_wire_codec() -> Result<(), Box<dyn std::error::Error>> {
+    use isor_core::Pitch;
+    use isor_protocol::{
+        LiveMidiMessage, LiveMidiSource, MAX_PITCH_BEND, MIN_PITCH_BEND, MidiChannel, RtMidiEvent,
+    };
+
+    assert!(!std::mem::needs_drop::<RtMidiEvent>());
+    assert_eq!(MidiChannel::default(), MidiChannel::CH1);
+    assert_eq!(MidiChannel::CH1.as_u8(), 0);
+    assert_eq!(LiveMidiSource::default(), LiveMidiSource::ComputerKeyboard);
+
+    for raw_ch in 0..=15_u8 {
+        let ch = MidiChannel::new(raw_ch)?;
+        assert_eq!(ch.as_u8(), raw_ch);
+    }
+    assert!(MidiChannel::new(16).is_err());
+    assert!(MidiChannel::new(255).is_err());
+
+    let ch3 = MidiChannel::new(2)?;
+    let c4 = Pitch::MIDDLE_C;
+    assert!(LiveMidiMessage::note_on(ch3, c4, 0).is_err());
+    assert!(LiveMidiMessage::note_on(ch3, c4, 128).is_err());
+    assert!(LiveMidiMessage::note_off(ch3, c4, 128).is_err());
+    assert!(LiveMidiMessage::control_change(ch3, 128, 64).is_err());
+    assert!(LiveMidiMessage::control_change(ch3, 64, 128).is_err());
+    assert!(LiveMidiMessage::pitch_bend(ch3, MIN_PITCH_BEND - 1).is_err());
+    assert!(LiveMidiMessage::pitch_bend(ch3, MAX_PITCH_BEND + 1).is_err());
+
+    // MIDI 1.0 byte codec round-trips & normalization rules
+    let note_on = LiveMidiMessage::note_on(ch3, c4, 100)?;
+    assert_eq!(note_on.to_midi1_bytes(), [0x92, 60, 100]);
+    assert_eq!(
+        LiveMidiMessage::from_midi1_bytes(&[0x92, 60, 100]),
+        Some(note_on)
+    );
+
+    // Running-status NoteOn vel=0 normalizes to NoteOff { release_velocity: 0 }
+    let normalized_off = LiveMidiMessage::from_midi1_bytes(&[0x95, 64, 0]);
+    assert_eq!(
+        normalized_off,
+        Some(LiveMidiMessage::note_off(
+            MidiChannel::new(5)?,
+            Pitch::from_midi(64)?,
+            0
+        )?)
+    );
+
+    let note_off = LiveMidiMessage::note_off(ch3, c4, 42)?;
+    assert_eq!(note_off.to_midi1_bytes(), [0x82, 60, 42]);
+    assert_eq!(
+        LiveMidiMessage::from_midi1_bytes(&[0x82, 60, 42]),
+        Some(note_off)
+    );
+
+    let mod_wheel = LiveMidiMessage::control_change(ch3, 1, 99)?;
+    assert_eq!(mod_wheel.to_midi1_bytes(), [0xB2, 1, 99]);
+    assert_eq!(
+        LiveMidiMessage::from_midi1_bytes(&[0xB2, 1, 99]),
+        Some(mod_wheel)
+    );
+
+    // CC 120 (All Sound Off) and CC 123 (All Notes Off) map to AllNotesOff { channel: Some(ch) }
+    assert_eq!(
+        LiveMidiMessage::from_midi1_bytes(&[0xB4, 120, 0]),
+        Some(LiveMidiMessage::AllNotesOff {
+            channel: Some(MidiChannel::new(4)?),
+        })
+    );
+    assert_eq!(
+        LiveMidiMessage::from_midi1_bytes(&[0xB4, 123, 0]),
+        Some(LiveMidiMessage::AllNotesOff {
+            channel: Some(MidiChannel::new(4)?),
+        })
+    );
+    assert_eq!(
+        (LiveMidiMessage::AllNotesOff { channel: None }).to_midi1_bytes(),
+        [0xB0, 123, 0]
+    );
+    assert_eq!(
+        (LiveMidiMessage::AllNotesOff {
+            channel: Some(MidiChannel::new(7)?),
+        })
+        .to_midi1_bytes(),
+        [0xB7, 123, 0]
+    );
+
+    // 14-bit PitchBend endpoints & center
+    for bend_val in [MIN_PITCH_BEND, -1_234, 0, 2_048, MAX_PITCH_BEND] {
+        let pb = LiveMidiMessage::pitch_bend(ch3, bend_val)?;
+        let bytes = pb.to_midi1_bytes();
+        assert_eq!(LiveMidiMessage::from_midi1_bytes(&bytes), Some(pb));
+    }
+    assert_eq!(
+        LiveMidiMessage::pitch_bend(MidiChannel::CH1, 0)?.to_midi1_bytes(),
+        [0xE0, 0x00, 0x40]
+    );
+
+    // Reject truncated, corrupted data-byte MSB, and unsupported status messages
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[]), None);
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[0x90, 60]), None);
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[0x90, 0x80, 100]), None);
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[0x90, 60, 0x80]), None);
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[0xC0, 12, 0]), None);
+    assert_eq!(LiveMidiMessage::from_midi1_bytes(&[0xF0, 0x7E, 0x7F]), None);
+
+    // Serde round-trip for all 5 LiveMidiMessage variants
+    let valid_messages = [
+        note_on,
+        note_off,
+        mod_wheel,
+        LiveMidiMessage::pitch_bend(ch3, -512)?,
+        LiveMidiMessage::AllNotesOff { channel: None },
+        LiveMidiMessage::AllNotesOff { channel: Some(ch3) },
+    ];
+    for msg in valid_messages {
+        let env = MidiTomlEnvelope {
+            channel: ch3,
+            source: LiveMidiSource::HardwarePort,
+            message: msg,
+        };
+        let encoded = toml::to_string_pretty(&env)?;
+        let decoded: MidiTomlEnvelope = toml::from_str(&encoded)?;
+        assert_eq!(decoded.channel, env.channel);
+        assert_eq!(decoded.source, env.source);
+        assert_eq!(decoded.message, env.message);
+    }
+
+    // #[serde(try_from)] invariant rejections
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 16\nsource = \"computer_keyboard\"\n[message.NoteOn]\nchannel = 0\npitch = 60\nvelocity = 100"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.NoteOn]\nchannel = 0\npitch = 60\nvelocity = 0"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.NoteOn]\nchannel = 0\npitch = 60\nvelocity = 128"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.NoteOff]\nchannel = 0\npitch = 60\nrelease_velocity = 128"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.ControlChange]\nchannel = 0\ncontroller = 128\nvalue = 64"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.PitchBend]\nchannel = 0\nvalue = -8193"
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<MidiTomlEnvelope>(
+            "channel = 0\nsource = \"computer_keyboard\"\n[message.PitchBend]\nchannel = 0\nvalue = 8192"
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn slice03_atomic_telemetry_bank_master_meter_view_and_ephemeral_send_live_midi()
+-> Result<(), Box<dyn std::error::Error>> {
+    use isor_core::Pitch;
+    use isor_protocol::{
+        AtomicTelemetryBank, EngineBridge, EngineTelemetrySnapshot, LiveMidiMessage,
+        LiveMidiRecord, LiveMidiSource, MAX_TELEMETRY_TRACKS, MasterTelemetryMeterView,
+        MidiChannel, RealtimeTelemetryReader,
+    };
+
+    // Object safety check for EngineBridge
+    let _bridge_slot: Option<Arc<dyn EngineBridge>> = None;
+
+    // Default trait methods on minimal RealtimeTelemetryReader
+    let legacy = LegacyMinimalTelemetry;
+    assert_eq!(legacy.master_meter(), StereoPeakRms::SILENCE);
+    assert!(!legacy.is_rt_playing());
+    assert!(!legacy.midi_in_active());
+    assert_eq!(legacy.midi_in_event_count(), 0);
+    assert_eq!(legacy.last_midi_message(), None);
+    assert_eq!(legacy.xrun_count(), 0);
+    assert_eq!(
+        legacy.snapshot(),
+        EngineTelemetrySnapshot {
+            playhead_samples: 1_024,
+            sample_rate: 44_100,
+            is_playing: false,
+            rt_cpu_load_permille: 80,
+            master_meter: StereoPeakRms::SILENCE,
+            midi_in_active: false,
+            midi_in_event_count: 0,
+            last_midi_message: None,
+            xrun_count: 0,
+        }
+    );
+
+    // AtomicTelemetryBank lock-free operations & MasterTelemetryMeterView
+    let bank = Arc::new(AtomicTelemetryBank::new(48_000));
+    bank.set_playhead_samples(24_000);
+    bank.set_rt_playing(true);
+    bank.set_rt_cpu_load_permille(215);
+    let master_frame = StereoPeakRms {
+        peak_l: 0.91,
+        peak_r: 0.88,
+        rms_l: 0.42,
+        rms_r: 0.40,
+    };
+    bank.set_master_meter(master_frame);
+    bank.set_track_meter(
+        0,
+        StereoPeakRms {
+            peak_l: 0.5,
+            peak_r: 0.4,
+            rms_l: 0.2,
+            rms_r: 0.1,
+        },
+    );
+    bank.set_track_meter(MAX_TELEMETRY_TRACKS + 5, master_frame); // out-of-bounds is RT no-op
+    bank.increment_xrun_count();
+    bank.increment_xrun_count();
+
+    let ch1 = MidiChannel::CH1;
+    let c4_on = LiveMidiMessage::note_on(ch1, Pitch::MIDDLE_C, 96)?;
+    let g4_on = LiveMidiMessage::note_on(ch1, Pitch::from_midi(67)?, 102)?;
+    let c4_off = LiveMidiMessage::note_off(ch1, Pitch::MIDDLE_C, 0)?;
+    let g4_off = LiveMidiMessage::note_off(ch1, Pitch::from_midi(67)?, 0)?;
+
+    bank.record_midi_message(c4_on);
+    assert_eq!(bank.active_live_note_count(), 1);
+    assert!(bank.midi_in_active());
+    assert_eq!(bank.last_midi_message(), Some(c4_on));
+
+    bank.record_midi_message(g4_on);
+    assert_eq!(bank.active_live_note_count(), 2);
+    assert!(bank.midi_in_active());
+
+    bank.record_midi_message(c4_off);
+    assert_eq!(bank.active_live_note_count(), 1);
+    assert!(bank.midi_in_active());
+
+    bank.record_midi_message(g4_off);
+    assert_eq!(bank.active_live_note_count(), 0);
+    assert!(!bank.midi_in_active());
+
+    // Saturating extra NoteOff does not underflow
+    bank.record_midi_message(g4_off);
+    assert_eq!(bank.active_live_note_count(), 0);
+    assert!(!bank.midi_in_active());
+
+    // CC / PitchBend latch activity; AllNotesOff clears active notes and activity
+    let pb = LiveMidiMessage::pitch_bend(MidiChannel::new(3)?, -2_048)?;
+    bank.record_midi_message(pb);
+    assert!(bank.midi_in_active());
+    assert_eq!(bank.last_midi_message(), Some(pb));
+
+    bank.record_midi_message(c4_on);
+    assert_eq!(bank.active_live_note_count(), 1);
+    let panic_all = LiveMidiMessage::AllNotesOff { channel: None };
+    bank.record_midi_message(panic_all);
+    assert_eq!(bank.active_live_note_count(), 0);
+    assert!(!bank.midi_in_active());
+    assert_eq!(bank.last_midi_message(), Some(panic_all));
+    assert_eq!(bank.midi_in_event_count(), 8);
+    assert_eq!(bank.xrun_count(), 2);
+
+    let master_view = MasterTelemetryMeterView(Arc::clone(&bank) as Arc<dyn RealtimeTelemetryReader>);
+    let mut empty_buf: [StereoPeakRms; 0] = [];
+    master_view.read_track_meters(&mut empty_buf);
+    let mut view_buf = [StereoPeakRms {
+        peak_l: 1.0,
+        peak_r: 1.0,
+        rms_l: 1.0,
+        rms_r: 1.0,
+    }; 3];
+    master_view.read_track_meters(&mut view_buf);
+    assert_eq!(view_buf[0], master_frame);
+    assert_eq!(view_buf[1], StereoPeakRms::SILENCE);
+    assert_eq!(view_buf[2], StereoPeakRms::SILENCE);
+    assert_eq!(master_view.snapshot(), bank.snapshot());
+
+    // MockStudioBackend: SetPlaying syncs telemetry, SendLiveMidi has ZERO revision/snapshot churn
+    let backend = MockStudioBackend::default();
+    let rx = backend.subscribe_events();
+    // Drain initial snapshot event
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(BackendEvent::SnapshotUpdated(ref s)) if s.revision_id == RevisionId::INITIAL
+    ));
+
+    // Ephemeral SendLiveMidi with target_track_id: None succeeds even with 0 tracks!
+    backend.send_command(ProjectCommand::SendLiveMidi {
+        target_track_id: None,
+        message: c4_on,
+        source: LiveMidiSource::ComputerKeyboard,
+    })?;
+    assert_eq!(backend.snapshot().revision_id, RevisionId::INITIAL);
+    assert!(!backend.snapshot().can_undo);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(backend.telemetry().midi_in_event_count(), 1);
+    assert!(backend.telemetry().midi_in_active());
+
+    // Add a track and verify SetPlaying + targeted SendLiveMidi + error handling
+    let keys_id = TrackId::new("trk_keys")?;
+    let ghost_id = TrackId::new("trk_missing")?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: keys_id.clone(),
+        name: "Keys".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: None,
+    })?;
+    backend.send_command(ProjectCommand::SetPlaying(true))?;
+    assert!(backend.telemetry().is_rt_playing());
+    while rx.try_recv().is_ok() {}
+    let rev_before_midi = backend.snapshot().revision_id;
+
+    backend.send_command(ProjectCommand::SendLiveMidi {
+        target_track_id: Some(keys_id.clone()),
+        message: c4_off,
+        source: LiveMidiSource::HardwarePort,
+    })?;
+    assert_eq!(backend.snapshot().revision_id, rev_before_midi);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(backend.telemetry().midi_in_event_count(), 2);
+    assert!(!backend.telemetry().midi_in_active());
+
+    // Unknown target_track_id returns NotFound { kind: "track", .. } without recording or bumping telemetry
+    let missing_err = backend.send_command(ProjectCommand::SendLiveMidi {
+        target_track_id: Some(ghost_id.clone()),
+        message: c4_on,
+        source: LiveMidiSource::ComputerKeyboard,
+    });
+    assert_eq!(
+        missing_err,
+        Err(ProtocolError::NotFound {
+            kind: "track",
+            id: ghost_id.as_str().to_owned(),
+        })
+    );
+
+    // Invalid manually-constructed LiveMidiMessage is rejected before recording
+    let invalid_msg = LiveMidiMessage::NoteOn {
+        channel: MidiChannel::CH1,
+        pitch: Pitch::MIDDLE_C,
+        velocity: 0,
+    };
+    assert!(
+        backend
+            .send_command(ProjectCommand::SendLiveMidi {
+                target_track_id: None,
+                message: invalid_msg,
+                source: LiveMidiSource::ComputerKeyboard,
+            })
+            .is_err()
+    );
+
+    assert_eq!(backend.telemetry().midi_in_event_count(), 2);
+    assert_eq!(
+        backend.recorded_live_midi(),
+        vec![
+            LiveMidiRecord {
+                target_track_id: None,
+                message: c4_on,
+                source: LiveMidiSource::ComputerKeyboard,
+            },
+            LiveMidiRecord {
+                target_track_id: Some(keys_id),
+                message: c4_off,
+                source: LiveMidiSource::HardwarePort,
+            },
+        ]
+    );
+    assert_eq!(backend.recorded_commands().len(), 4);
+
+    Ok(())
+}
