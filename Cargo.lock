@@ -3120,8 +3120,11 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "isor-core",
+ "isor-engine",
  "isor-harness",
+ "isor-mixer-ui",
  "isor-protocol",
+ "isor-session",
  "isor-workspace",
  "thiserror 2.0.21",
  "tokio",
