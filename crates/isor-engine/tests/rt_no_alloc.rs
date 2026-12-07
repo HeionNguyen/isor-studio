@@ -120,10 +120,18 @@ fn offline_bounce_timeline_midi_clip_zero_alloc() {
 fn live_midi_stopped_and_playing_and_decay_zero_alloc() {
     let sr = 48_000;
     let snap = build_single_track_snapshot(60, 0.0, 1, 1, 0, 960, 120.0, None, false);
-    // Empty notes on timeline while stopped; test pure live MIDI while stopped and while playing.
+    // Empty notes on timeline while stopped; use a dry fast-release `IsorPoly` rack (`8ms` release)
+    // so the 1024-frame decay block tests exact ADSR release-to-silence without a 1.8s reverb tail.
     let mut stopped_snap = snap;
     let mut empty_track = (*stopped_snap.tracks[0]).clone();
     empty_track.clips = Arc::from([]);
+    let mut fast_poly =
+        isor_protocol::RackInstrumentSpec::core(isor_protocol::CoreInstrumentKind::Poly);
+    fast_poly.params.insert("amp_release_ms".to_owned(), 8.0);
+    empty_track.rack = Some(Arc::new(
+        isor_protocol::CoreRackSpec::new(fast_poly, Vec::new(), Vec::new())
+            .expect("valid fast poly rack"),
+    ));
     stopped_snap.tracks = Arc::from([Arc::new(empty_track)]);
 
     let mut bounce = OfflineBounce::from_snapshots(&stopped_snap, None, AbSlot::OriginalA, sr)
@@ -441,6 +449,234 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
     );
     let expected_frames = 512 + (CROSSFADE_SAMPLES / 2) + 16 + CROSSFADE_SAMPLES + 256;
     assert_eq!(final_playhead, expected_frames as u64);
+}
+
+#[test]
+fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc() {
+    use isor_core::DeviceId;
+    use isor_protocol::{
+        CoreFxKind, CoreInstrumentKind, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, MacroBinding,
+        MacroTargetDevice, MacroTargetRef, RackFxSpec, RackInstrumentSpec, SidechainRoute,
+    };
+
+    let sr = 48_000;
+    let make_clip = |id: &str, pitches: &[u8]| -> Arc<CompiledMidiClip> {
+        let mut notes = Vec::new();
+        for (idx, &p) in pitches.iter().enumerate() {
+            notes.push(
+                CompiledMidiNote::new_authored(
+                    NoteId::new((idx as u64) + 1),
+                    Pitch::from_midi(p).expect("pitch"),
+                    Tick::new((idx as u64) * 120),
+                    480,
+                    108,
+                )
+                .expect("note"),
+            );
+        }
+        Arc::new(
+            CompiledMidiClip::new(
+                ClipId::new(id).expect("clip id"),
+                id,
+                1,
+                2,
+                None,
+                ScoreClipMode::Notes,
+                GridResolution::Sixteenth,
+                None,
+                DEFAULT_PPQ,
+                HumanizeSpec::default(),
+                notes,
+            )
+            .expect("clip"),
+        )
+    };
+
+    // Track 0: `IsorPoly` bass sidechained from Track 2 (`trk_drums`) -> tests topological out-of-order render!
+    let fx_comp_id = DeviceId::new("fx_sc_comp").expect("device id");
+    let fx_eq_id = DeviceId::new("fx_bass_eq").expect("device id");
+    let mut comp_fx = RackFxSpec::core(fx_comp_id.clone(), CoreFxKind::SidechainComp, true)
+        .expect("comp fx");
+    comp_fx.params.insert("use_sidechain".to_owned(), 1.0);
+    comp_fx.params.insert("threshold_db".to_owned(), -24.0);
+    comp_fx.params.insert("ratio".to_owned(), 6.0);
+    let eq_fx = RackFxSpec::core(fx_eq_id.clone(), CoreFxKind::ParametricEq4, true).expect("eq fx");
+
+    // 8 Smart Macro bindings (including inverted `min > max` range on slot 1!).
+    let poly_macros: Vec<MacroBinding> = (1..=8_u8)
+        .map(|slot| {
+            let targets = match slot {
+                1 => vec![
+                    MacroTargetRef::new(MacroTargetDevice::Instrument, "cutoff_hz", 4_200.0, 420.0)
+                        .expect("inverted target"),
+                ],
+                2 => vec![
+                    MacroTargetRef::new(
+                        MacroTargetDevice::Fx(fx_eq_id.clone()),
+                        "low_gain_db",
+                        -3.0,
+                        6.0,
+                    )
+                    .expect("eq target"),
+                ],
+                3 => vec![
+                    MacroTargetRef::new(
+                        MacroTargetDevice::Fx(fx_comp_id.clone()),
+                        "ratio",
+                        2.0,
+                        10.0,
+                    )
+                    .expect("comp target"),
+                ],
+                _ => Vec::new(),
+            };
+            MacroBinding::new(
+                slot,
+                DEFAULT_CORE_MACRO_LABELS[(slot - 1) as usize],
+                0.6,
+                targets,
+            )
+            .expect("macro binding")
+        })
+        .collect();
+
+    let poly_rack = CoreRackSpec::new(
+        RackInstrumentSpec::core(CoreInstrumentKind::Poly),
+        vec![comp_fx, eq_fx],
+        poly_macros,
+    )
+    .expect("poly rack");
+    let mut trk_bass =
+        TrackSnapshot::new(TrackId::new("trk_bass").expect("id"), "Bass", TrackKind::Midi)
+            .expect("track");
+    trk_bass.hpf_hz = Some(32.0);
+    trk_bass.sidechain = Some(
+        SidechainRoute::new(TrackId::new("trk_drums").expect("id"), -8.0, 120.0)
+            .expect("sidechain"),
+    );
+    trk_bass.rack = Some(Arc::new(poly_rack));
+    trk_bass.clips = Arc::from([make_clip("clip_bass", &[36, 43])]);
+
+    // Track 1: `IsorKeys` with inline `.sfz` + `ChorusDelay` + `LushReverb`.
+    let mut keys_inst = RackInstrumentSpec::core(CoreInstrumentKind::Keys);
+    keys_inst.sfz = Some(Arc::from(
+        "<group> sample=*rhodes loop_mode=loop_continuous\n<region> lokey=0 hikey=127 pitch_keycenter=60 pan=5",
+    ));
+    let keys_rack = CoreRackSpec::new(
+        keys_inst,
+        vec![
+            RackFxSpec::core(
+                DeviceId::new("fx_chorus_delay").expect("id"),
+                CoreFxKind::ChorusDelay,
+                true,
+            )
+            .expect("mod delay"),
+            RackFxSpec::core(
+                DeviceId::new("fx_lush_rev").expect("id"),
+                CoreFxKind::LushReverb,
+                true,
+            )
+            .expect("reverb"),
+        ],
+        Vec::new(),
+    )
+    .expect("keys rack");
+    let mut trk_keys =
+        TrackSnapshot::new(TrackId::new("trk_keys").expect("id"), "Keys", TrackKind::Midi)
+            .expect("track");
+    trk_keys.rack = Some(Arc::new(keys_rack));
+    trk_keys.clips = Arc::from([make_clip("clip_keys", &[60, 63, 67])]);
+
+    // Track 2: `IsorDrum` (source of sidechain!) + `TapeSaturator` (2x oversampled).
+    let drum_rack = CoreRackSpec::new(
+        RackInstrumentSpec::core(CoreInstrumentKind::Drum),
+        vec![
+            RackFxSpec::core(
+                DeviceId::new("fx_drum_sat").expect("id"),
+                CoreFxKind::TapeSaturator,
+                true,
+            )
+            .expect("sat"),
+        ],
+        Vec::new(),
+    )
+    .expect("drum rack");
+    let mut trk_drums =
+        TrackSnapshot::new(TrackId::new("trk_drums").expect("id"), "Drums", TrackKind::Midi)
+            .expect("track");
+    trk_drums.register_hint = Some(Arc::from("percussion"));
+    trk_drums.rack = Some(Arc::new(drum_rack));
+    trk_drums.clips = Arc::from([make_clip("clip_drums", &[36, 46, 42, 38])]);
+
+    // Track 3: `IsorLoop` + Strip Sidechain Ducker (no `SidechainComp`, so strip ducker runs!).
+    let loop_rack = CoreRackSpec::new(
+        RackInstrumentSpec::core(CoreInstrumentKind::Loop),
+        vec![
+            RackFxSpec::core(
+                DeviceId::new("fx_loop_eq").expect("id"),
+                CoreFxKind::ParametricEq4,
+                true,
+            )
+            .expect("eq"),
+        ],
+        Vec::new(),
+    )
+    .expect("loop rack");
+    let mut trk_loop =
+        TrackSnapshot::new(TrackId::new("trk_loop").expect("id"), "Atmos", TrackKind::Midi)
+            .expect("track");
+    trk_loop.sidechain = Some(
+        SidechainRoute::new(TrackId::new("trk_drums").expect("id"), -6.0, 140.0)
+            .expect("sidechain"),
+    );
+    trk_loop.rack = Some(Arc::new(loop_rack));
+    trk_loop.clips = Arc::from([make_clip("clip_loop", &[60])]);
+
+    let mut snap = SessionViewSnapshot::default();
+    snap.transport.bpm = 88.0;
+    snap.transport.is_playing = true;
+    snap.tracks = Arc::from([
+        Arc::new(trk_bass),
+        Arc::new(trk_keys),
+        Arc::new(trk_drums),
+        Arc::new(trk_loop),
+    ]);
+
+    let mut bounce =
+        OfflineBounce::from_snapshots(&snap, None, AbSlot::OriginalA, sr).expect("compile bounce");
+    let mut standalone_graph = GraphCompiler::compile(&snap, sr).expect("compile standalone graph");
+    let telemetry = bounce.telemetry_reader();
+
+    let mut out_48k = vec![0.0_f32; 2_048 * 2];
+    let mut track_meters = [StereoPeakRms::SILENCE; 4];
+
+    let (all_finite_48k, all_finite_96k, master_meter) = assert_no_alloc::assert_no_alloc(|| {
+        bounce.process_interleaved(&mut out_48k, 2);
+        telemetry.read_track_meters(&mut track_meters);
+        let finite_48 = out_48k.iter().all(|s| s.is_finite());
+
+        // Exercise RT `CompiledGraph::set_sample_rate` -> 96 kHz + render_subblock with zero allocations!
+        standalone_graph.set_sample_rate(96_000);
+        standalone_graph.render_subblock(0, 1_024, true);
+        let finite_96 = standalone_graph.arena.mix_left[..1_024]
+            .iter()
+            .all(|s| s.is_finite())
+            && standalone_graph.arena.mix_right[..1_024]
+                .iter()
+                .all(|s| s.is_finite());
+
+        (finite_48, finite_96, telemetry.master_meter())
+    });
+
+    assert!(all_finite_48k, "48kHz Core Rack bounce must produce finite samples");
+    assert!(all_finite_96k, "96kHz set_sample_rate RT render must produce finite samples");
+    assert!(master_meter.peak_l > 0.01 && master_meter.peak_r > 0.01);
+    for (idx, m) in track_meters.iter().enumerate() {
+        assert!(
+            m.peak_l > 0.002 || m.peak_r > 0.002,
+            "track[{idx}] must render audible Core Rack output, got {m:?}"
+        );
+    }
 }
 
 #[test]
