@@ -225,10 +225,22 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Thread-safe [`StudioBackendHandle`] implementation backed by [`SessionStore`],
 /// atomic `<name>.isor/` folder persistence, bounded `async_channel` broadcasts,
 /// and an optional decoupled [`EngineBridge`].
+///
+/// # Lock Hierarchy (Strict Acyclic Order)
+///
+/// `self.inner` -> `self.engine_sync_gate` -> `EngineBridge` (`AudioEngine.control`).
+///
+/// `self.inner` MUST NEVER be acquired while holding `self.engine_sync_gate`.
+/// When committing a state, transport, or A/B mutation (`OpenProject` or general
+/// `ProjectCommand`), `self.engine_sync_gate` is acquired *while still holding* `self.inner`
+/// so concurrent mutators serialize in strict `revision_id` FIFO order, and `self.inner` is
+/// dropped immediately before `execute_engine_sync` so `SendLiveMidi`, `snapshot()`, and
+/// `subscribe_events()` never wait on graph compilation.
 #[derive(Clone)]
 pub struct SessionBackend {
     telemetry: Arc<SessionTelemetry>,
     engine_bridge: Option<Arc<dyn EngineBridge>>,
+    engine_sync_gate: Arc<Mutex<()>>,
     next_turn_id: Arc<AtomicU64>,
     inner: Arc<Mutex<BackendInner>>,
 }
@@ -305,7 +317,10 @@ impl SessionBackend {
         telemetry.set_playhead_samples(initial_playhead.as_u64());
         telemetry.set_rt_playing(initial_playing);
 
+        let engine_sync_gate = Arc::new(Mutex::new(()));
+
         if let Some(ref bridge) = engine_bridge {
+            let _sync_guard = lock_unpoisoned(&engine_sync_gate);
             let base_snap = store.base_snapshot();
             let preview_snap = store.preview_snapshot();
             let active_slot = store.active_ab_slot();
@@ -317,6 +332,7 @@ impl SessionBackend {
         Self {
             telemetry,
             engine_bridge,
+            engine_sync_gate,
             next_turn_id: Arc::new(AtomicU64::new(1)),
             inner: Arc::new(Mutex::new(BackendInner {
                 store,
@@ -449,7 +465,7 @@ impl StudioBackendHandle for SessionBackend {
                 let sample_rate = self.telemetry().sample_rate().max(1);
                 let loaded = load_isor_folder(&path, sample_rate)?;
 
-                let plan = {
+                let (plan, sync_guard) = {
                     let mut guard = lock_unpoisoned(&self.inner);
                     guard.open_epoch = guard.open_epoch.wrapping_add(1);
                     if self.engine_bridge.is_none() {
@@ -471,9 +487,15 @@ impl StudioBackendHandle for SessionBackend {
                         EngineSyncPlan::default()
                     };
                     Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
-                    sync_plan
+                    let sync_guard = self
+                        .engine_bridge
+                        .as_ref()
+                        .map(|_| lock_unpoisoned(&self.engine_sync_gate));
+                    (sync_plan, sync_guard)
                 };
-                self.execute_engine_sync(plan)?;
+                let sync_res = self.execute_engine_sync(plan);
+                drop(sync_guard);
+                sync_res?;
             }
             ProjectCommand::SaveProject { path } => {
                 let (state_to_save, captured_epoch) = {
@@ -489,7 +511,7 @@ impl StudioBackendHandle for SessionBackend {
                 }
             }
             other => {
-                let plan = {
+                let (plan, sync_guard) = {
                     let mut guard = lock_unpoisoned(&self.inner);
                     let sync_kind = classify_command(&other);
                     let snap = guard.store.apply_command(other)?;
@@ -530,9 +552,15 @@ impl StudioBackendHandle for SessionBackend {
                     };
 
                     Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
-                    sync_plan
+                    let sync_guard = self
+                        .engine_bridge
+                        .as_ref()
+                        .map(|_| lock_unpoisoned(&self.engine_sync_gate));
+                    (sync_plan, sync_guard)
                 };
-                self.execute_engine_sync(plan)?;
+                let sync_res = self.execute_engine_sync(plan);
+                drop(sync_guard);
+                sync_res?;
             }
         }
 
