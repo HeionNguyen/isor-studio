@@ -1,7 +1,9 @@
 //! Pre-allocated `CompiledGraph` and `AudioBlockArena` structures consumed by the RT callback.
 
-use crate::rt::synth::PolySynth;
-use isor_core::TimeSignature;
+use crate::rt::dsp::{StereoZdfSvf, SvfResponse};
+use crate::rt::fx::{RtFxProcessor, StripSidechainDucker};
+use crate::rt::instruments::RtInstrument;
+use isor_core::{TimeSignature, TrackId};
 use isor_protocol::{AbSlot, RtMidiEvent, StereoPeakRms, TrackKind};
 
 /// Maximum frames rendered per inner RT sub-block (`<= 4096` frames, zero runtime heap allocation).
@@ -57,9 +59,10 @@ impl AudioBlockArena {
     }
 }
 
-/// Pre-compiled per-track DSP strip, timeline MIDI event stream, and polyphonic voice pool.
+/// Pre-compiled per-track Core Rack instrument, FX chain, strip DSP, and timeline MIDI stream.
 #[derive(Debug)]
 pub struct CompiledTrack {
+    pub track_id: TrackId,
     pub kind: TrackKind,
     pub is_percussion: bool,
     pub mute: bool,
@@ -67,10 +70,14 @@ pub struct CompiledTrack {
     pub audible: bool,
     pub gain_l: f32,
     pub gain_r: f32,
+    pub sidechain_source_index: Option<usize>,
     pub events: Box<[ScheduledMidiEvent]>,
     pub spans: Box<[CompiledNoteSpan]>,
     pub event_cursor: usize,
-    pub synth: PolySynth,
+    pub instrument: RtInstrument,
+    pub fx_chain: Box<[RtFxProcessor]>,
+    pub strip_hpf: Option<(f32, StereoZdfSvf)>,
+    pub strip_ducker: Option<StripSidechainDucker>,
 }
 
 /// Self-contained real-time audio graph compiled on the control plane and swapped lock-free.
@@ -85,6 +92,7 @@ pub struct CompiledGraph {
     pub default_midi_track_index: Option<usize>,
     pub master_gain_linear: f32,
     pub master_limiter_ceiling_linear: f32,
+    pub execution_order: Box<[usize]>,
     pub tracks: Box<[CompiledTrack]>,
     pub arena: AudioBlockArena,
     pub last_rendered_playhead: Option<u64>,
@@ -99,26 +107,68 @@ pub struct GraphUpdate {
 }
 
 impl CompiledGraph {
-    /// Updates sample rate across all track synths if hardware stream rate differs from compile rate.
+    /// Updates sample rate across all track instruments, FX, strip filters, and timeline events (`0` allocs).
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         if self.sample_rate == sample_rate || sample_rate == 0 {
             return;
         }
+        let prev_sr = self.sample_rate.max(1);
         self.sample_rate = sample_rate;
-        for track in &mut self.tracks {
-            track.synth.set_sample_rate(sample_rate);
+
+        if let Some((start, end)) = self.loop_range_samples {
+            let new_start = rescale_sample_pos(start, prev_sr, sample_rate);
+            let new_end = rescale_sample_pos(end, prev_sr, sample_rate);
+            self.loop_range_samples = if new_end > new_start {
+                Some((new_start, new_end))
+            } else {
+                None
+            };
         }
+
+        for track in &mut self.tracks {
+            for ev in &mut track.events {
+                ev.sample_pos = rescale_sample_pos(ev.sample_pos, prev_sr, sample_rate);
+            }
+            for sp in &mut track.spans {
+                sp.start_sample = rescale_sample_pos(sp.start_sample, prev_sr, sample_rate);
+                sp.end_sample = rescale_sample_pos(sp.end_sample, prev_sr, sample_rate)
+                    .max(sp.start_sample.saturating_add(1));
+            }
+            track.instrument.set_sample_rate(sample_rate);
+            for fx in &mut track.fx_chain {
+                fx.set_sample_rate(sample_rate);
+            }
+            if let Some((hz, ref mut hpf)) = track.strip_hpf {
+                hpf.set_coeffs(
+                    SvfResponse::HighPass,
+                    sample_rate as f32,
+                    hz,
+                    0.707_106_77,
+                    0.0,
+                );
+            }
+            if let Some(ref mut ducker) = track.strip_ducker {
+                ducker.set_sample_rate(sample_rate);
+            }
+        }
+        self.last_rendered_playhead = None;
     }
 
-    /// Copies live held MIDI notes from a previous graph slot during hot-swap.
+    /// Copies live held MIDI notes from a previous graph slot during hot-swap when `TrackId` and instrument match.
     pub fn preserve_live_state_from(&mut self, prev: &Self) {
-        let shared = self.tracks.len().min(prev.tracks.len());
-        for idx in 0..shared {
-            if self.tracks[idx].kind == TrackKind::Midi && prev.tracks[idx].kind == TrackKind::Midi
-            {
-                self.tracks[idx]
-                    .synth
-                    .copy_live_state_from(&prev.tracks[idx].synth);
+        for dst_track in &mut self.tracks {
+            if dst_track.kind != TrackKind::Midi {
+                continue;
+            }
+            for src_track in &prev.tracks {
+                if src_track.kind == TrackKind::Midi
+                    && src_track.track_id.as_str() == dst_track.track_id.as_str()
+                {
+                    dst_track
+                        .instrument
+                        .copy_live_state_from(&src_track.instrument);
+                    break;
+                }
             }
         }
     }
@@ -126,14 +176,16 @@ impl CompiledGraph {
     /// Synchronizes timeline event cursors (and spanning sustained notes) to `playhead` without allocation.
     pub fn sync_to_playhead(&mut self, playhead: u64, is_playing: bool, trigger_spanning: bool) {
         for track in &mut self.tracks {
-            track.synth.release_timeline_notes();
+            track.instrument.release_timeline_notes();
             track.event_cursor = track
                 .events
                 .partition_point(|ev| ev.sample_pos < playhead);
             if is_playing && trigger_spanning && track.kind == TrackKind::Midi {
                 for span in &track.spans {
                     if span.start_sample < playhead && playhead < span.end_sample {
-                        track.synth.note_on(0, span.pitch, span.velocity, false);
+                        track
+                            .instrument
+                            .note_on(0, span.pitch, span.velocity, false);
                     }
                 }
             }
@@ -144,7 +196,7 @@ impl CompiledGraph {
     /// Releases all timeline-triggered voices across every track (loop wrap, stop, seek).
     pub fn release_timeline_notes(&mut self) {
         for track in &mut self.tracks {
-            track.synth.release_timeline_notes();
+            track.instrument.release_timeline_notes();
         }
         self.last_rendered_playhead = None;
     }
@@ -152,7 +204,7 @@ impl CompiledGraph {
     /// Releases all live and timeline voices across every track (`AllNotesOff`).
     pub fn all_notes_off(&mut self) {
         for track in &mut self.tracks {
-            track.synth.all_notes_off(None);
+            track.instrument.all_notes_off(None);
         }
     }
 
@@ -165,7 +217,7 @@ impl CompiledGraph {
         {
             for track in &mut self.tracks {
                 if track.kind == TrackKind::Midi {
-                    track.synth.handle_live_midi(event.message);
+                    track.instrument.handle_live_midi(event.message);
                 }
             }
             return self.default_midi_track_index.is_some();
@@ -180,7 +232,7 @@ impl CompiledGraph {
             && let Some(track) = self.tracks.get_mut(idx)
             && track.kind == TrackKind::Midi
         {
-            track.synth.handle_live_midi(event.message);
+            track.instrument.handle_live_midi(event.message);
             return true;
         }
         false
@@ -191,12 +243,13 @@ impl CompiledGraph {
     pub fn active_voice_count(&self) -> usize {
         let mut total = 0usize;
         for track in &self.tracks {
-            total += track.synth.active_voice_count();
+            total += track.instrument.active_voice_count();
         }
         total
     }
 
-    /// Renders `frames` (`<= MAX_BLOCK_FRAMES`) at `[block_start, block_start + frames)` into `self.arena.mix_*`.
+    /// Renders `frames` (`<= MAX_BLOCK_FRAMES`) at `[block_start, block_start + frames)` into `self.arena.mix_*`
+    /// in topological sidechain order while indexing `self.arena.track_meters` by original session track index.
     pub fn render_subblock(&mut self, block_start: u64, frames: usize, is_playing: bool) {
         let n = frames.min(MAX_BLOCK_FRAMES);
         if n == 0 {
@@ -211,24 +264,28 @@ impl CompiledGraph {
         self.arena.mix_left[..n].fill(0.0);
         self.arena.mix_right[..n].fill(0.0);
 
-        for (track_idx, track) in self.tracks.iter_mut().enumerate() {
-            let slice_start = track_idx * MAX_BLOCK_FRAMES;
-            let slice_end = slice_start + n;
-            let track_l = &mut self.arena.track_left[slice_start..slice_end];
-            let track_r = &mut self.arena.track_right[slice_start..slice_end];
+        let track_count = self.tracks.len();
+        for order_pos in 0..self.execution_order.len() {
+            let track_idx = self.execution_order[order_pos];
+            if track_idx >= track_count {
+                continue;
+            }
+
+            let track = &mut self.tracks[track_idx];
+            let sc_src = track
+                .sidechain_source_index
+                .filter(|&idx| idx < track_count && idx != track_idx);
+
+            let (track_l, key_l) =
+                borrow_track_and_key_slices(&mut self.arena.track_left, track_idx, sc_src, n);
+            let (track_r, key_r) =
+                borrow_track_and_key_slices(&mut self.arena.track_right, track_idx, sc_src, n);
 
             if track.kind != TrackKind::Midi {
                 track_l.fill(0.0);
                 track_r.fill(0.0);
-                self.arena.track_meters[track_idx] = StereoPeakRms::SILENCE;
-                continue;
-            }
-
-            let gain_l = if track.audible { track.gain_l } else { 0.0 };
-            let gain_r = if track.audible { track.gain_r } else { 0.0 };
-
-            if !is_playing {
-                track.synth.render_stereo_into(track_l, track_r, gain_l, gain_r);
+            } else if !is_playing {
+                track.instrument.render_stereo_into(track_l, track_r);
             } else {
                 let mut local_frame = 0usize;
                 while local_frame < n {
@@ -237,10 +294,12 @@ impl CompiledGraph {
                         if ev.sample_pos <= cur_sample {
                             match ev.kind {
                                 ScheduledNoteKind::NoteOn => {
-                                    track.synth.note_on(0, ev.pitch, ev.velocity, false);
+                                    track
+                                        .instrument
+                                        .note_on(0, ev.pitch, ev.velocity, false);
                                 }
                                 ScheduledNoteKind::NoteOff => {
-                                    track.synth.note_off(0, ev.pitch, false);
+                                    track.instrument.note_off(0, ev.pitch, false);
                                 }
                             }
                             track.event_cursor += 1;
@@ -256,18 +315,45 @@ impl CompiledGraph {
                         _ => n,
                     };
                     let seg_end = next_frame.max(local_frame + 1).min(n);
-                    track.synth.render_stereo_into(
+                    track.instrument.render_stereo_into(
                         &mut track_l[local_frame..seg_end],
                         &mut track_r[local_frame..seg_end],
-                        gain_l,
-                        gain_r,
                     );
                     local_frame = seg_end;
                 }
             }
 
-            let meter = compute_stereo_peak_rms(track_l, track_r);
-            self.arena.track_meters[track_idx] = meter;
+            // Enabled FX Chain [0..k] (`SidechainComp` taps `ext_key` when `sidechain.is_some()` & `use_sidechain >= 0.5`)
+            let ext_key = match (key_l, key_r) {
+                (Some(kl), Some(kr)) => Some((kl, kr)),
+                _ => None,
+            };
+            for fx in &mut track.fx_chain {
+                fx.process_stereo(track_l, track_r, ext_key);
+            }
+
+            // Strip High-Pass Filter (`track.hpf_hz`)
+            if let Some((_, ref mut hpf)) = track.strip_hpf {
+                hpf.process_slices(track_l, track_r);
+            }
+
+            // Strip Sidechain Ducker (when `track.sidechain.is_some()` and not consumed by `SidechainComp`)
+            if let Some(ref mut ducker) = track.strip_ducker
+                && let Some((kl, kr)) = ext_key
+            {
+                ducker.process_stereo(track_l, track_r, kl, kr);
+            }
+
+            // Strip Gain & Constant-Power Pan
+            let gain_l = if track.audible { track.gain_l } else { 0.0 };
+            let gain_r = if track.audible { track.gain_r } else { 0.0 };
+            for i in 0..n {
+                track_l[i] = sanitize_sample(track_l[i] * gain_l);
+                track_r[i] = sanitize_sample(track_r[i] * gain_r);
+            }
+
+            // Write meter to ORIGINAL session track index (`0..snapshot.tracks.len()`)
+            self.arena.track_meters[track_idx] = compute_stereo_peak_rms(track_l, track_r);
 
             if track.audible {
                 for i in 0..n {
@@ -291,6 +377,44 @@ impl CompiledGraph {
         } else {
             self.last_rendered_playhead = Some(block_start);
         }
+    }
+}
+
+#[inline]
+#[must_use]
+fn rescale_sample_pos(pos: u64, from_sr: u32, to_sr: u32) -> u64 {
+    if from_sr == to_sr || from_sr == 0 {
+        pos
+    } else {
+        let scaled = (u128::from(pos) * u128::from(to_sr)) / u128::from(from_sr);
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+}
+
+#[inline]
+fn borrow_track_and_key_slices(
+    arena_buf: &mut [f32],
+    dst_idx: usize,
+    src_idx: Option<usize>,
+    frames: usize,
+) -> (&mut [f32], Option<&[f32]>) {
+    let dst_start = dst_idx * MAX_BLOCK_FRAMES;
+    match src_idx {
+        Some(s_idx) if s_idx != dst_idx => {
+            let src_start = s_idx * MAX_BLOCK_FRAMES;
+            if s_idx < dst_idx {
+                let (left_half, right_half) = arena_buf.split_at_mut(dst_start);
+                let key = &left_half[src_start..src_start + frames];
+                let dst = &mut right_half[..frames];
+                (dst, Some(key))
+            } else {
+                let (left_half, right_half) = arena_buf.split_at_mut(src_start);
+                let dst = &mut left_half[dst_start..dst_start + frames];
+                let key = &right_half[..frames];
+                (dst, Some(key))
+            }
+        }
+        _ => (&mut arena_buf[dst_start..dst_start + frames], None),
     }
 }
 

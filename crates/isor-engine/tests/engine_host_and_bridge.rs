@@ -130,18 +130,16 @@ fn mixer_mute_solo_pan_and_master_ceiling_invariants() {
         "master limiter ceiling (-6 dBTP = {ceiling_linear}) must clamp peaks, got {max_r}"
     );
 
-    // 2. Center pan (`0.0`) produces identical L/R amplitude.
+    // 2. Center pan (`0.0`) on a mono-centered source produces identical L/R amplitude.
+    let mut mono_inst = isor_protocol::RackInstrumentSpec::core(isor_protocol::CoreInstrumentKind::Keys);
+    mono_inst.params.insert("stereo_width".to_owned(), 0.0);
+    let mono_rack = isor_protocol::CoreRackSpec::new(mono_inst, Vec::new(), Vec::new())
+        .expect("valid mono rack");
+    let mut center_track =
+        (*make_midi_track("trk_center", 60, 0.0, 0.0, false, false, None, 1)).clone();
+    center_track.rack = Some(Arc::new(mono_rack));
     let center_snap = SessionViewSnapshot {
-        tracks: Arc::from([make_midi_track(
-            "trk_center",
-            60,
-            0.0,
-            0.0,
-            false,
-            false,
-            None,
-            1,
-        )]),
+        tracks: Arc::from([Arc::new(center_track)]),
         ..SessionViewSnapshot::default()
     };
     let center_out =
