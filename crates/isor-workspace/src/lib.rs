@@ -2,7 +2,6 @@
 
 use async_channel as _;
 use isor_chat_ui as _;
-use isor_mixer_ui as _;
 
 pub mod actions;
 pub mod backend_bridge;
@@ -24,7 +23,10 @@ pub use computer_midi::{
     DEFAULT_COMPUTER_MIDI_VELOCITY, MAX_BASE_MIDI, MIN_BASE_MIDI, QWERTY_CHROMATIC_KEYS,
     VELOCITY_STEP, lookup_chromatic_key,
 };
-pub use shell::IsorWorkspace;
+pub use shell::{
+    DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX, DEFAULT_WORKSPACE_WINDOW_WIDTH_PX, IsorWorkspace,
+    open_workspace_window,
+};
 pub use state::{
     BOTTOM_DRAWER_HEIGHT_PX, CREW_DOCK_WIDTH_PX, ChatEntry, DEFAULT_MACRO_LABELS,
     DEFAULT_PIXELS_PER_BAR, InspectorTab, MIN_TIMELINE_BARS, TOP_BAR_HEIGHT_PX,

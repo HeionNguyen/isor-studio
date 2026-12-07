@@ -1,16 +1,31 @@
 //! Control-plane `GraphCompiler` translating `SessionViewSnapshot` into pre-allocated `CompiledGraph`s.
 
 use core::f32::consts::PI;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use crate::dsp_tables::{
+    ChorusDelayBuffers, LushReverbBuffers, compile_keys_sfz_regions, default_loop_audio_buffer,
+};
 use crate::error::EngineError;
 use crate::graph::{
     AudioBlockArena, CompiledGraph, CompiledNoteSpan, CompiledTrack, ScheduledMidiEvent,
     ScheduledNoteKind,
 };
-use crate::rt::synth::PolySynth;
+use crate::rt::dsp::{StereoZdfSvf, SvfResponse};
+use crate::rt::fx::{
+    ChorusDelay, ChorusDelayParams, LushReverb, LushReverbParams, ParametricEq4,
+    ParametricEq4Params, RtFxProcessor, SidechainComp, SidechainCompParams, StripSidechainDucker,
+    TapeSaturator, TapeSaturatorParams,
+};
+use crate::rt::instruments::{
+    IsorDrum, IsorDrumParams, IsorKeys, IsorKeysParams, IsorLoop, IsorLoopParams, IsorPoly,
+    IsorPolyParams, RtInstrument,
+};
 use isor_core::{BarBeat, TempoMap, Tick, TimeSignature};
 use isor_protocol::{
-    CompiledMidiClip, LoopRange, MIN_GAIN_DB, SessionViewSnapshot, TrackKind, TrackSnapshot,
-    TransportMeta,
+    CompiledMidiClip, CoreFxKind, CoreInstrumentKind, CoreRackSpec, LoopRange, MIN_GAIN_DB,
+    RackFxKind, RackInstrumentKind, SessionViewSnapshot, TrackKind, TrackSnapshot, TransportMeta,
+    topological_sidechain_order,
 };
 
 /// Control-plane compiler producing self-contained `Box<CompiledGraph>` instances.
@@ -24,6 +39,8 @@ impl GraphCompiler {
         sample_rate: u32,
     ) -> Result<Box<CompiledGraph>, EngineError> {
         let sr = sample_rate.max(1);
+        let execution_order = topological_sidechain_order(&snapshot.tracks)?;
+
         let tempo_map = TempoMap::new(
             snapshot.transport.bpm,
             snapshot.transport.time_signature,
@@ -39,10 +56,18 @@ impl GraphCompiler {
 
         let mut compiled_tracks = Vec::with_capacity(snapshot.tracks.len());
         for track in snapshot.tracks.iter() {
+            let sidechain_source_index = track.sidechain.as_ref().and_then(|route| {
+                snapshot
+                    .tracks
+                    .iter()
+                    .position(|cand| cand.id == route.source_track_id)
+            });
             compiled_tracks.push(compile_track(
                 track,
+                sidechain_source_index,
                 any_solo,
                 &tempo_map,
+                snapshot.transport.bpm,
                 snapshot.transport.time_signature,
                 snapshot.transport.ppq,
                 sr,
@@ -64,6 +89,7 @@ impl GraphCompiler {
             default_midi_track_index,
             master_gain_linear,
             master_limiter_ceiling_linear,
+            execution_order: execution_order.into_boxed_slice(),
             tracks: compiled_tracks.into_boxed_slice(),
             arena,
             last_rendered_playhead: None,
@@ -105,7 +131,7 @@ fn compile_loop_range_with_map(
     }
 }
 
-fn select_default_midi_track(tracks: &[std::sync::Arc<TrackSnapshot>], any_solo: bool) -> Option<usize> {
+fn select_default_midi_track(tracks: &[Arc<TrackSnapshot>], any_solo: bool) -> Option<usize> {
     let mut first_midi = None;
     for (idx, track) in tracks.iter().enumerate() {
         if track.kind == TrackKind::Midi {
@@ -121,10 +147,13 @@ fn select_default_midi_track(tracks: &[std::sync::Arc<TrackSnapshot>], any_solo:
     first_midi
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_track(
     track: &TrackSnapshot,
+    sidechain_source_index: Option<usize>,
     any_solo: bool,
     tempo_map: &TempoMap,
+    session_bpm: f64,
     time_signature: TimeSignature,
     session_ppq: u32,
     sample_rate: u32,
@@ -164,7 +193,45 @@ fn compile_track(
             .then_with(|| a.pitch.cmp(&b.pitch))
     });
 
+    let rack = track.resolved_rack();
+    let instrument = if track.kind == TrackKind::Midi {
+        compile_rack_instrument(&rack, sample_rate, session_bpm)
+    } else {
+        RtInstrument::ExternalPlaceholder
+    };
+    let fx_chain = compile_rack_fx_chain(&rack, sample_rate, session_bpm);
+    let fx_consumed_sidechain = fx_chain
+        .iter()
+        .any(RtFxProcessor::consumes_external_sidechain);
+
+    let strip_hpf = track.hpf_hz.map(|hz| {
+        let safe_hz = if hz.is_finite() {
+            hz.clamp(10.0, 20_000.0)
+        } else {
+            30.0
+        };
+        let mut svf = StereoZdfSvf::passthrough();
+        svf.set_coeffs(
+            SvfResponse::HighPass,
+            sample_rate as f32,
+            safe_hz,
+            0.707_106_77,
+            0.0,
+        );
+        (safe_hz, svf)
+    });
+
+    let strip_ducker = match (&track.sidechain, fx_consumed_sidechain) {
+        (Some(route), false) => Some(StripSidechainDucker::new(
+            sample_rate,
+            route.amount_db,
+            route.release_ms,
+        )),
+        _ => None,
+    };
+
     Ok(CompiledTrack {
+        track_id: track.id.clone(),
         kind: track.kind,
         is_percussion: track.is_percussion(),
         mute: track.mute,
@@ -172,11 +239,263 @@ fn compile_track(
         audible,
         gain_l,
         gain_r,
+        sidechain_source_index,
         events: events.into_boxed_slice(),
         spans: spans.into_boxed_slice(),
         event_cursor: 0,
-        synth: PolySynth::new(sample_rate, track.is_percussion()),
+        instrument,
+        fx_chain,
+        strip_hpf,
+        strip_ducker,
     })
+}
+
+fn compile_rack_instrument(rack: &CoreRackSpec, sample_rate: u32, session_bpm: f64) -> RtInstrument {
+    let eff = rack.effective_instrument_params();
+    match rack.instrument.kind {
+        RackInstrumentKind::Core(CoreInstrumentKind::Drum) => {
+            RtInstrument::Drum(IsorDrum::new(sample_rate, extract_drum_params(&eff)))
+        }
+        RackInstrumentKind::Core(CoreInstrumentKind::Keys) => {
+            let regions = compile_keys_sfz_regions(
+                rack.instrument.preset.as_deref(),
+                rack.instrument.sfz.as_deref(),
+            );
+            RtInstrument::Keys(IsorKeys::new(
+                sample_rate,
+                regions,
+                extract_keys_params(&eff),
+            ))
+        }
+        RackInstrumentKind::Core(CoreInstrumentKind::Poly) => RtInstrument::Poly(IsorPoly::new(
+            sample_rate,
+            session_bpm,
+            extract_poly_params(&eff),
+        )),
+        RackInstrumentKind::Core(CoreInstrumentKind::Loop) => RtInstrument::Loop(IsorLoop::new(
+            sample_rate,
+            session_bpm,
+            default_loop_audio_buffer(),
+            extract_loop_params(&eff),
+        )),
+        RackInstrumentKind::ExternalPlugin(_) => RtInstrument::ExternalPlaceholder,
+    }
+}
+
+fn compile_rack_fx_chain(
+    rack: &CoreRackSpec,
+    sample_rate: u32,
+    session_bpm: f64,
+) -> Box<[RtFxProcessor]> {
+    let mut chain = Vec::with_capacity(rack.fx_chain.len());
+    for fx in rack.fx_chain.iter() {
+        if !fx.enabled {
+            continue;
+        }
+        let eff = rack
+            .effective_fx_params(&fx.id)
+            .unwrap_or_else(|| fx.params.clone());
+        let proc = match fx.kind {
+            RackFxKind::Core(CoreFxKind::ParametricEq4) => RtFxProcessor::Eq4(ParametricEq4::new(
+                sample_rate,
+                extract_eq4_params(&eff),
+            )),
+            RackFxKind::Core(CoreFxKind::SidechainComp) => RtFxProcessor::Comp(SidechainComp::new(
+                sample_rate,
+                extract_comp_params(&eff),
+            )),
+            RackFxKind::Core(CoreFxKind::TapeSaturator) => RtFxProcessor::Sat(TapeSaturator::new(
+                sample_rate,
+                extract_sat_params(&eff),
+            )),
+            RackFxKind::Core(CoreFxKind::ChorusDelay) => RtFxProcessor::ModDelay(ChorusDelay::new(
+                sample_rate,
+                session_bpm,
+                extract_mod_delay_params(&eff),
+                ChorusDelayBuffers::allocate(),
+            )),
+            RackFxKind::Core(CoreFxKind::LushReverb) => RtFxProcessor::Reverb(LushReverb::new(
+                sample_rate,
+                extract_reverb_params(&eff),
+                LushReverbBuffers::allocate(),
+            )),
+            RackFxKind::ExternalPlugin(_) => RtFxProcessor::ExternalPassthrough,
+        };
+        chain.push(proc);
+    }
+    chain.into_boxed_slice()
+}
+
+#[inline]
+fn inst_param_f64(kind: CoreInstrumentKind, map: &BTreeMap<String, f64>, key: &str, fallback: f64) -> f64 {
+    match (kind.param_descriptor(key), map.get(key).copied()) {
+        (Some(desc), Some(val)) => desc.clamp_value(val),
+        (Some(desc), None) => desc.default,
+        (None, Some(val)) if val.is_finite() => val,
+        _ => fallback,
+    }
+}
+
+#[inline]
+fn fx_param_f64(kind: CoreFxKind, map: &BTreeMap<String, f64>, key: &str, fallback: f64) -> f64 {
+    match (kind.param_descriptor(key), map.get(key).copied()) {
+        (Some(desc), Some(val)) => desc.clamp_value(val),
+        (Some(desc), None) => desc.default,
+        (None, Some(val)) if val.is_finite() => val,
+        _ => fallback,
+    }
+}
+
+fn extract_drum_params(map: &BTreeMap<String, f64>) -> IsorDrumParams {
+    let k = CoreInstrumentKind::Drum;
+    IsorDrumParams {
+        attack_ms: inst_param_f64(k, map, "attack_ms", 0.5) as f32,
+        hold_ms: inst_param_f64(k, map, "hold_ms", 25.0) as f32,
+        decay_scale: inst_param_f64(k, map, "decay_scale", 1.0) as f32,
+        pitch_semi: inst_param_f64(k, map, "pitch_semi", 0.0) as f32,
+        lpf_hz: inst_param_f64(k, map, "lpf_hz", 18_500.0) as f32,
+        hpf_hz: inst_param_f64(k, map, "hpf_hz", 24.0) as f32,
+        punch: inst_param_f64(k, map, "punch", 0.45) as f32,
+        hat_choke_group: (inst_param_f64(k, map, "hat_choke_group", 1.0).round() as i32)
+            .clamp(0, 8) as u8,
+        pan_spread: inst_param_f64(k, map, "pan_spread", 0.5) as f32,
+        level_db: inst_param_f64(k, map, "level_db", 0.0) as f32,
+    }
+}
+
+fn extract_keys_params(map: &BTreeMap<String, f64>) -> IsorKeysParams {
+    let k = CoreInstrumentKind::Keys;
+    IsorKeysParams {
+        tine_bell: inst_param_f64(k, map, "tine_bell", 0.28) as f32,
+        brightness: inst_param_f64(k, map, "brightness", 0.55) as f32,
+        tremolo_depth: inst_param_f64(k, map, "tremolo_depth", 0.25) as f32,
+        tremolo_rate_hz: inst_param_f64(k, map, "tremolo_rate_hz", 4.2) as f32,
+        attack_ms: inst_param_f64(k, map, "attack_ms", 4.0) as f32,
+        decay_ms: inst_param_f64(k, map, "decay_ms", 1_400.0) as f32,
+        sustain: inst_param_f64(k, map, "sustain", 0.65) as f32,
+        release_ms: inst_param_f64(k, map, "release_ms", 420.0) as f32,
+        vel_sens: inst_param_f64(k, map, "vel_sens", 0.75) as f32,
+        stereo_width: inst_param_f64(k, map, "stereo_width", 0.6) as f32,
+        level_db: inst_param_f64(k, map, "level_db", 0.0) as f32,
+    }
+}
+
+fn extract_poly_params(map: &BTreeMap<String, f64>) -> IsorPolyParams {
+    let k = CoreInstrumentKind::Poly;
+    IsorPolyParams {
+        osc1_wave: (inst_param_f64(k, map, "osc1_wave", 0.0).round() as i32).clamp(0, 3) as u8,
+        osc2_wave: (inst_param_f64(k, map, "osc2_wave", 1.0).round() as i32).clamp(0, 3) as u8,
+        osc_mix: inst_param_f64(k, map, "osc_mix", 0.45) as f32,
+        osc2_detune_cents: inst_param_f64(k, map, "osc2_detune_cents", 7.0) as f32,
+        pulse_width: inst_param_f64(k, map, "pulse_width", 0.5) as f32,
+        sub_level: inst_param_f64(k, map, "sub_level", 0.35) as f32,
+        noise_level: inst_param_f64(k, map, "noise_level", 0.04) as f32,
+        filter_mode: (inst_param_f64(k, map, "filter_mode", 0.0).round() as i32).clamp(0, 2) as u8,
+        cutoff_hz: inst_param_f64(k, map, "cutoff_hz", 1_800.0) as f32,
+        resonance: inst_param_f64(k, map, "resonance", 0.25) as f32,
+        filter_env_amt: inst_param_f64(k, map, "filter_env_amt", 0.4) as f32,
+        amp_attack_ms: inst_param_f64(k, map, "amp_attack_ms", 8.0) as f32,
+        amp_decay_ms: inst_param_f64(k, map, "amp_decay_ms", 450.0) as f32,
+        amp_sustain: inst_param_f64(k, map, "amp_sustain", 0.7) as f32,
+        amp_release_ms: inst_param_f64(k, map, "amp_release_ms", 280.0) as f32,
+        filt_attack_ms: inst_param_f64(k, map, "filt_attack_ms", 12.0) as f32,
+        filt_decay_ms: inst_param_f64(k, map, "filt_decay_ms", 360.0) as f32,
+        filt_sustain: inst_param_f64(k, map, "filt_sustain", 0.25) as f32,
+        filt_release_ms: inst_param_f64(k, map, "filt_release_ms", 240.0) as f32,
+        lfo1_rate_beats: inst_param_f64(k, map, "lfo1_rate_beats", 2.0) as f32,
+        lfo1_depth: inst_param_f64(k, map, "lfo1_depth", 0.15) as f32,
+        lfo2_rate_beats: inst_param_f64(k, map, "lfo2_rate_beats", 4.0) as f32,
+        lfo2_depth: inst_param_f64(k, map, "lfo2_depth", 0.12) as f32,
+        unison_voices: (inst_param_f64(k, map, "unison_voices", 2.0).round() as i32).clamp(1, 4)
+            as u8,
+        unison_detune: inst_param_f64(k, map, "unison_detune", 0.22) as f32,
+        stereo_spread: inst_param_f64(k, map, "stereo_spread", 0.5) as f32,
+        level_db: inst_param_f64(k, map, "level_db", 0.0) as f32,
+    }
+}
+
+fn extract_loop_params(map: &BTreeMap<String, f64>) -> IsorLoopParams {
+    let k = CoreInstrumentKind::Loop;
+    IsorLoopParams {
+        source_bpm: inst_param_f64(k, map, "source_bpm", 88.0),
+        start_norm: inst_param_f64(k, map, "start_norm", 0.0),
+        end_norm: inst_param_f64(k, map, "end_norm", 1.0),
+        pitch_semi: inst_param_f64(k, map, "pitch_semi", 0.0) as f32,
+        fade_ms: inst_param_f64(k, map, "fade_ms", 12.0) as f32,
+        lpf_hz: inst_param_f64(k, map, "lpf_hz", 16_000.0) as f32,
+        hpf_hz: inst_param_f64(k, map, "hpf_hz", 40.0) as f32,
+        width: inst_param_f64(k, map, "width", 1.0) as f32,
+        level_db: inst_param_f64(k, map, "level_db", 0.0) as f32,
+    }
+}
+
+fn extract_eq4_params(map: &BTreeMap<String, f64>) -> ParametricEq4Params {
+    let k = CoreFxKind::ParametricEq4;
+    ParametricEq4Params {
+        hp_hz: fx_param_f64(k, map, "hp_hz", 30.0) as f32,
+        hp_q: fx_param_f64(k, map, "hp_q", 0.71) as f32,
+        low_freq_hz: fx_param_f64(k, map, "low_freq_hz", 110.0) as f32,
+        low_gain_db: fx_param_f64(k, map, "low_gain_db", 0.0) as f32,
+        mid1_freq_hz: fx_param_f64(k, map, "mid1_freq_hz", 650.0) as f32,
+        mid1_gain_db: fx_param_f64(k, map, "mid1_gain_db", 0.0) as f32,
+        mid1_q: fx_param_f64(k, map, "mid1_q", 1.0) as f32,
+        mid2_freq_hz: fx_param_f64(k, map, "mid2_freq_hz", 2_800.0) as f32,
+        mid2_gain_db: fx_param_f64(k, map, "mid2_gain_db", 0.0) as f32,
+        mid2_q: fx_param_f64(k, map, "mid2_q", 1.0) as f32,
+        high_freq_hz: fx_param_f64(k, map, "high_freq_hz", 8_500.0) as f32,
+        high_gain_db: fx_param_f64(k, map, "high_gain_db", 0.0) as f32,
+        output_db: fx_param_f64(k, map, "output_db", 0.0) as f32,
+    }
+}
+
+fn extract_comp_params(map: &BTreeMap<String, f64>) -> SidechainCompParams {
+    let k = CoreFxKind::SidechainComp;
+    SidechainCompParams {
+        threshold_db: fx_param_f64(k, map, "threshold_db", -18.0) as f32,
+        ratio: fx_param_f64(k, map, "ratio", 4.0) as f32,
+        attack_ms: fx_param_f64(k, map, "attack_ms", 10.0) as f32,
+        release_ms: fx_param_f64(k, map, "release_ms", 140.0) as f32,
+        knee_db: fx_param_f64(k, map, "knee_db", 6.0) as f32,
+        makeup_db: fx_param_f64(k, map, "makeup_db", 0.0) as f32,
+        mix: fx_param_f64(k, map, "mix", 1.0) as f32,
+        use_sidechain: fx_param_f64(k, map, "use_sidechain", 1.0) as f32,
+    }
+}
+
+fn extract_sat_params(map: &BTreeMap<String, f64>) -> TapeSaturatorParams {
+    let k = CoreFxKind::TapeSaturator;
+    TapeSaturatorParams {
+        drive: fx_param_f64(k, map, "drive", 0.22) as f32,
+        asymmetry: fx_param_f64(k, map, "asymmetry", 0.15) as f32,
+        tone: fx_param_f64(k, map, "tone", 0.0) as f32,
+        output_db: fx_param_f64(k, map, "output_db", 0.0) as f32,
+        mix: fx_param_f64(k, map, "mix", 0.6) as f32,
+    }
+}
+
+fn extract_mod_delay_params(map: &BTreeMap<String, f64>) -> ChorusDelayParams {
+    let k = CoreFxKind::ChorusDelay;
+    ChorusDelayParams {
+        note_div: fx_param_f64(k, map, "note_div", 1.0),
+        feedback: fx_param_f64(k, map, "feedback", 0.35) as f32,
+        feedback_cut_hz: fx_param_f64(k, map, "feedback_cut_hz", 4_500.0) as f32,
+        chorus_rate_hz: fx_param_f64(k, map, "chorus_rate_hz", 0.85) as f32,
+        chorus_depth: fx_param_f64(k, map, "chorus_depth", 0.35) as f32,
+        ping_pong: fx_param_f64(k, map, "ping_pong", 1.0) as f32,
+        mix: fx_param_f64(k, map, "mix", 0.25) as f32,
+    }
+}
+
+fn extract_reverb_params(map: &BTreeMap<String, f64>) -> LushReverbParams {
+    let k = CoreFxKind::LushReverb;
+    LushReverbParams {
+        pre_delay_ms: fx_param_f64(k, map, "pre_delay_ms", 18.0) as f32,
+        size: fx_param_f64(k, map, "size", 0.55) as f32,
+        decay: fx_param_f64(k, map, "decay", 1.8) as f32,
+        damping: fx_param_f64(k, map, "damping", 0.65) as f32,
+        width: fx_param_f64(k, map, "width", 1.0) as f32,
+        mix: fx_param_f64(k, map, "mix", 0.22) as f32,
+    }
 }
 
 fn compile_clip_notes(

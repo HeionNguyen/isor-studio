@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use isor_core::{
     BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DeviceId, MAX_BPM, MAX_PPQ, MIN_BPM, PitchClass,
@@ -8,6 +9,10 @@ use isor_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::rack::{
+    CoreRackSpec, MacroBinding, MacroTargetDevice, MacroTargetRef, RESERVED_INSTRUMENT_DEVICE_ID,
+    RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
+};
 use crate::snapshot::{
     ChordEvent, MasterBusSnapshot, SidechainRoute, SongSection, TrackKind,
 };
@@ -115,6 +120,27 @@ pub enum FormatError {
 
     #[error("MIDI note {0} duration_ticks must be >= 1")]
     ZeroNoteDuration(isor_core::NoteId),
+
+    #[error("unknown or invalid rack device kind '{0}'")]
+    UnknownCoreDeviceKind(String),
+
+    #[error("rack FX device identifier '{0}' is reserved")]
+    ReservedDeviceId(String),
+
+    #[error("macro slot {slot} targets unknown FX device '{device}'")]
+    UnknownMacroTargetDevice { slot: u8, device: String },
+
+    #[error("cyclic sidechain routing detected via track '{track_id}' -> '{source_track_id}'")]
+    CyclicSidechain {
+        track_id: String,
+        source_track_id: String,
+    },
+
+    #[error("track '{track_id}' routes sidechain from non-existent track '{source_track_id}'")]
+    DanglingSidechain {
+        track_id: String,
+        source_track_id: String,
+    },
 }
 
 /// Canonicalize `-0.0` to `0.0` and round BPM to `2` decimal places (`docs/04` §1).
@@ -993,6 +1019,8 @@ struct RawInstrumentTomlDto {
     #[serde(default)]
     preset: Option<String>,
     #[serde(default)]
+    sfz: Option<String>,
+    #[serde(default)]
     params: BTreeMap<String, f64>,
 }
 
@@ -1002,6 +1030,8 @@ pub struct InstrumentTomlDto {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfz: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f64>,
 }
@@ -1010,19 +1040,31 @@ impl InstrumentTomlDto {
     pub fn new(
         kind: impl Into<String>,
         preset: Option<String>,
+        params: BTreeMap<String, f64>,
+    ) -> Result<Self, FormatError> {
+        Self::with_sfz(kind, preset, None, params)
+    }
+
+    pub fn with_sfz(
+        kind: impl Into<String>,
+        preset: Option<String>,
+        sfz: Option<String>,
         mut params: BTreeMap<String, f64>,
     ) -> Result<Self, FormatError> {
         let kind = kind.into();
-        if kind.trim().is_empty() {
-            return Err(FormatError::EmptyField {
-                field: "instrument.kind",
-            });
-        }
+        let parsed_kind = RackInstrumentKind::parse(&kind)?;
         if let Some(ref p) = preset
             && p.trim().is_empty()
         {
             return Err(FormatError::EmptyField {
                 field: "instrument.preset",
+            });
+        }
+        if let Some(ref s) = sfz
+            && s.trim().is_empty()
+        {
+            return Err(FormatError::EmptyField {
+                field: "instrument.sfz",
             });
         }
         for (key, val) in &mut params {
@@ -1035,8 +1077,9 @@ impl InstrumentTomlDto {
             *val = round_norm_f64(*val);
         }
         Ok(Self {
-            kind,
+            kind: parsed_kind.wire_id().to_owned(),
             preset,
+            sfz,
             params,
         })
     }
@@ -1046,7 +1089,7 @@ impl TryFrom<RawInstrumentTomlDto> for InstrumentTomlDto {
     type Error = FormatError;
 
     fn try_from(raw: RawInstrumentTomlDto) -> Result<Self, Self::Error> {
-        Self::new(raw.kind, raw.preset, raw.params)
+        Self::with_sfz(raw.kind, raw.preset, raw.sfz, raw.params)
     }
 }
 
@@ -1076,12 +1119,11 @@ impl FxDeviceTomlDto {
         enabled: bool,
         mut params: BTreeMap<String, f64>,
     ) -> Result<Self, FormatError> {
-        let kind = kind.into();
-        if kind.trim().is_empty() {
-            return Err(FormatError::EmptyField {
-                field: "fx_chain.kind",
-            });
+        if id.as_str() == RESERVED_INSTRUMENT_DEVICE_ID {
+            return Err(FormatError::ReservedDeviceId(id.to_string()));
         }
+        let kind = kind.into();
+        let parsed_kind = RackFxKind::parse(&kind)?;
         for (key, val) in &mut params {
             if key.trim().is_empty() {
                 return Err(FormatError::EmptyField {
@@ -1093,7 +1135,7 @@ impl FxDeviceTomlDto {
         }
         Ok(Self {
             id,
-            kind,
+            kind: parsed_kind.wire_id().to_owned(),
             enabled,
             params,
         })
@@ -1139,10 +1181,11 @@ impl MacroTargetTomlDto {
                 field: "macros.targets",
             });
         }
+        let parsed_device = MacroTargetDevice::parse(&device)?;
         validate_f64_range("macros.targets.min", min, -1_000_000.0, 1_000_000.0)?;
         validate_f64_range("macros.targets.max", max, -1_000_000.0, 1_000_000.0)?;
         Ok(Self {
-            device,
+            device: parsed_device.as_str().to_owned(),
             param,
             min: round_norm_f64(min),
             max: round_norm_f64(max),
@@ -1240,65 +1283,159 @@ pub struct RackTomlDto {
 }
 
 impl RackTomlDto {
+    pub fn new(
+        track_id: TrackId,
+        instrument: InstrumentTomlDto,
+        fx_chain: Vec<FxDeviceTomlDto>,
+        macros: Vec<MacroSlotTomlDto>,
+    ) -> Result<Self, FormatError> {
+        let mut dto = Self {
+            schema_version: ISOR_SCHEMA_VERSION,
+            track_id,
+            instrument,
+            fx_chain,
+            macros,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+
     pub fn validate_and_normalize(&mut self) -> Result<(), FormatError> {
         if self.schema_version != ISOR_SCHEMA_VERSION {
             return Err(FormatError::UnsupportedSchemaVersion {
                 found: self.schema_version,
             });
         }
-        if self.instrument.kind.trim().is_empty() {
-            return Err(FormatError::EmptyField {
-                field: "instrument.kind",
-            });
-        }
-        for val in self.instrument.params.values_mut() {
-            validate_f64_range("instrument.params", *val, -1_000_000.0, 1_000_000.0)?;
-            *val = round_norm_f64(*val);
-        }
+        self.instrument = InstrumentTomlDto::with_sfz(
+            self.instrument.kind.clone(),
+            self.instrument.preset.clone(),
+            self.instrument.sfz.clone(),
+            self.instrument.params.clone(),
+        )?;
         let mut fx_ids = BTreeSet::new();
-        for fx in &mut self.fx_chain {
-            if fx.kind.trim().is_empty() {
-                return Err(FormatError::EmptyField {
-                    field: "fx_chain.kind",
-                });
-            }
-            if !fx_ids.insert(fx.id.clone()) {
+        let mut normalized_fx = Vec::with_capacity(self.fx_chain.len());
+        for fx in &self.fx_chain {
+            let clean_fx =
+                FxDeviceTomlDto::new(fx.id.clone(), fx.kind.clone(), fx.enabled, fx.params.clone())?;
+            if !fx_ids.insert(clean_fx.id.clone()) {
                 return Err(FormatError::DuplicateId {
                     kind: "DeviceId",
-                    id: fx.id.to_string(),
+                    id: clean_fx.id.to_string(),
                 });
             }
-            for val in fx.params.values_mut() {
-                validate_f64_range("fx_chain.params", *val, -1_000_000.0, 1_000_000.0)?;
-                *val = round_norm_f64(*val);
-            }
+            normalized_fx.push(clean_fx);
         }
+        self.fx_chain = normalized_fx;
+
         let mut slots = BTreeSet::new();
-        for mac in &mut self.macros {
+        let mut normalized_macros = Vec::with_capacity(self.macros.len());
+        for mac in &self.macros {
             if mac.slot == 0 || mac.slot > MAX_MACRO_SLOTS || !slots.insert(mac.slot) {
                 return Err(FormatError::InvalidMacroSlot(mac.slot));
             }
-            if mac.label.trim().is_empty() {
-                return Err(FormatError::EmptyField {
-                    field: "macros.label",
-                });
-            }
-            validate_f64_range("macros.value", mac.value, 0.0, 1.0)?;
-            mac.value = round_norm_f64(mac.value);
-            for target in &mut mac.targets {
-                if target.device.trim().is_empty() || target.param.trim().is_empty() {
-                    return Err(FormatError::EmptyField {
-                        field: "macros.targets",
+            let clean_mac = MacroSlotTomlDto::new(
+                mac.slot,
+                mac.label.clone(),
+                mac.value,
+                mac.targets.clone(),
+            )?;
+            for target in &clean_mac.targets {
+                if let MacroTargetDevice::Fx(ref dev_id) = MacroTargetDevice::parse(&target.device)?
+                    && !fx_ids.contains(dev_id)
+                {
+                    return Err(FormatError::UnknownMacroTargetDevice {
+                        slot: clean_mac.slot,
+                        device: dev_id.to_string(),
                     });
                 }
-                validate_f64_range("macros.targets.min", target.min, -1_000_000.0, 1_000_000.0)?;
-                validate_f64_range("macros.targets.max", target.max, -1_000_000.0, 1_000_000.0)?;
-                target.min = round_norm_f64(target.min);
-                target.max = round_norm_f64(target.max);
             }
+            normalized_macros.push(clean_mac);
         }
-        self.macros.sort_by_key(|m| m.slot);
+        normalized_macros.sort_by_key(|m| m.slot);
+        self.macros = normalized_macros;
         Ok(())
+    }
+
+    /// Converts this validated `racks/<track_id>.rack.toml` DTO into an immutable [`CoreRackSpec`].
+    pub fn to_core_rack_spec(&self) -> Result<CoreRackSpec, FormatError> {
+        if self.schema_version != ISOR_SCHEMA_VERSION {
+            return Err(FormatError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        let instrument = RackInstrumentSpec::new(
+            RackInstrumentKind::parse(&self.instrument.kind)?,
+            self.instrument.preset.as_deref().map(Arc::from),
+            self.instrument.sfz.as_deref().map(Arc::from),
+            self.instrument.params.clone(),
+        )?;
+        let mut fx_chain = Vec::with_capacity(self.fx_chain.len());
+        for fx in &self.fx_chain {
+            fx_chain.push(RackFxSpec::new(
+                fx.id.clone(),
+                RackFxKind::parse(&fx.kind)?,
+                fx.enabled,
+                fx.params.clone(),
+            )?);
+        }
+        let mut macros = Vec::with_capacity(self.macros.len());
+        for mac in &self.macros {
+            let mut targets = Vec::with_capacity(mac.targets.len());
+            for t in &mac.targets {
+                targets.push(MacroTargetRef::new(
+                    MacroTargetDevice::parse(&t.device)?,
+                    t.param.as_str(),
+                    t.min,
+                    t.max,
+                )?);
+            }
+            macros.push(MacroBinding::new(
+                mac.slot,
+                mac.label.as_str(),
+                mac.value,
+                targets,
+            )?);
+        }
+        CoreRackSpec::new(instrument, fx_chain, macros)
+    }
+
+    /// Projects a [`CoreRackSpec`] into a `0`-byte-drift deterministic `RackTomlDto`.
+    pub fn from_core_rack_spec(track_id: TrackId, spec: &CoreRackSpec) -> Result<Self, FormatError> {
+        spec.validate()?;
+        let instrument = InstrumentTomlDto::with_sfz(
+            spec.instrument.kind.wire_id(),
+            spec.instrument.preset.as_ref().map(ToString::to_string),
+            spec.instrument.sfz.as_ref().map(ToString::to_string),
+            spec.instrument.params.clone(),
+        )?;
+        let mut fx_chain = Vec::with_capacity(spec.fx_chain.len());
+        for fx in spec.fx_chain.iter() {
+            fx_chain.push(FxDeviceTomlDto::new(
+                fx.id.clone(),
+                fx.kind.wire_id(),
+                fx.enabled,
+                fx.params.clone(),
+            )?);
+        }
+        let mut macros = Vec::with_capacity(spec.macros.len());
+        for mac in spec.macros.iter() {
+            let mut targets = Vec::with_capacity(mac.targets.len());
+            for t in mac.targets.iter() {
+                targets.push(MacroTargetTomlDto::new(
+                    t.device.as_str(),
+                    t.param.as_ref(),
+                    t.min,
+                    t.max,
+                )?);
+            }
+            macros.push(MacroSlotTomlDto::new(
+                mac.slot,
+                mac.label.as_ref(),
+                mac.value,
+                targets,
+            )?);
+        }
+        Self::new(track_id, instrument, fx_chain, macros)
     }
 }
 

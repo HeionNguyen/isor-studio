@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use isor_core::{
@@ -11,6 +12,7 @@ use crate::format::{
     MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
     round_db_f32, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
+use crate::rack::CoreRackSpec;
 use crate::score::{CompiledMidiClip, ScoreDiagnostic};
 
 /// Active playback/view slot during non-destructive Musical Diff comparison.
@@ -518,13 +520,15 @@ struct RawTrackSnapshot {
     #[serde(default)]
     hpf_hz: Option<f32>,
     #[serde(default)]
-    sidechain: Option<SidechainRoute>,
-    #[serde(default)]
     register_hint: Option<Arc<str>>,
     #[serde(default)]
     score_file: Option<Arc<str>>,
     #[serde(default)]
     rack_file: Option<Arc<str>>,
+    #[serde(default)]
+    sidechain: Option<SidechainRoute>,
+    #[serde(default)]
+    rack: Option<CoreRackSpec>,
     #[serde(default)]
     clips: Vec<CompiledMidiClip>,
     #[serde(default)]
@@ -536,6 +540,9 @@ fn is_empty_arc_slice<T>(slice: &Arc<[T]>) -> bool {
 }
 
 /// Structural-sharing immutable snapshot of a single track strip and arrangement lane.
+///
+/// Scalar fields precede nested tables (`sidechain`, `rack`, `clips`, `score_diagnostics`)
+/// so `toml::to_string_pretty` always serializes without `ValueAfterTable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawTrackSnapshot")]
 pub struct TrackSnapshot {
@@ -549,13 +556,15 @@ pub struct TrackSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hpf_hz: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sidechain: Option<SidechainRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub register_hint: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_file: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rack_file: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<SidechainRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack: Option<Arc<CoreRackSpec>>,
     #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
     pub clips: Arc<[Arc<CompiledMidiClip>]>,
     #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
@@ -586,10 +595,11 @@ impl TrackSnapshot {
             mute: false,
             solo: false,
             hpf_hz: None,
-            sidechain: None,
             register_hint: None,
             score_file: default_score,
             rack_file: default_rack,
+            sidechain: None,
+            rack: None,
             clips: Arc::from([]),
             score_diagnostics: Arc::from([]),
         })
@@ -601,6 +611,18 @@ impl TrackSnapshot {
         self.register_hint
             .as_ref()
             .is_some_and(|h| h.trim().eq_ignore_ascii_case("percussion"))
+    }
+
+    /// Returns the authored [`CoreRackSpec`] if present, or synthesizes [`CoreRackSpec::default_for_track`].
+    #[must_use]
+    pub fn resolved_rack(&self) -> Arc<CoreRackSpec> {
+        match self.rack {
+            Some(ref r) => Arc::clone(r),
+            None => Arc::new(CoreRackSpec::default_for_track(
+                self.kind,
+                self.is_percussion(),
+            )),
+        }
     }
 
     pub fn validate(&self) -> Result<(), FormatError> {
@@ -619,6 +641,9 @@ impl TrackSnapshot {
             if sc.source_track_id == self.id {
                 return Err(FormatError::SelfSidechain(self.id.to_string()));
             }
+        }
+        if let Some(ref rack) = self.rack {
+            rack.validate()?;
         }
         if let Some(ref hint) = self.register_hint
             && hint.trim().is_empty()
@@ -683,16 +708,128 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
             mute: raw.mute,
             solo: raw.solo,
             hpf_hz: raw.hpf_hz.map(round_db_f32),
-            sidechain: raw.sidechain,
             register_hint: raw.register_hint,
             score_file: raw.score_file,
             rack_file: raw.rack_file,
+            sidechain: raw.sidechain,
+            rack: raw.rack.map(Arc::new),
             clips: Arc::from(arc_clips),
             score_diagnostics: Arc::from(raw.score_diagnostics),
         };
         snap.validate()?;
         Ok(snap)
     }
+}
+
+/// Computes a deterministic stable topological execution order of track indices `[0..tracks.len())`
+/// such that every `sidechain.source_track_id` appears strictly before any track tapping it.
+///
+/// Preserves the original session track order whenever unconstrained, and rejects self-sidechains,
+/// dangling source tracks, duplicate `TrackId`s, and multi-hop sidechain cycles (`A -> B -> A`).
+pub fn topological_sidechain_order(
+    tracks: &[Arc<TrackSnapshot>],
+) -> Result<Vec<usize>, FormatError> {
+    let n = tracks.len();
+    let mut id_to_idx: BTreeMap<&TrackId, usize> = BTreeMap::new();
+    for (idx, trk) in tracks.iter().enumerate() {
+        if id_to_idx.insert(&trk.id, idx).is_some() {
+            return Err(FormatError::DuplicateId {
+                kind: "TrackId",
+                id: trk.id.to_string(),
+            });
+        }
+    }
+
+    let mut dep: Vec<Option<usize>> = Vec::with_capacity(n);
+    for (idx, trk) in tracks.iter().enumerate() {
+        if let Some(ref sc) = trk.sidechain {
+            if sc.source_track_id == trk.id {
+                return Err(FormatError::SelfSidechain(trk.id.to_string()));
+            }
+            let Some(&src_idx) = id_to_idx.get(&sc.source_track_id) else {
+                return Err(FormatError::DanglingSidechain {
+                    track_id: trk.id.to_string(),
+                    source_track_id: sc.source_track_id.to_string(),
+                });
+            };
+            let _ = idx;
+            dep.push(Some(src_idx));
+        } else {
+            dep.push(None);
+        }
+    }
+
+    // 0 = unvisited, 1 = active in current dependency walk, 2 = emitted
+    let mut state = vec![0_u8; n];
+    let mut order = Vec::with_capacity(n);
+    let mut chain = Vec::new();
+
+    for start in 0..n {
+        if state[start] == 2 {
+            continue;
+        }
+        chain.clear();
+        let mut cur = start;
+        loop {
+            state[cur] = 1;
+            chain.push(cur);
+            match dep[cur] {
+                None => break,
+                Some(src) => {
+                    if state[src] == 1 {
+                        return Err(FormatError::CyclicSidechain {
+                            track_id: tracks[cur].id.to_string(),
+                            source_track_id: tracks[src].id.to_string(),
+                        });
+                    }
+                    if state[src] == 2 {
+                        break;
+                    }
+                    cur = src;
+                }
+            }
+        }
+        while let Some(emitted_idx) = chain.pop() {
+            state[emitted_idx] = 2;
+            order.push(emitted_idx);
+        }
+    }
+
+    Ok(order)
+}
+
+/// Returns all candidate `TrackId`s in `tracks` (in session order) that can legally feed
+/// `target_track_id`'s sidechain input without causing a self-sidechain or multi-hop cycle.
+#[must_use]
+pub fn valid_sidechain_sources(
+    tracks: &[Arc<TrackSnapshot>],
+    target_track_id: &TrackId,
+) -> Vec<TrackId> {
+    let Some(target_idx) = tracks.iter().position(|t| t.id == *target_track_id) else {
+        return Vec::new();
+    };
+
+    let mut trial = tracks.to_vec();
+    let base_target = (*tracks[target_idx]).clone();
+    let mut valid = Vec::new();
+
+    for (cand_idx, cand) in tracks.iter().enumerate() {
+        if cand_idx == target_idx || cand.id == *target_track_id {
+            continue;
+        }
+        let mut mutated = base_target.clone();
+        mutated.sidechain = Some(SidechainRoute {
+            source_track_id: cand.id.clone(),
+            amount_db: -3.5,
+            release_ms: 140.0,
+        });
+        trial[target_idx] = Arc::new(mutated);
+        if topological_sidechain_order(&trial).is_ok() {
+            valid.push(cand.id.clone());
+        }
+    }
+
+    valid
 }
 
 #[derive(Clone, Debug, Deserialize)]

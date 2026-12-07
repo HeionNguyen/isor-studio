@@ -3,18 +3,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use isor_core::{
-    BarBeat, ClipId, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_PPQ,
-    MIN_BPM, NoteId, Pitch, RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick, TimeSignature,
-    TrackId,
+    BarBeat, ClipId, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, DeviceId, MAX_BPM,
+    MAX_PPQ, MIN_BPM, NoteId, Pitch, RevisionId, SamplePos, Scale, SectionId, TempoMap, Tick,
+    TimeSignature, TrackId,
 };
 use isor_protocol::{
-    AbSlot, ChordEvent, ChordTrackTomlDto, CompiledMidiClip, DEFAULT_MAX_UNDO_DEPTH, FormatError,
-    HumanizeSpec, ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LiveMidiMessage, LoopRange,
-    MAX_GAIN_DB, MAX_HPF_HZ, MIN_GAIN_DB, MIN_HPF_HZ, MasterBusSnapshot, MasterBusTomlDto,
-    MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary,
-    ProjectCommand, ProtocolError, SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto,
+    AbSlot, ChordEvent, ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec,
+    DEFAULT_CORE_MACRO_LABELS, DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec,
+    ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LiveMidiMessage, LoopRange, MAX_GAIN_DB,
+    MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ,
+    MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusSnapshot,
+    MasterBusTomlDto, MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto,
+    MusicalDiffSummary, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec, RackInstrumentKind,
+    RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto,
     SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection,
     TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
+    round_norm_f64, topological_sidechain_order,
 };
 use isor_score::{
     AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
@@ -66,7 +70,7 @@ struct SerializableSessionState<'a> {
 }
 
 /// Immutable, `Arc`-backed musical document state supporting `O(1)` cloning, Undo/Redo, and A/B Preview forks.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "RawSessionState")]
 pub struct SessionState {
     title: Arc<str>,
@@ -79,6 +83,22 @@ pub struct SessionState {
     sections: Arc<[SongSection]>,
     chords: Arc<[ChordEvent]>,
     tracks: Arc<[Arc<TrackState>]>,
+    default_loop_range: Option<LoopRange>,
+}
+
+impl PartialEq for SessionState {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.bpm == other.bpm
+            && self.time_signature == other.time_signature
+            && self.ppq == other.ppq
+            && self.scale == other.scale
+            && self.tempo_map == other.tempo_map
+            && self.master == other.master
+            && self.sections == other.sections
+            && self.chords == other.chords
+            && self.tracks == other.tracks
+    }
 }
 
 impl Serialize for SessionState {
@@ -136,6 +156,7 @@ impl Default for SessionState {
             sections: Arc::from([]),
             chords: Arc::from([]),
             tracks: Arc::from([]),
+            default_loop_range: None,
         }
     }
 }
@@ -240,6 +261,11 @@ fn validate_tracks(
             with_sf.score_file = Some(Arc::from(format!("{SCORES_DIR}/{}.score", with_sf.id)));
             *trk_arc = Arc::new(with_sf);
         }
+        if trk_arc.rack.is_some() && trk_arc.rack_file.is_none() {
+            let mut with_rf = (**trk_arc).clone();
+            with_rf.rack_file = Some(Arc::from(format!("{RACKS_DIR}/{}.rack.toml", with_rf.id)));
+            *trk_arc = Arc::new(with_rf);
+        }
         trk_arc.validate()?;
         for clip in trk_arc.clips.iter() {
             if clip.ppq != ppq {
@@ -286,6 +312,7 @@ fn validate_tracks(
             }
         }
     }
+    let _ = topological_sidechain_order(tracks)?;
     Ok(())
 }
 
@@ -339,6 +366,7 @@ impl SessionState {
             sections: Arc::from(sorted_sections),
             chords: Arc::from(sorted_chords),
             tracks: Arc::from(tracks),
+            default_loop_range: None,
         })
     }
 
@@ -412,6 +440,7 @@ impl SessionState {
                 register_hint: trk_dto.register_hint.map(Arc::from),
                 score_file: trk_dto.score_file.map(Arc::from),
                 rack_file: trk_dto.rack_file.map(Arc::from),
+                rack: None,
                 clips: Arc::from([]),
                 score_diagnostics: Arc::from([]),
             };
@@ -452,13 +481,18 @@ impl SessionState {
         let mut track_dtos = Vec::with_capacity(self.tracks.len());
         let mut strip_dtos = Vec::with_capacity(self.tracks.len());
         for trk in self.tracks.iter() {
+            let rack_file = match (&trk.rack_file, &trk.rack) {
+                (Some(rf), _) => Some(rf.to_string()),
+                (None, Some(_)) => Some(format!("{RACKS_DIR}/{}.rack.toml", trk.id)),
+                (None, None) => None,
+            };
             track_dtos.push(TrackTomlDto::new(
                 trk.id.clone(),
                 trk.name.to_string(),
                 trk.kind,
                 trk.register_hint.as_ref().map(ToString::to_string),
                 trk.score_file.as_ref().map(ToString::to_string),
-                trk.rack_file.as_ref().map(ToString::to_string),
+                rack_file,
             )?);
 
             let sidechain_source = match trk.sidechain {
@@ -555,6 +589,23 @@ impl SessionState {
     #[must_use]
     pub fn track(&self, track_id: &TrackId) -> Option<&Arc<TrackState>> {
         self.tracks.iter().find(|t| t.id == *track_id)
+    }
+
+    #[must_use]
+    pub const fn default_loop_range(&self) -> Option<LoopRange> {
+        self.default_loop_range
+    }
+
+    pub fn with_default_loop_range(
+        &self,
+        loop_range: Option<LoopRange>,
+    ) -> Result<Self, ProtocolError> {
+        if let Some(ref lr) = loop_range {
+            lr.validate()?;
+        }
+        let mut next = self.clone();
+        next.default_loop_range = loop_range;
+        Ok(next)
     }
 
     #[must_use]
@@ -874,10 +925,12 @@ impl SessionState {
             None => None,
         };
 
-        self.map_single_track(track_id, |trk| {
+        let next = self.map_single_track(track_id, |trk| {
             trk.sidechain = normalized;
             Ok(())
-        })
+        })?;
+        let _ = topological_sidechain_order(&next.tracks)?;
+        Ok(next)
     }
 
     pub fn with_master_gain_db(&self, gain_db: f32) -> Result<Self, ProtocolError> {
@@ -1582,6 +1635,331 @@ impl SessionState {
             Ok(next_clip)
         })
     }
+
+    // --- Built-in Core Rack & 8-Knob Smart Macro Mutations (Slice 04) ---
+
+    fn map_track_rack<F>(&self, track_id: &TrackId, f: F) -> Result<Self, ProtocolError>
+    where
+        F: FnOnce(&mut CoreRackSpec) -> Result<(), ProtocolError>,
+    {
+        self.map_single_track(track_id, |trk| {
+            let mut next_rack = (*trk.resolved_rack()).clone();
+            f(&mut next_rack)?;
+            next_rack.validate()?;
+            if trk.rack_file.is_none() {
+                trk.rack_file = Some(Arc::from(format!("{RACKS_DIR}/{track_id}.rack.toml")));
+            }
+            trk.rack = Some(Arc::new(next_rack));
+            Ok(())
+        })
+    }
+
+    pub fn with_track_rack(
+        &self,
+        track_id: &TrackId,
+        rack: Option<CoreRackSpec>,
+    ) -> Result<Self, ProtocolError> {
+        if let Some(ref spec) = rack {
+            spec.validate()?;
+        }
+        self.map_single_track(track_id, |trk| {
+            match rack {
+                Some(spec) => {
+                    if trk.rack_file.is_none() {
+                        trk.rack_file =
+                            Some(Arc::from(format!("{RACKS_DIR}/{track_id}.rack.toml")));
+                    }
+                    trk.rack = Some(Arc::new(spec));
+                }
+                None => {
+                    trk.rack = None;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn with_rack_instrument(
+        &self,
+        track_id: &TrackId,
+        instrument: RackInstrumentSpec,
+    ) -> Result<Self, ProtocolError> {
+        instrument.validate()?;
+        self.map_track_rack(track_id, |rack| {
+            let mut next_macros = rack.macros.to_vec();
+            for binding in &mut next_macros {
+                let kept: Vec<MacroTargetRef> = binding
+                    .targets
+                    .iter()
+                    .filter(|t| match t.device {
+                        MacroTargetDevice::Fx(_) => true,
+                        MacroTargetDevice::Instrument => match instrument.kind {
+                            RackInstrumentKind::Core(core_kind) => {
+                                core_kind.param_descriptor(&t.param).is_some()
+                                    || instrument.params.contains_key(t.param.as_ref())
+                            }
+                            RackInstrumentKind::ExternalPlugin(_) => !t.param.trim().is_empty(),
+                        },
+                    })
+                    .cloned()
+                    .collect();
+                binding.targets = Arc::from(kept);
+            }
+            *rack = CoreRackSpec::new(instrument, rack.fx_chain.to_vec(), next_macros)?;
+            Ok(())
+        })
+    }
+
+    pub fn with_rack_instrument_param(
+        &self,
+        track_id: &TrackId,
+        param: &str,
+        value: f64,
+    ) -> Result<Self, ProtocolError> {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::Format(FormatError::EmptyField {
+                field: "instrument.params.key",
+            }));
+        }
+        validate_f64_range(
+            "instrument.params",
+            value,
+            MIN_RACK_PARAM_VALUE,
+            MAX_RACK_PARAM_VALUE,
+        )?;
+        let rounded = round_norm_f64(value);
+        let key = trimmed.to_owned();
+        self.map_track_rack(track_id, |rack| {
+            rack.instrument.params.insert(key, rounded);
+            Ok(())
+        })
+    }
+
+    pub fn with_added_rack_fx(
+        &self,
+        track_id: &TrackId,
+        fx: RackFxSpec,
+        index: Option<usize>,
+    ) -> Result<Self, ProtocolError> {
+        fx.validate()?;
+        self.map_track_rack(track_id, |rack| {
+            if rack.fx_chain.iter().any(|existing| existing.id == fx.id) {
+                return Err(ProtocolError::Format(FormatError::DuplicateId {
+                    kind: "DeviceId",
+                    id: fx.id.to_string(),
+                }));
+            }
+            let mut chain = rack.fx_chain.to_vec();
+            match index {
+                Some(idx) => {
+                    if idx > chain.len() {
+                        return Err(ProtocolError::InvalidCommand(format!(
+                            "FX insert index {idx} out of bounds ({})",
+                            chain.len()
+                        )));
+                    }
+                    chain.insert(idx, fx);
+                }
+                None => chain.push(fx),
+            }
+            *rack = CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+            Ok(())
+        })
+    }
+
+    pub fn with_removed_rack_fx(
+        &self,
+        track_id: &TrackId,
+        device_id: &DeviceId,
+    ) -> Result<Self, ProtocolError> {
+        self.map_track_rack(track_id, |rack| {
+            let prev_len = rack.fx_chain.len();
+            let next_chain: Vec<RackFxSpec> = rack
+                .fx_chain
+                .iter()
+                .filter(|f| f.id != *device_id)
+                .cloned()
+                .collect();
+            if next_chain.len() == prev_len {
+                return Err(ProtocolError::NotFound {
+                    kind: "DeviceId",
+                    id: device_id.to_string(),
+                });
+            }
+            let removed_target = MacroTargetDevice::Fx(device_id.clone());
+            let mut next_macros = rack.macros.to_vec();
+            for binding in &mut next_macros {
+                let kept: Vec<MacroTargetRef> = binding
+                    .targets
+                    .iter()
+                    .filter(|t| t.device != removed_target)
+                    .cloned()
+                    .collect();
+                binding.targets = Arc::from(kept);
+            }
+            *rack = CoreRackSpec::new(rack.instrument.clone(), next_chain, next_macros)?;
+            Ok(())
+        })
+    }
+
+    pub fn with_reordered_rack_fx(
+        &self,
+        track_id: &TrackId,
+        device_id: &DeviceId,
+        target_index: usize,
+    ) -> Result<Self, ProtocolError> {
+        self.map_track_rack(track_id, |rack| {
+            let mut chain = rack.fx_chain.to_vec();
+            let from_idx = chain
+                .iter()
+                .position(|f| f.id == *device_id)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "DeviceId",
+                    id: device_id.to_string(),
+                })?;
+            if target_index >= chain.len() {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "FX reorder index {target_index} out of bounds ({})",
+                    chain.len()
+                )));
+            }
+            let item = chain.remove(from_idx);
+            chain.insert(target_index, item);
+            *rack = CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+            Ok(())
+        })
+    }
+
+    pub fn with_rack_fx_enabled(
+        &self,
+        track_id: &TrackId,
+        device_id: &DeviceId,
+        enabled: bool,
+    ) -> Result<Self, ProtocolError> {
+        self.map_track_rack(track_id, |rack| {
+            let mut chain = rack.fx_chain.to_vec();
+            let fx_slot = chain
+                .iter_mut()
+                .find(|f| f.id == *device_id)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "DeviceId",
+                    id: device_id.to_string(),
+                })?;
+            fx_slot.enabled = enabled;
+            rack.fx_chain = Arc::from(chain);
+            Ok(())
+        })
+    }
+
+    pub fn with_rack_fx_param(
+        &self,
+        track_id: &TrackId,
+        device_id: &DeviceId,
+        param: &str,
+        value: f64,
+    ) -> Result<Self, ProtocolError> {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            return Err(ProtocolError::Format(FormatError::EmptyField {
+                field: "fx_chain.params.key",
+            }));
+        }
+        validate_f64_range(
+            "fx_chain.params",
+            value,
+            MIN_RACK_PARAM_VALUE,
+            MAX_RACK_PARAM_VALUE,
+        )?;
+        let rounded = round_norm_f64(value);
+        let key = trimmed.to_owned();
+        self.map_track_rack(track_id, |rack| {
+            let mut chain = rack.fx_chain.to_vec();
+            let fx_slot = chain
+                .iter_mut()
+                .find(|f| f.id == *device_id)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "DeviceId",
+                    id: device_id.to_string(),
+                })?;
+            fx_slot.params.insert(key, rounded);
+            rack.fx_chain = Arc::from(chain);
+            Ok(())
+        })
+    }
+
+    pub fn with_macro_value(
+        &self,
+        track_id: &TrackId,
+        slot: u8,
+        value: f64,
+    ) -> Result<Self, ProtocolError> {
+        if slot == 0 || slot > MAX_MACRO_SLOTS {
+            return Err(ProtocolError::Format(FormatError::InvalidMacroSlot(slot)));
+        }
+        validate_f64_range("macros.value", value, 0.0, 1.0)?;
+        let rounded = round_norm_f64(value);
+        self.map_track_rack(track_id, |rack| {
+            let mut macros = rack.macros.to_vec();
+            if let Some(existing) = macros.iter_mut().find(|m| m.slot == slot) {
+                existing.value = rounded;
+            } else {
+                let label = DEFAULT_CORE_MACRO_LABELS
+                    .get(usize::from(slot.saturating_sub(1)))
+                    .copied()
+                    .unwrap_or("Macro");
+                macros.push(MacroBinding::new(slot, label, rounded, Vec::new())?);
+                macros.sort_by_key(|m| m.slot);
+            }
+            *rack = CoreRackSpec::new(rack.instrument.clone(), rack.fx_chain.to_vec(), macros)?;
+            Ok(())
+        })
+    }
+
+    pub fn with_macro_binding(
+        &self,
+        track_id: &TrackId,
+        binding: MacroBinding,
+    ) -> Result<Self, ProtocolError> {
+        binding.validate()?;
+        self.map_track_rack(track_id, |rack| {
+            let mut macros = rack.macros.to_vec();
+            if let Some(existing) = macros.iter_mut().find(|m| m.slot == binding.slot) {
+                *existing = binding;
+            } else {
+                macros.push(binding);
+            }
+            *rack = CoreRackSpec::new(rack.instrument.clone(), rack.fx_chain.to_vec(), macros)?;
+            Ok(())
+        })
+    }
+
+    pub fn with_removed_macro_binding(
+        &self,
+        track_id: &TrackId,
+        slot: u8,
+    ) -> Result<Self, ProtocolError> {
+        if slot == 0 || slot > MAX_MACRO_SLOTS {
+            return Err(ProtocolError::Format(FormatError::InvalidMacroSlot(slot)));
+        }
+        self.map_track_rack(track_id, |rack| {
+            let prev_len = rack.macros.len();
+            let filtered: Vec<MacroBinding> = rack
+                .macros
+                .iter()
+                .filter(|m| m.slot != slot)
+                .cloned()
+                .collect();
+            if filtered.len() == prev_len {
+                return Err(ProtocolError::NotFound {
+                    kind: "MacroSlot",
+                    id: slot.to_string(),
+                });
+            }
+            *rack = CoreRackSpec::new(rack.instrument.clone(), rack.fx_chain.to_vec(), filtered)?;
+            Ok(())
+        })
+    }
 }
 
 
@@ -1720,6 +2098,7 @@ impl SessionStore {
     #[must_use]
     pub fn with_max_undo_depth(initial_state: SessionState, max_undo_depth: usize) -> Self {
         let cap = max_undo_depth.max(1);
+        let initial_loop = initial_state.default_loop_range();
         Self {
             revision_id: RevisionId::INITIAL,
             base_state: initial_state,
@@ -1729,7 +2108,7 @@ impl SessionStore {
             redo_stack: Vec::new(),
             max_undo_depth: cap,
             is_playing: false,
-            loop_range: None,
+            loop_range: initial_loop,
             playhead_samples: SamplePos::ZERO,
             project_path: None,
         }
@@ -2100,6 +2479,88 @@ impl SessionStore {
             } => {
                 self.mutate_target_state(next_rev, |s| {
                     s.with_clip_groove_humanize(&track_id, &clip_id, groove.as_deref(), humanize)
+                })?;
+            }
+            ProjectCommand::SetTrackRack { track_id, rack } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_rack(&track_id, rack))?;
+            }
+            ProjectCommand::SetRackInstrument {
+                track_id,
+                instrument,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_rack_instrument(&track_id, instrument)
+                })?;
+            }
+            ProjectCommand::SetRackInstrumentParam {
+                track_id,
+                param,
+                value,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_rack_instrument_param(&track_id, &param, value)
+                })?;
+            }
+            ProjectCommand::AddRackFx {
+                track_id,
+                fx,
+                index,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_added_rack_fx(&track_id, fx, index)
+                })?;
+            }
+            ProjectCommand::RemoveRackFx {
+                track_id,
+                device_id,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_removed_rack_fx(&track_id, &device_id)
+                })?;
+            }
+            ProjectCommand::ReorderRackFx {
+                track_id,
+                device_id,
+                target_index,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_reordered_rack_fx(&track_id, &device_id, target_index)
+                })?;
+            }
+            ProjectCommand::SetRackFxEnabled {
+                track_id,
+                device_id,
+                enabled,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_rack_fx_enabled(&track_id, &device_id, enabled)
+                })?;
+            }
+            ProjectCommand::SetRackFxParam {
+                track_id,
+                device_id,
+                param,
+                value,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_rack_fx_param(&track_id, &device_id, &param, value)
+                })?;
+            }
+            ProjectCommand::SetMacroValue {
+                track_id,
+                slot,
+                value,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_macro_value(&track_id, slot, value)
+                })?;
+            }
+            ProjectCommand::SetMacroBinding { track_id, binding } => {
+                self.mutate_target_state(next_rev, |s| s.with_macro_binding(&track_id, binding))?;
+            }
+            ProjectCommand::RemoveMacroBinding { track_id, slot } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_removed_macro_binding(&track_id, slot)
                 })?;
             }
             ProjectCommand::BeginPreview { summary } => {

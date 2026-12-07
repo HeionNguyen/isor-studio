@@ -1222,3 +1222,831 @@ fn slice03_atomic_telemetry_bank_master_meter_view_and_ephemeral_send_live_midi(
 
     Ok(())
 }
+
+#[test]
+fn slice04_core_rack_toml_zero_byte_drift_descriptors_and_serde_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+    use isor_core::{ClipId, DeviceId, NoteId, Pitch, Tick};
+    use isor_protocol::{
+        CompiledMidiClip, CompiledMidiNote, CoreFxKind, CoreInstrumentKind, CoreRackSpec,
+        DEFAULT_CORE_MACRO_LABELS, DelaySyncDivision, FormatError, GridResolution, HumanizeSpec,
+        MacroBinding, MacroTargetDevice, MacroTargetRef, RackFxKind, RackFxSpec,
+        RackInstrumentKind, RackInstrumentSpec, ScoreClipMode, ScoreDiagnostic,
+        ScoreDiagnosticKind, ScoreDiagnosticSeverity, ScoreSpan, TrackSnapshot,
+    };
+
+    assert_eq!(
+        DEFAULT_CORE_MACRO_LABELS,
+        [
+            "Warmth",
+            "Brightness",
+            "Punch",
+            "Space",
+            "Drive",
+            "Movement",
+            "Width",
+            "Air",
+        ]
+    );
+
+    // 1. Validate all 4 CoreInstrumentKinds & 5 CoreFxKinds canonical parameter tables.
+    for inst in CoreInstrumentKind::ALL {
+        assert_eq!(CoreInstrumentKind::from_wire_id(inst.wire_id()), Some(inst));
+        assert!(!inst.display_name().is_empty());
+        let params = inst.canonical_params();
+        assert!(!params.is_empty());
+        for desc in params {
+            assert!(desc.min.is_finite() && desc.max.is_finite() && desc.default.is_finite());
+            assert!(desc.min <= desc.default && desc.default <= desc.max);
+            assert_eq!(inst.param_descriptor(desc.key), Some(desc));
+            let norm = desc.normalize(desc.default);
+            assert!((0.0..=1.0).contains(&norm));
+            let round = desc.denormalize(norm);
+            assert!((round - desc.default).abs() < 1e-6);
+            assert_eq!(desc.clamp_value(f64::NAN), desc.default);
+            assert_eq!(desc.denormalize(f64::INFINITY), desc.default);
+        }
+    }
+
+    for fx in CoreFxKind::ALL {
+        assert_eq!(CoreFxKind::from_wire_id(fx.wire_id()), Some(fx));
+        assert!(!fx.display_name().is_empty());
+        let params = fx.canonical_params();
+        assert!(!params.is_empty());
+        for desc in params {
+            assert!(desc.min.is_finite() && desc.max.is_finite() && desc.default.is_finite());
+            assert!(desc.min <= desc.default && desc.default <= desc.max);
+            assert_eq!(fx.param_descriptor(desc.key), Some(desc));
+        }
+    }
+    assert!(CoreFxKind::SidechainComp.param_descriptor("use_sidechain").is_some());
+    assert!(CoreFxKind::ChorusDelay.param_descriptor("note_div").is_some());
+    assert!(CoreFxKind::ChorusDelay.param_descriptor("feedback_cut_hz").is_some());
+
+    // DelaySyncDivision round-trips & bounds.
+    assert_eq!(
+        DelaySyncDivision::ALL,
+        [
+            DelaySyncDivision::Quarter,
+            DelaySyncDivision::DottedEighth,
+            DelaySyncDivision::Sixteenth,
+        ]
+    );
+    assert_eq!(DelaySyncDivision::Quarter.beats(), 1.0);
+    assert_eq!(DelaySyncDivision::Quarter.label(), "1/4");
+    assert_eq!(DelaySyncDivision::DottedEighth.beats(), 0.75);
+    assert_eq!(DelaySyncDivision::DottedEighth.label(), "1/8D");
+    assert_eq!(DelaySyncDivision::Sixteenth.beats(), 0.25);
+    assert_eq!(DelaySyncDivision::Sixteenth.label(), "1/16");
+    for div in DelaySyncDivision::ALL {
+        assert_eq!(DelaySyncDivision::from_param_value(div.to_param_value()), div);
+    }
+    assert_eq!(
+        DelaySyncDivision::from_param_value(f64::NAN),
+        DelaySyncDivision::DottedEighth
+    );
+
+    // 2. 0-byte-drift TOML round-trips across default racks, inline sfz, external plugins, and inverted macros.
+    let rhodes_id = TrackId::new("trk_rhodes")?;
+    for (kind, is_perc) in [
+        (TrackKind::Midi, true),
+        (TrackKind::Midi, false),
+        (TrackKind::Audio, false),
+    ] {
+        let default_spec = CoreRackSpec::default_for_track(kind, is_perc);
+        default_spec.validate()?;
+        assert_eq!(default_spec.macros.len(), 8);
+        let dto = RackTomlDto::from_core_rack_spec(rhodes_id.clone(), &default_spec)?;
+        let toml_1 = toml::to_string_pretty(&dto)?;
+        let dto_2: RackTomlDto = toml::from_str(&toml_1)?;
+        let spec_2 = dto_2.to_core_rack_spec()?;
+        assert_eq!(spec_2, default_spec);
+        let dto_3 = RackTomlDto::from_core_rack_spec(rhodes_id.clone(), &spec_2)?;
+        let toml_2 = toml::to_string_pretty(&dto_3)?;
+        assert_eq!(toml_1.as_bytes(), toml_2.as_bytes());
+    }
+
+    // Inline .sfz before params + inverted macro min > max + external CLAP/VST3 FX.
+    let sfz_rack_toml = r#"
+schema_version = 1
+track_id = "trk_rhodes"
+
+[instrument]
+kind = "core.inst.keys"
+preset = "vintage-mk1-warm"
+sfz = "<group> ampeg_release=0.42\n<region> sample=*rhodes lokey=36 hikey=96 pitch_keycenter=60"
+params = { release_ms = 420.0, tine_bell = 0.2800, tremolo_depth = 0.3500 }
+
+[[fx_chain]]
+id = "fx_sat"
+kind = "core.fx.sat"
+enabled = true
+params = { drive = 0.2200, mix = 0.6000, tone = -0.1500 }
+
+[[fx_chain]]
+id = "fx_ext_eq"
+kind = "clap:com.fabfilter.pro-q3"
+enabled = false
+params = { band1_gain = 1.2500 }
+
+[[macros]]
+slot = 4
+label = "Space"
+value = 0.5000
+
+[[macros]]
+slot = 1
+label = "Warmth"
+value = 0.4500
+targets = [
+  { device = "fx_sat", param = "drive", min = 0.0500, max = 0.6500 },
+  { device = "instrument", param = "tine_bell", min = 0.5000, max = 0.1500 },
+]
+"#;
+    let parsed_dto: RackTomlDto = toml::from_str(sfz_rack_toml)?;
+    assert_eq!(parsed_dto.macros[0].slot, 1);
+    assert_eq!(parsed_dto.macros[1].slot, 4);
+    let core_spec = parsed_dto.to_core_rack_spec()?;
+    assert!(core_spec.instrument.sfz.is_some());
+    assert_eq!(core_spec.fx_chain[1].kind, RackFxKind::parse("clap:com.fabfilter.pro-q3")?);
+
+    let dto_ser_1 = toml::to_string_pretty(&parsed_dto)?;
+    let reparsed_dto: RackTomlDto = toml::from_str(&dto_ser_1)?;
+    let round_dto = RackTomlDto::from_core_rack_spec(rhodes_id.clone(), &reparsed_dto.to_core_rack_spec()?)?;
+    let dto_ser_2 = toml::to_string_pretty(&round_dto)?;
+    assert_eq!(dto_ser_1.as_bytes(), dto_ser_2.as_bytes());
+
+    let spec_ser_1 = toml::to_string_pretty(&core_spec)?;
+    let reparsed_spec: CoreRackSpec = toml::from_str(&spec_ser_1)?;
+    assert_eq!(reparsed_spec, core_spec);
+    let spec_ser_2 = toml::to_string_pretty(&reparsed_spec)?;
+    assert_eq!(spec_ser_1.as_bytes(), spec_ser_2.as_bytes());
+
+    // Backward-compatible InstrumentTomlDto::new omits sfz cleanly.
+    let legacy_inst = InstrumentTomlDto::new("core.inst.poly", Some("warm-pad".to_owned()), BTreeMap::new())?;
+    assert!(legacy_inst.sfz.is_none());
+    assert!(!toml::to_string_pretty(&legacy_inst)?.contains("sfz"));
+
+    // TrackSnapshot with sidechain + register_hint + rack + clips + score_diagnostics serializes without ValueAfterTable.
+    let mut full_trk = TrackSnapshot::new(rhodes_id.clone(), "Rhodes", TrackKind::Midi)?;
+    full_trk.register_hint = Some(Arc::from("C3..C5"));
+    full_trk.hpf_hz = Some(90.0);
+    full_trk.sidechain = Some(SidechainRoute::new(TrackId::new("trk_drums")?, -4.5, 140.0)?);
+    full_trk.rack = Some(Arc::new(core_spec.clone()));
+    full_trk.clips = Arc::from([Arc::new(CompiledMidiClip::new(
+        ClipId::new("clip_1")?,
+        "Intro",
+        1,
+        4,
+        None,
+        ScoreClipMode::Voicing,
+        GridResolution::Sixteenth,
+        None,
+        960,
+        HumanizeSpec::default(),
+        vec![CompiledMidiNote::new_authored(
+            NoteId::new(1),
+            Pitch::MIDDLE_C,
+            Tick::ZERO,
+            960,
+            96,
+        )?],
+    )?)]);
+    full_trk.score_diagnostics = Arc::from([ScoreDiagnostic::new(
+        ScoreDiagnosticSeverity::Warning,
+        ScoreDiagnosticKind::ScaleLockOutOfKey,
+        ScoreSpan::point(2, 1)?,
+        None,
+        "test warning",
+        None,
+    )?]);
+    let trk_toml_1 = toml::to_string_pretty(&full_trk)?;
+    let full_trk_2: TrackSnapshot = toml::from_str(&trk_toml_1)?;
+    assert_eq!(full_trk_2, full_trk);
+    assert_eq!(toml::to_string_pretty(&full_trk_2)?.as_bytes(), trk_toml_1.as_bytes());
+
+    // 3. #[serde(try_from)] invariant rejections on device kinds, reserved IDs, duplicates, NaN/Inf, and dangling targets.
+    assert!(RackInstrumentKind::parse("clap:com.u-he.diva").is_ok());
+    assert!(RackInstrumentKind::parse("vst3:com.xfer.serum").is_ok());
+    assert!(matches!(
+        RackInstrumentKind::parse("core.inst.fake"),
+        Err(FormatError::UnknownCoreDeviceKind(_))
+    ));
+    assert!(matches!(
+        RackInstrumentKind::parse("core.fx.eq4"),
+        Err(FormatError::UnknownCoreDeviceKind(_))
+    ));
+    assert!(matches!(
+        RackFxKind::parse("core.fx.fake"),
+        Err(FormatError::UnknownCoreDeviceKind(_))
+    ));
+    assert!(matches!(
+        RackFxKind::parse("core.inst.drum"),
+        Err(FormatError::UnknownCoreDeviceKind(_))
+    ));
+    for bad_plugin in ["au:apple.synth", "clap:", "vst3:   ", "clap:bad id", " clap:trimmed"] {
+        assert!(matches!(
+            RackInstrumentKind::parse(bad_plugin),
+            Err(FormatError::UnknownCoreDeviceKind(_))
+        ));
+        assert!(matches!(
+            RackFxKind::parse(bad_plugin),
+            Err(FormatError::UnknownCoreDeviceKind(_))
+        ));
+    }
+
+    // Reserved "instrument" DeviceId in RackFxSpec & FxDeviceTomlDto.
+    assert!(matches!(
+        RackFxSpec::core(DeviceId::new("instrument")?, CoreFxKind::LushReverb, true),
+        Err(FormatError::ReservedDeviceId(_))
+    ));
+    assert!(
+        toml::from_str::<CoreRackSpec>(
+            r#"
+[instrument]
+kind = "core.inst.keys"
+[[fx_chain]]
+id = "instrument"
+kind = "core.fx.eq4"
+enabled = true
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        toml::from_str::<CoreRackSpec>(
+            r#"
+[instrument]
+kind = "core.inst.fake"
+"#
+        )
+        .is_err()
+    );
+    // Duplicate FX DeviceIds.
+    assert!(
+        toml::from_str::<CoreRackSpec>(
+            r#"
+[instrument]
+kind = "core.inst.poly"
+[[fx_chain]]
+id = "fx_1"
+kind = "core.fx.eq4"
+enabled = true
+[[fx_chain]]
+id = "fx_1"
+kind = "core.fx.sat"
+enabled = true
+"#
+        )
+        .is_err()
+    );
+    // Dangling macro FX target (tested on both CoreRackSpec and RackTomlDto).
+    let dangling_macro_body = r#"
+[instrument]
+kind = "core.inst.keys"
+[[fx_chain]]
+id = "fx_sat"
+kind = "core.fx.sat"
+enabled = true
+[[macros]]
+slot = 1
+label = "Warmth"
+value = 0.5
+targets = [{ device = "fx_missing", param = "drive", min = 0.0, max = 1.0 }]
+"#;
+    assert!(toml::from_str::<CoreRackSpec>(dangling_macro_body).is_err());
+    assert!(
+        toml::from_str::<RackTomlDto>(&format!(
+            "schema_version = 1\ntrack_id = \"trk_1\"\n{dangling_macro_body}"
+        ))
+        .is_err()
+    );
+
+    // Out-of-range macro slots, duplicate macro slots, and NaN / Inf rejections.
+    assert!(MacroBinding::new(0, "Bad", 0.5, vec![]).is_err());
+    assert!(MacroBinding::new(9, "Bad", 0.5, vec![]).is_err());
+    assert!(MacroBinding::new(1, "Bad", f64::NAN, vec![]).is_err());
+    assert!(MacroBinding::new(1, "Bad", f64::INFINITY, vec![]).is_err());
+    assert!(MacroTargetRef::new(MacroTargetDevice::Instrument, "cutoff_hz", f64::NAN, 1.0).is_err());
+    assert!(
+        MacroTargetRef::new(
+            MacroTargetDevice::Instrument,
+            "cutoff_hz",
+            0.0,
+            f64::NEG_INFINITY,
+        )
+        .is_err()
+    );
+
+    let mut nan_params = BTreeMap::new();
+    nan_params.insert("drive".to_owned(), f64::NAN);
+    assert!(
+        RackInstrumentSpec::new(
+            RackInstrumentKind::Core(CoreInstrumentKind::Keys),
+            None,
+            None,
+            nan_params,
+        )
+        .is_err()
+    );
+
+    let m1 = MacroBinding::new(2, "Two", 0.5, vec![])?;
+    let m2 = MacroBinding::new(2, "DupTwo", 0.7, vec![])?;
+    assert!(matches!(
+        CoreRackSpec::new(RackInstrumentSpec::core(CoreInstrumentKind::Drum), vec![], vec![m1, m2]),
+        Err(FormatError::InvalidMacroSlot(2))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn slice04_effective_params_macro_evaluation_and_sidechain_dag_topology()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+    use isor_core::DeviceId;
+    use isor_protocol::{
+        CoreFxKind, CoreInstrumentKind, CoreRackSpec, FormatError, MacroBinding, MacroTargetDevice,
+        MacroTargetRef, RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
+        TrackSnapshot, topological_sidechain_order, valid_sidechain_sources,
+    };
+
+    // 1. Effective instrument & FX parameter evaluation order:
+    // canonical defaults -> explicit params -> macro bindings in ascending slot 1..=8 order.
+    let fx_sat_id = DeviceId::new("fx_sat")?;
+    let fx_ghost_id = DeviceId::new("fx_ghost")?;
+
+    let mut inst_overrides = BTreeMap::new();
+    inst_overrides.insert("release_ms".to_owned(), 610.0);
+    inst_overrides.insert("tine_bell".to_owned(), 0.9); // will be overridden by Macro 1 & Macro 5!
+
+    let mut sat_overrides = BTreeMap::new();
+    sat_overrides.insert("mix".to_owned(), 0.8);
+
+    let inst = RackInstrumentSpec::new(
+        RackInstrumentKind::Core(CoreInstrumentKind::Keys),
+        Some(Arc::from("vintage-mk1-warm")),
+        None,
+        inst_overrides,
+    )?;
+    let sat = RackFxSpec::new(
+        fx_sat_id.clone(),
+        RackFxKind::Core(CoreFxKind::TapeSaturator),
+        true,
+        sat_overrides,
+    )?;
+
+    // Intentionally pass slot 5 before slot 1 into CoreRackSpec::new to verify deterministic slot sorting.
+    let slot_5 = MacroBinding::new(
+        5,
+        "Drive",
+        0.5,
+        vec![
+            MacroTargetRef::new(MacroTargetDevice::Fx(fx_sat_id.clone()), "drive", 0.2, 0.8)?,
+            // Inverted target on tine_bell (0.6 -> 0.2 at 0.5 => 0.4), overriding slot 1!
+            MacroTargetRef::new(MacroTargetDevice::Instrument, "tine_bell", 0.6, 0.2)?,
+        ],
+    )?;
+    let slot_1 = MacroBinding::new(
+        1,
+        "Warmth",
+        1.0,
+        vec![
+            MacroTargetRef::new(MacroTargetDevice::Instrument, "tine_bell", 0.1, 0.2)?,
+            // Inverted target on tone (0.3 -> -0.5 at 1.0 => -0.5)
+            MacroTargetRef::new(MacroTargetDevice::Fx(fx_sat_id.clone()), "tone", 0.3, -0.5)?,
+        ],
+    )?;
+
+    let rack = CoreRackSpec::new(inst, vec![sat], vec![slot_5, slot_1])?;
+    assert_eq!(rack.macros[0].slot, 1);
+    assert_eq!(rack.macros[1].slot, 5);
+
+    let eff_inst = rack.effective_instrument_params();
+    assert_eq!(eff_inst.get("release_ms"), Some(&610.0)); // explicit override
+    assert_eq!(eff_inst.get("tremolo_rate_hz"), Some(&4.2)); // canonical Core default
+    assert_eq!(eff_inst.get("tine_bell"), Some(&0.4)); // slot 5 overrides slot 1
+
+    let eff_sat = rack
+        .effective_fx_params(&fx_sat_id)
+        .ok_or("expected fx_sat effective params")?;
+    assert_eq!(eff_sat.get("mix"), Some(&0.8)); // explicit override
+    assert_eq!(eff_sat.get("asymmetry"), Some(&0.15)); // canonical Core default
+    assert_eq!(eff_sat.get("drive"), Some(&0.5)); // slot 5
+    assert_eq!(eff_sat.get("tone"), Some(&-0.5)); // slot 1 inverted
+
+    assert!(rack.effective_fx_params(&fx_ghost_id).is_none());
+    assert_eq!(rack.macro_value_or_default(1), (Arc::from("Warmth"), 1.0));
+    assert_eq!(rack.macro_value_or_default(2), (Arc::from("Brightness"), 0.5));
+    assert_eq!(rack.macro_value_or_default(0), (Arc::from("Macro"), 0.5));
+    assert_eq!(rack.macro_value_or_default(99), (Arc::from("Macro"), 0.5));
+
+    // 2. Topological sidechain ordering & valid_sidechain_sources.
+    let id_0 = TrackId::new("trk_0")?;
+    let id_1 = TrackId::new("trk_1")?;
+    let id_2 = TrackId::new("trk_2")?;
+    let id_3 = TrackId::new("trk_3")?;
+
+    let t0 = Arc::new(TrackSnapshot::new(id_0.clone(), "Bass", TrackKind::Midi)?);
+    let t1 = Arc::new(TrackSnapshot::new(id_1.clone(), "Keys", TrackKind::Midi)?);
+    let t2 = Arc::new(TrackSnapshot::new(id_2.clone(), "Drums", TrackKind::Midi)?);
+    let t3 = Arc::new(TrackSnapshot::new(id_3.clone(), "Pad", TrackKind::Midi)?);
+
+    // Unconstrained: preserves exact [0, 1, 2, 3] order.
+    let indep = vec![Arc::clone(&t0), Arc::clone(&t1), Arc::clone(&t2), Arc::clone(&t3)];
+    assert_eq!(topological_sidechain_order(&indep)?, vec![0, 1, 2, 3]);
+    assert_eq!(
+        valid_sidechain_sources(&indep, &id_0),
+        vec![id_1.clone(), id_2.clone(), id_3.clone()]
+    );
+
+    // Already ordered (trk_2 taps trk_0): preserves [0, 1, 2].
+    let mut t2_from_0 = (*t2).clone();
+    t2_from_0.sidechain = Some(SidechainRoute::new(id_0.clone(), -4.0, 120.0)?);
+    assert_eq!(
+        topological_sidechain_order(&[Arc::clone(&t0), Arc::clone(&t1), Arc::new(t2_from_0)])?,
+        vec![0, 1, 2]
+    );
+
+    // Reordering when trk_0 taps trk_2: index 2 MUST precede index 0!
+    let mut t0_from_2 = (*t0).clone();
+    t0_from_2.sidechain = Some(SidechainRoute::new(id_2.clone(), -4.5, 140.0)?);
+    let reordered_tracks = vec![Arc::new(t0_from_2.clone()), Arc::clone(&t1), Arc::clone(&t2)];
+    let order = topological_sidechain_order(&reordered_tracks)?;
+    assert_eq!(order, vec![2, 0, 1]);
+    let pos_2 = order.iter().position(|&i| i == 2).unwrap_or(usize::MAX);
+    let pos_0 = order.iter().position(|&i| i == 0).unwrap_or(0);
+    assert!(pos_2 < pos_0);
+
+    // Because trk_0 taps trk_2, trk_2 CANNOT tap trk_0 (would create 2-hop cycle 0 -> 2 -> 0),
+    // while trk_2 CAN still tap trk_1!
+    assert_eq!(valid_sidechain_sources(&reordered_tracks, &id_2), vec![id_1.clone()]);
+
+    // Dangling source rejection.
+    let ghost_tracks = vec![Arc::new(t0_from_2.clone()), Arc::clone(&t1)];
+    assert!(matches!(
+        topological_sidechain_order(&ghost_tracks),
+        Err(FormatError::DanglingSidechain { .. })
+    ));
+
+    // 2-hop cycle rejection (trk_0 -> trk_2 -> trk_0).
+    let mut t2_cycle = (*t2).clone();
+    t2_cycle.sidechain = Some(SidechainRoute::new(id_0.clone(), -3.0, 100.0)?);
+    assert!(matches!(
+        topological_sidechain_order(&[Arc::new(t0_from_2), Arc::new(t2_cycle)]),
+        Err(FormatError::CyclicSidechain { .. })
+    ));
+
+    // 3-hop cycle rejection (trk_0 -> trk_1 -> trk_2 -> trk_0) & valid_sidechain_sources exclusion.
+    let mut c0 = (*t0).clone();
+    c0.sidechain = Some(SidechainRoute::new(id_1.clone(), -3.0, 100.0)?);
+    let mut c1 = (*t1).clone();
+    c1.sidechain = Some(SidechainRoute::new(id_2.clone(), -3.0, 100.0)?);
+
+    // Before closing the 3-hop cycle: trk_2 cannot choose trk_0 or trk_1, only trk_3!
+    let open_chain = vec![
+        Arc::new(c0.clone()),
+        Arc::new(c1.clone()),
+        Arc::clone(&t2),
+        Arc::clone(&t3),
+    ];
+    assert_eq!(topological_sidechain_order(&open_chain)?, vec![2, 1, 0, 3]);
+    assert_eq!(valid_sidechain_sources(&open_chain, &id_2), vec![id_3]);
+
+    let mut c2 = (*t2).clone();
+    c2.sidechain = Some(SidechainRoute::new(id_0, -3.0, 100.0)?);
+    assert!(matches!(
+        topological_sidechain_order(&[Arc::new(c0), Arc::new(c1), Arc::new(c2)]),
+        Err(FormatError::CyclicSidechain { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn slice04_mock_backend_all_11_rack_macro_commands_sidechain_cycles_undo_and_ab_preview()
+-> Result<(), Box<dyn std::error::Error>> {
+    use isor_core::DeviceId;
+    use isor_protocol::{
+        CoreFxKind, CoreInstrumentKind, CoreRackSpec, FormatError, MacroBinding, MacroTargetDevice,
+        MacroTargetRef, RackFxSpec, RackInstrumentSpec,
+    };
+
+    let backend = MockStudioBackend::default();
+    let drums_id = TrackId::new("trk_drums")?;
+    let keys_id = TrackId::new("trk_keys")?;
+    let bass_id = TrackId::new("trk_bass")?;
+
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: drums_id.clone(),
+        name: "Drums".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: Some("percussion".to_owned()),
+    })?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: keys_id.clone(),
+        name: "Keys".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: Some("C3..C5".to_owned()),
+    })?;
+    backend.send_command(ProjectCommand::AddTrack {
+        track_id: bass_id.clone(),
+        name: "Bass".to_owned(),
+        kind: TrackKind::Midi,
+        register_hint: Some("C1..C3".to_owned()),
+    })?;
+
+    // Initially rack is None, while resolved_rack() synthesizes Drum & Keys defaults.
+    let init_snap = backend.snapshot();
+    assert!(init_snap.tracks[0].rack.is_none());
+    assert_eq!(
+        init_snap.tracks[0].resolved_rack().instrument.kind,
+        CoreInstrumentKind::Drum.into()
+    );
+    assert_eq!(
+        init_snap.tracks[1].resolved_rack().instrument.kind,
+        CoreInstrumentKind::Keys.into()
+    );
+
+    // Structural sharing check: mutating Keys rack keeps Drums Arc<TrackSnapshot> untouched!
+    let drums_arc_before = Arc::clone(&init_snap.tracks[0]);
+
+    // 1. SetMacroValue on unmaterialized track materializes resolved_rack() and updates slot 1.
+    backend.send_command(ProjectCommand::SetMacroValue {
+        track_id: keys_id.clone(),
+        slot: 1,
+        value: 0.72,
+    })?;
+    let after_m1 = backend.snapshot();
+    assert!(Arc::ptr_eq(&drums_arc_before, &after_m1.tracks[0]));
+    assert!(after_m1.tracks[1].rack.is_some());
+    assert_eq!(
+        after_m1.tracks[1].resolved_rack().macro_value_or_default(1).1,
+        0.72
+    );
+
+    // 2. RemoveMacroBinding & re-inserting via SetMacroValue with canonical label.
+    backend.send_command(ProjectCommand::RemoveMacroBinding {
+        track_id: keys_id.clone(),
+        slot: 8,
+    })?;
+    assert!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .macro_for_slot(8)
+            .is_none()
+    );
+    // Removing absent slot 8 again returns NotFound without bumping revision_id.
+    let rev_before_err = backend.snapshot().revision_id;
+    assert!(matches!(
+        backend.send_command(ProjectCommand::RemoveMacroBinding {
+            track_id: keys_id.clone(),
+            slot: 8,
+        }),
+        Err(ProtocolError::NotFound { kind: "MacroSlot", .. })
+    ));
+    assert_eq!(backend.snapshot().revision_id, rev_before_err);
+
+    backend.send_command(ProjectCommand::SetMacroValue {
+        track_id: keys_id.clone(),
+        slot: 8,
+        value: 0.64,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .macro_value_or_default(8),
+        (Arc::from("Air"), 0.64)
+    );
+
+    // 3. SetRackInstrument switches Keys -> Poly, preserving fx_chain & Fx macro targets while pruning Keys-only tine_bell Instrument target!
+    backend.send_command(ProjectCommand::SetRackInstrument {
+        track_id: keys_id.clone(),
+        instrument: RackInstrumentSpec::core(CoreInstrumentKind::Poly),
+    })?;
+    let poly_rack = backend.snapshot().tracks[1].resolved_rack();
+    assert_eq!(poly_rack.instrument.kind, CoreInstrumentKind::Poly.into());
+    assert_eq!(poly_rack.fx_chain.len(), 4);
+    // Slot 1 had fx_sat.tone and instrument.tine_bell -> fx_sat.tone kept, tine_bell pruned!
+    let slot1_targets = &poly_rack
+        .macro_for_slot(1)
+        .ok_or("missing slot 1")?
+        .targets;
+    assert_eq!(slot1_targets.len(), 1);
+    assert_eq!(slot1_targets[0].param.as_ref(), "tone");
+
+    // 4. SetRackInstrumentParam
+    backend.send_command(ProjectCommand::SetRackInstrumentParam {
+        track_id: keys_id.clone(),
+        param: "cutoff_hz".to_owned(),
+        value: 3_200.0,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_instrument_params()
+            .get("cutoff_hz"),
+        Some(&3_200.0)
+    );
+
+    // 5. AddRackFx (indexed insert at 0), ReorderRackFx, SetRackFxEnabled, SetRackFxParam, SetMacroBinding, RemoveRackFx
+    let comp_id = DeviceId::new("fx_sc_comp")?;
+    backend.send_command(ProjectCommand::AddRackFx {
+        track_id: keys_id.clone(),
+        fx: RackFxSpec::core(comp_id.clone(), CoreFxKind::SidechainComp, true)?,
+        index: Some(0),
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[0].id,
+        comp_id
+    );
+
+    // Duplicate FX ID is rejected cleanly.
+    assert!(matches!(
+        backend.send_command(ProjectCommand::AddRackFx {
+            track_id: keys_id.clone(),
+            fx: RackFxSpec::core(comp_id.clone(), CoreFxKind::LushReverb, true)?,
+            index: None,
+        }),
+        Err(ProtocolError::Format(FormatError::DuplicateId { kind: "DeviceId", .. }))
+    ));
+
+    backend.send_command(ProjectCommand::ReorderRackFx {
+        track_id: keys_id.clone(),
+        device_id: comp_id.clone(),
+        target_index: 2,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1].resolved_rack().fx_chain[2].id,
+        comp_id
+    );
+
+    backend.send_command(ProjectCommand::SetRackFxEnabled {
+        track_id: keys_id.clone(),
+        device_id: comp_id.clone(),
+        enabled: false,
+    })?;
+    assert!(!backend.snapshot().tracks[1].resolved_rack().fx_chain[2].enabled);
+
+    backend.send_command(ProjectCommand::SetRackFxParam {
+        track_id: keys_id.clone(),
+        device_id: comp_id.clone(),
+        param: "threshold_db".to_owned(),
+        value: -24.5,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_fx_params(&comp_id)
+            .and_then(|m| m.get("threshold_db").copied()),
+        Some(-24.5)
+    );
+
+    // SetMacroBinding targeting comp_id succeeds; targeting unknown FX fails without mutating revision.
+    backend.send_command(ProjectCommand::SetMacroBinding {
+        track_id: keys_id.clone(),
+        binding: MacroBinding::new(
+            3,
+            "Glue",
+            0.5,
+            vec![MacroTargetRef::new(
+                MacroTargetDevice::Fx(comp_id.clone()),
+                "ratio",
+                2.0,
+                10.0,
+            )?],
+        )?,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_fx_params(&comp_id)
+            .and_then(|m| m.get("ratio").copied()),
+        Some(6.0)
+    );
+
+    let rev_before_dangling = backend.snapshot().revision_id;
+    assert!(matches!(
+        backend.send_command(ProjectCommand::SetMacroBinding {
+            track_id: keys_id.clone(),
+            binding: MacroBinding::new(
+                3,
+                "Bad",
+                0.5,
+                vec![MacroTargetRef::new(
+                    MacroTargetDevice::Fx(DeviceId::new("fx_unknown")?),
+                    "ratio",
+                    2.0,
+                    10.0,
+                )?],
+            )?,
+        }),
+        Err(ProtocolError::Format(FormatError::UnknownMacroTargetDevice { slot: 3, .. }))
+    ));
+    assert_eq!(backend.snapshot().revision_id, rev_before_dangling);
+
+    // RemoveRackFx removes comp_id AND prunes its target from Macro slot 3!
+    backend.send_command(ProjectCommand::RemoveRackFx {
+        track_id: keys_id.clone(),
+        device_id: comp_id.clone(),
+    })?;
+    let after_rm_fx = backend.snapshot().tracks[1].resolved_rack();
+    assert!(after_rm_fx.fx_chain.iter().all(|f| f.id != comp_id));
+    assert!(
+        after_rm_fx
+            .macro_for_slot(3)
+            .ok_or("missing slot 3")?
+            .targets
+            .is_empty()
+    );
+
+    // 6. SetTrackRack explicit Some & reset to None + Undo/Redo!
+    let custom_drum_rack = CoreRackSpec::default_for_track(TrackKind::Midi, true);
+    backend.send_command(ProjectCommand::SetTrackRack {
+        track_id: drums_id.clone(),
+        rack: Some(custom_drum_rack.clone()),
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[0].rack.as_deref(),
+        Some(&custom_drum_rack)
+    );
+    backend.send_command(ProjectCommand::SetTrackRack {
+        track_id: drums_id.clone(),
+        rack: None,
+    })?;
+    assert!(backend.snapshot().tracks[0].rack.is_none());
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(
+        backend.snapshot().tracks[0].rack.as_deref(),
+        Some(&custom_drum_rack)
+    );
+    backend.send_command(ProjectCommand::Redo)?;
+    assert!(backend.snapshot().tracks[0].rack.is_none());
+
+    // 7. A/B Preview isolation on Rack mutations (BeginPreview -> SetMacroValue -> ToggleAbSlot -> Revert / Accept).
+    let base_cutoff = 3_200.0;
+    backend.send_command(ProjectCommand::BeginPreview {
+        summary: "Brighter synth filter".to_owned(),
+    })?;
+    backend.send_command(ProjectCommand::SetRackInstrumentParam {
+        track_id: keys_id.clone(),
+        param: "cutoff_hz".to_owned(),
+        value: 9_600.0,
+    })?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_instrument_params()
+            .get("cutoff_hz"),
+        Some(&9_600.0)
+    );
+    backend.send_command(ProjectCommand::ToggleAbSlot)?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_instrument_params()
+            .get("cutoff_hz"),
+        Some(&base_cutoff)
+    );
+    backend.send_command(ProjectCommand::AcceptPreview)?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_instrument_params()
+            .get("cutoff_hz"),
+        Some(&9_600.0)
+    );
+    backend.send_command(ProjectCommand::Undo)?;
+    assert_eq!(
+        backend.snapshot().tracks[1]
+            .resolved_rack()
+            .effective_instrument_params()
+            .get("cutoff_hz"),
+        Some(&base_cutoff)
+    );
+
+    // 8. Multi-hop sidechain cycle rejection in MockStudioBackend (Bass -> Keys -> Drums -> Bass).
+    backend.send_command(ProjectCommand::SetTrackSidechain {
+        track_id: bass_id.clone(),
+        sidechain: Some(SidechainRoute::new(keys_id.clone(), -4.0, 120.0)?),
+    })?;
+    backend.send_command(ProjectCommand::SetTrackSidechain {
+        track_id: keys_id.clone(),
+        sidechain: Some(SidechainRoute::new(drums_id.clone(), -3.0, 100.0)?),
+    })?;
+
+    let rev_pre_cycle = backend.snapshot().revision_id;
+    let cycle_res = backend.send_command(ProjectCommand::SetTrackSidechain {
+        track_id: drums_id.clone(),
+        sidechain: Some(SidechainRoute::new(bass_id, -5.0, 150.0)?),
+    });
+    assert!(matches!(
+        cycle_res,
+        Err(ProtocolError::Format(FormatError::CyclicSidechain { .. }))
+    ));
+    assert_eq!(backend.snapshot().revision_id, rev_pre_cycle);
+    assert!(backend.snapshot().tracks[0].sidechain.is_none());
+
+    Ok(())
+}
