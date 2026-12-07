@@ -1,16 +1,18 @@
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use isor_protocol::{
-    ASSETS_DIR, CACHE_DIR, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR, SCORES_DIR,
-    SESSION_TOML_FILE, SessionTomlDto, TrackKind, validate_relative_isor_path,
+    ASSETS_DIR, CACHE_DIR, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR, RackTomlDto,
+    SCORES_DIR, SESSION_TOML_FILE, SessionTomlDto, TrackKind, validate_relative_isor_path,
 };
 use isor_score::{ScoreCompileContext, compile_score, format_score_arcs};
 
 use crate::error::SessionError;
-use crate::state::SessionState;
+use crate::state::{SessionState, TrackState};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -122,8 +124,9 @@ pub fn atomic_write_file(target_path: &Path, contents: &[u8]) -> Result<(), Sess
     Ok(())
 }
 
-/// Atomically persists `state` into `<name>.isor/session.toml` and `<name>.isor/mixer.toml`
-/// with canonical float rounding, sorted collections, and standard bundle subdirectories.
+/// Atomically persists `state` into `<name>.isor/session.toml`, `<name>.isor/mixer.toml`,
+/// `<name>.isor/scores/*.score`, and `<name>.isor/racks/*.rack.toml` with canonical float rounding,
+/// sorted collections, and standard bundle subdirectories.
 pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), SessionError> {
     ensure_non_empty_dir_path(project_dir)?;
 
@@ -143,11 +146,12 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
         })?;
 
     let mut validated_scores: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut validated_racks: Vec<(PathBuf, Option<String>)> = Vec::new();
+
     for trk in state.tracks().iter() {
-        if trk.kind != TrackKind::Midi {
-            continue;
-        }
-        if let Some(ref rel_path) = trk.score_file {
+        if trk.kind == TrackKind::Midi
+            && let Some(ref rel_path) = trk.score_file
+        {
             validate_relative_isor_path(rel_path, "track.score_file")?;
             let full_score_path = project_dir.join(rel_path.as_ref());
             if trk.clips.is_empty() {
@@ -155,6 +159,34 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
             } else {
                 let rendered = format_score_arcs(&trk.clips, state.time_signature());
                 validated_scores.push((full_score_path, Some(rendered)));
+            }
+        }
+
+        match trk.rack {
+            Some(ref spec) => {
+                let rel_path: Cow<'_, str> = match trk.rack_file {
+                    Some(ref rf) => Cow::Borrowed(rf.as_ref()),
+                    None => Cow::Owned(format!("{RACKS_DIR}/{}.rack.toml", trk.id)),
+                };
+                validate_relative_isor_path(&rel_path, "track.rack_file")?;
+                let full_rack_path = project_dir.join(rel_path.as_ref());
+                let rack_dto = RackTomlDto::from_core_rack_spec(trk.id.clone(), spec)?;
+                let rendered =
+                    toml::to_string_pretty(&rack_dto).map_err(|source| SessionError::TomlSerialize {
+                        path: full_rack_path.clone(),
+                        source,
+                    })?;
+                validated_racks.push((full_rack_path, Some(rendered)));
+            }
+            None => {
+                if let Some(ref rel_path) = trk.rack_file {
+                    validate_relative_isor_path(rel_path, "track.rack_file")?;
+                    validated_racks.push((project_dir.join(rel_path.as_ref()), None));
+                } else {
+                    let default_rack_path =
+                        project_dir.join(format!("{RACKS_DIR}/{}.rack.toml", trk.id));
+                    validated_racks.push((default_rack_path, None));
+                }
             }
         }
     }
@@ -175,13 +207,28 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
             }
         }
     }
+    for (rack_path, maybe_contents) in validated_racks {
+        match maybe_contents {
+            Some(contents) => {
+                atomic_write_file(&rack_path, contents.as_bytes())?;
+            }
+            None => {
+                if rack_path.exists() {
+                    fs::remove_file(&rack_path).map_err(|source| SessionError::Io {
+                        path: rack_path,
+                        source,
+                    })?;
+                }
+            }
+        }
+    }
     atomic_write_file(&session_path, session_toml.as_bytes())?;
     atomic_write_file(&mixer_path, mixer_toml.as_bytes())?;
     Ok(())
 }
 
 /// Loads and validates a [`SessionState`] from `<name>.isor/session.toml`, `<name>.isor/mixer.toml`,
-/// and any existing `<name>.isor/scores/*.score` files.
+/// and any existing `<name>.isor/scores/*.score` and `<name>.isor/racks/*.rack.toml` files.
 pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionState, SessionError> {
     ensure_non_empty_dir_path(project_dir)?;
 
@@ -209,56 +256,94 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
         })?;
 
     let base_state = SessionState::from_toml_dtos(session_dto, mixer_dto, sample_rate)?;
-    let mut updated_tracks: Vec<std::sync::Arc<crate::state::TrackState>> =
-        base_state.tracks().to_vec();
-    let mut any_score_loaded = false;
+    let mut updated_tracks: Vec<Arc<TrackState>> = base_state.tracks().to_vec();
+    let mut any_child_loaded = false;
 
     for slot in &mut updated_tracks {
-        if slot.kind != TrackKind::Midi {
-            continue;
-        }
-        let Some(ref rel_path) = slot.score_file else {
-            continue;
-        };
-        validate_relative_isor_path(rel_path, "track.score_file")?;
-        let score_path = project_dir.join(rel_path.as_ref());
-        let raw_score = match fs::read_to_string(&score_path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(SessionError::Io {
-                    path: score_path,
-                    source,
-                });
+        let mut next_trk: Option<TrackState> = None;
+
+        if slot.kind == TrackKind::Midi
+            && let Some(ref rel_path) = slot.score_file
+        {
+            validate_relative_isor_path(rel_path, "track.score_file")?;
+            let score_path = project_dir.join(rel_path.as_ref());
+            match fs::read_to_string(&score_path) {
+                Ok(raw_score) => {
+                    let ctx = ScoreCompileContext {
+                        bpm: base_state.bpm(),
+                        time_signature: base_state.time_signature(),
+                        ppq: base_state.ppq(),
+                        scale: base_state.scale(),
+                        chords: base_state.chords(),
+                        is_percussion: slot.is_percussion(),
+                    };
+                    let compiled = compile_score(&raw_score, &ctx);
+                    if compiled.has_errors() {
+                        return Err(SessionError::Protocol(ProtocolError::ScoreCompilation {
+                            diagnostics: Arc::from(compiled.diagnostics),
+                        }));
+                    }
+
+                    let trk = next_trk.get_or_insert_with(|| (**slot).clone());
+                    trk.clips = Arc::from(
+                        compiled
+                            .clips
+                            .into_iter()
+                            .map(Arc::new)
+                            .collect::<Vec<_>>(),
+                    );
+                    trk.score_diagnostics = Arc::from(compiled.diagnostics);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(SessionError::Io {
+                        path: score_path,
+                        source,
+                    });
+                }
             }
-        };
-
-        let ctx = ScoreCompileContext {
-            bpm: base_state.bpm(),
-            time_signature: base_state.time_signature(),
-            ppq: base_state.ppq(),
-            scale: base_state.scale(),
-            chords: base_state.chords(),
-            is_percussion: slot.is_percussion(),
-        };
-        let compiled = compile_score(&raw_score, &ctx);
-        if compiled.has_errors() {
-            return Err(SessionError::Protocol(ProtocolError::ScoreCompilation {
-                diagnostics: std::sync::Arc::from(compiled.diagnostics),
-            }));
         }
 
-        let mut next_trk = (**slot).clone();
-        next_trk.clips =
-            std::sync::Arc::from(compiled.clips.into_iter().map(std::sync::Arc::new).collect::<Vec<_>>());
-        next_trk.score_diagnostics = std::sync::Arc::from(compiled.diagnostics);
-        *slot = std::sync::Arc::new(next_trk);
-        any_score_loaded = true;
+        if let Some(ref rel_path) = slot.rack_file {
+            validate_relative_isor_path(rel_path, "track.rack_file")?;
+            let rack_path = project_dir.join(rel_path.as_ref());
+            match fs::read_to_string(&rack_path) {
+                Ok(raw_rack) => {
+                    let rack_dto: RackTomlDto =
+                        toml::from_str(&raw_rack).map_err(|source| SessionError::TomlDeserialize {
+                            path: rack_path.clone(),
+                            source,
+                        })?;
+                    if rack_dto.track_id != slot.id {
+                        return Err(SessionError::MismatchedRackTrackId {
+                            path: rack_path,
+                            expected_track_id: slot.id.clone(),
+                            found_track_id: rack_dto.track_id,
+                        });
+                    }
+                    let spec = rack_dto.to_core_rack_spec()?;
+                    let trk = next_trk.get_or_insert_with(|| (**slot).clone());
+                    trk.rack = Some(Arc::new(spec));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(SessionError::Io {
+                        path: rack_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        if let Some(trk) = next_trk {
+            *slot = Arc::new(trk);
+            any_child_loaded = true;
+        }
     }
 
-    if any_score_loaded {
+    if any_child_loaded {
         SessionState::build_validated(
-            std::sync::Arc::clone(base_state.title()),
+            Arc::clone(base_state.title()),
             base_state.bpm(),
             base_state.time_signature(),
             base_state.ppq(),

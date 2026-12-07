@@ -25,6 +25,13 @@ pub enum SessionError {
         source_track_id: TrackId,
     },
 
+    #[error("rack file '{}' declares track_id '{found_track_id}', expected '{expected_track_id}'", path.display())]
+    MismatchedRackTrackId {
+        path: PathBuf,
+        expected_track_id: TrackId,
+        found_track_id: TrackId,
+    },
+
     #[error("filesystem I/O error at '{}': {source}", path.display())]
     Io {
         path: PathBuf,
@@ -63,6 +70,14 @@ impl From<SessionError> for ProtocolError {
                 kind: "SidechainSourceTrackId",
                 id: source_track_id.to_string(),
             },
+            SessionError::MismatchedRackTrackId {
+                path,
+                expected_track_id,
+                found_track_id,
+            } => Self::Persistence(format!(
+                "rack file {} declares track_id '{found_track_id}', expected '{expected_track_id}'",
+                path.display()
+            )),
             SessionError::Io { path, source } => {
                 Self::Persistence(format!("{}: {source}", path.display()))
             }
