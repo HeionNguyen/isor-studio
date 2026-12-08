@@ -7,7 +7,8 @@ use gpui::{
 };
 use isor_core::{DEFAULT_SAMPLE_RATE, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 use isor_protocol::{
-    ExportBarRange, ExportFormat, ExportJob, JobId, JobProgress, JobStage, JobStatus, WavBitDepth,
+    ExportBarRange, ExportFormat, ExportJob, JobId, JobKind, JobProgress, JobStage, JobStatus,
+    WavBitDepth,
 };
 use isor_ui_kit::{StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme};
 
@@ -224,6 +225,37 @@ impl ExportDialogState {
     pub fn mark_job_started(&mut self, job_id: JobId) {
         self.active_job_id = Some(job_id);
         self.job_progress = None;
+    }
+
+    /// Transitions an active export job to a terminal [`JobStatus::Failed`] state when backend
+    /// dispatch returns an error without emitting a terminal [`JobProgress`] event.
+    ///
+    /// Returns `true` if `job_id` matched `self.active_job_id` and was cleared.
+    pub fn mark_job_failed(&mut self, job_id: JobId, error_message: &str) -> bool {
+        if self.active_job_id != Some(job_id) {
+            return false;
+        }
+        self.active_job_id = None;
+        let trimmed = error_message.trim();
+        let message = if trimmed.is_empty() {
+            "Export failed"
+        } else {
+            trimmed
+        };
+        if let Ok(progress) = JobProgress::new(
+            job_id,
+            JobKind::Export,
+            JobStatus::Failed,
+            JobStage::Failed,
+            0,
+            0,
+            0.0,
+            message,
+            Vec::<PathBuf>::new(),
+        ) {
+            self.job_progress = Some(progress);
+        }
+        true
     }
 
     pub fn apply_job_progress(&mut self, progress: JobProgress) {
