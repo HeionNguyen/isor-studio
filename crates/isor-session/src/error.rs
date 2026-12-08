@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use isor_core::{CoreError, TrackId};
-use isor_protocol::{FormatError, ProtocolError};
+use isor_core::{AssetId, CoreError, TrackId};
+use isor_protocol::{FormatError, JobId, ProtocolError};
 use thiserror::Error;
 
 /// Typed errors produced by `isor-session` state validation, command execution, and `.isor/` I/O.
@@ -52,6 +52,18 @@ pub enum SessionError {
         #[source]
         source: toml::ser::Error,
     },
+
+    #[error("failed to decode media '{}': {reason}", path.display())]
+    MediaDecode { path: PathBuf, reason: String },
+
+    #[error("failed to encode media: {reason}")]
+    MediaEncode { reason: String },
+
+    #[error("missing audio asset '{asset_id}' at '{}'", path.display())]
+    MissingAudioAsset { asset_id: AssetId, path: PathBuf },
+
+    #[error("media job {job_id} was cancelled")]
+    JobCancelled { job_id: JobId },
 }
 
 impl From<SessionError> for ProtocolError {
@@ -88,6 +100,19 @@ impl From<SessionError> for ProtocolError {
                 "TOML serialize error for {}: {source}",
                 path.display()
             )),
+            SessionError::MediaDecode { path, reason } => {
+                Self::Persistence(format!("media decode error in {}: {reason}", path.display()))
+            }
+            SessionError::MediaEncode { reason } => {
+                Self::Persistence(format!("media encode error: {reason}"))
+            }
+            SessionError::MissingAudioAsset { asset_id, path } => Self::Persistence(format!(
+                "missing audio asset '{asset_id}' at {}",
+                path.display()
+            )),
+            SessionError::JobCancelled { job_id } => {
+                Self::InvalidCommand(format!("media job {job_id} was cancelled"))
+            }
         }
     }
 }

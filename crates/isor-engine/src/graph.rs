@@ -1,5 +1,6 @@
 //! Pre-allocated `CompiledGraph` and `AudioBlockArena` structures consumed by the RT callback.
 
+use std::sync::Arc;
 use crate::rt::dsp::{StereoZdfSvf, SvfResponse};
 use crate::rt::fx::{RtFxProcessor, StripSidechainDucker};
 use crate::rt::instruments::RtInstrument;
@@ -32,6 +33,20 @@ pub struct CompiledNoteSpan {
     pub end_sample: u64,
     pub pitch: u8,
     pub velocity: u8,
+}
+
+/// Pre-compiled real-time timeline audio clip referencing immutable `Arc` planar PCM buffers.
+#[derive(Clone, Debug)]
+pub struct CompiledAudioClip {
+    pub left: Arc<[f32]>,
+    pub right: Arc<[f32]>,
+    pub source_sample_rate: u32,
+    pub start_sample: u64,
+    pub duration_frames: u64,
+    pub source_offset_frames: u64,
+    pub gain_linear: f32,
+    pub fade_in_frames: u64,
+    pub fade_out_frames: u64,
 }
 
 /// Pre-allocated scratch buffers owned by [`CompiledGraph`] and retired off-RT via `isor-rt-gc`.
@@ -73,6 +88,7 @@ pub struct CompiledTrack {
     pub sidechain_source_index: Option<usize>,
     pub events: Box<[ScheduledMidiEvent]>,
     pub spans: Box<[CompiledNoteSpan]>,
+    pub audio_clips: Box<[CompiledAudioClip]>,
     pub event_cursor: usize,
     pub instrument: RtInstrument,
     pub fx_chain: Box<[RtFxProcessor]>,
@@ -133,6 +149,18 @@ impl CompiledGraph {
                 sp.start_sample = rescale_sample_pos(sp.start_sample, prev_sr, sample_rate);
                 sp.end_sample = rescale_sample_pos(sp.end_sample, prev_sr, sample_rate)
                     .max(sp.start_sample.saturating_add(1));
+            }
+            for clip in &mut track.audio_clips {
+                clip.start_sample = rescale_sample_pos(clip.start_sample, prev_sr, sample_rate);
+                let new_dur =
+                    rescale_sample_pos(clip.duration_frames, prev_sr, sample_rate).max(1);
+                let new_fade_in =
+                    rescale_sample_pos(clip.fade_in_frames, prev_sr, sample_rate).min(new_dur);
+                let new_fade_out = rescale_sample_pos(clip.fade_out_frames, prev_sr, sample_rate)
+                    .min(new_dur.saturating_sub(new_fade_in));
+                clip.duration_frames = new_dur;
+                clip.fade_in_frames = new_fade_in;
+                clip.fade_out_frames = new_fade_out;
             }
             track.instrument.set_sample_rate(sample_rate);
             for fx in &mut track.fx_chain {
@@ -248,6 +276,20 @@ impl CompiledGraph {
         total
     }
 
+    /// Returns the rendered post-fader stereo scratch slice for `track_idx` over `0..frames`.
+    #[must_use]
+    pub fn track_buffer(&self, track_idx: usize, frames: usize) -> Option<(&[f32], &[f32])> {
+        let n = frames.min(MAX_BLOCK_FRAMES);
+        if track_idx >= self.tracks.len() {
+            return None;
+        }
+        let start = track_idx.checked_mul(MAX_BLOCK_FRAMES)?;
+        let end = start.checked_add(n)?;
+        let left = self.arena.track_left.get(start..end)?;
+        let right = self.arena.track_right.get(start..end)?;
+        Some((left, right))
+    }
+
     /// Renders `frames` (`<= MAX_BLOCK_FRAMES`) at `[block_start, block_start + frames)` into `self.arena.mix_*`
     /// in topological sidechain order while indexing `self.arena.track_meters` by original session track index.
     pub fn render_subblock(&mut self, block_start: u64, frames: usize, is_playing: bool) {
@@ -281,45 +323,64 @@ impl CompiledGraph {
             let (track_r, key_r) =
                 borrow_track_and_key_slices(&mut self.arena.track_right, track_idx, sc_src, n);
 
-            if track.kind != TrackKind::Midi {
-                track_l.fill(0.0);
-                track_r.fill(0.0);
-            } else if !is_playing {
-                track.instrument.render_stereo_into(track_l, track_r);
-            } else {
-                let mut local_frame = 0usize;
-                while local_frame < n {
-                    let cur_sample = block_start.saturating_add(local_frame as u64);
-                    while let Some(ev) = track.events.get(track.event_cursor) {
-                        if ev.sample_pos <= cur_sample {
-                            match ev.kind {
-                                ScheduledNoteKind::NoteOn => {
-                                    track
-                                        .instrument
-                                        .note_on(0, ev.pitch, ev.velocity, false);
-                                }
-                                ScheduledNoteKind::NoteOff => {
-                                    track.instrument.note_off(0, ev.pitch, false);
+            match track.kind {
+                TrackKind::Audio => {
+                    track_l.fill(0.0);
+                    track_r.fill(0.0);
+                    if is_playing {
+                        mix_compiled_audio_clips(
+                            &track.audio_clips,
+                            block_start,
+                            n,
+                            self.sample_rate,
+                            track_l,
+                            track_r,
+                        );
+                    }
+                }
+                TrackKind::Bus => {
+                    track_l.fill(0.0);
+                    track_r.fill(0.0);
+                }
+                TrackKind::Midi => {
+                    if !is_playing {
+                        track.instrument.render_stereo_into(track_l, track_r);
+                    } else {
+                        let mut local_frame = 0usize;
+                        while local_frame < n {
+                            let cur_sample = block_start.saturating_add(local_frame as u64);
+                            while let Some(ev) = track.events.get(track.event_cursor) {
+                                if ev.sample_pos <= cur_sample {
+                                    match ev.kind {
+                                        ScheduledNoteKind::NoteOn => {
+                                            track
+                                                .instrument
+                                                .note_on(0, ev.pitch, ev.velocity, false);
+                                        }
+                                        ScheduledNoteKind::NoteOff => {
+                                            track.instrument.note_off(0, ev.pitch, false);
+                                        }
+                                    }
+                                    track.event_cursor += 1;
+                                } else {
+                                    break;
                                 }
                             }
-                            track.event_cursor += 1;
-                        } else {
-                            break;
+
+                            let next_frame = match track.events.get(track.event_cursor) {
+                                Some(next_ev) if next_ev.sample_pos < block_end => {
+                                    (next_ev.sample_pos - block_start) as usize
+                                }
+                                _ => n,
+                            };
+                            let seg_end = next_frame.max(local_frame + 1).min(n);
+                            track.instrument.render_stereo_into(
+                                &mut track_l[local_frame..seg_end],
+                                &mut track_r[local_frame..seg_end],
+                            );
+                            local_frame = seg_end;
                         }
                     }
-
-                    let next_frame = match track.events.get(track.event_cursor) {
-                        Some(next_ev) if next_ev.sample_pos < block_end => {
-                            (next_ev.sample_pos - block_start) as usize
-                        }
-                        _ => n,
-                    };
-                    let seg_end = next_frame.max(local_frame + 1).min(n);
-                    track.instrument.render_stereo_into(
-                        &mut track_l[local_frame..seg_end],
-                        &mut track_r[local_frame..seg_end],
-                    );
-                    local_frame = seg_end;
                 }
             }
 
@@ -389,6 +450,91 @@ fn rescale_sample_pos(pos: u64, from_sr: u32, to_sr: u32) -> u64 {
         let scaled = (u128::from(pos) * u128::from(to_sr)) / u128::from(from_sr);
         u64::try_from(scaled).unwrap_or(u64::MAX)
     }
+}
+
+fn mix_compiled_audio_clips(
+    clips: &[CompiledAudioClip],
+    block_start: u64,
+    frames: usize,
+    graph_sample_rate: u32,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
+    let block_end = block_start.saturating_add(frames as u64);
+    let graph_sr = graph_sample_rate.max(1);
+    for clip in clips {
+        let clip_len = clip.left.len().min(clip.right.len());
+        if clip_len == 0 || clip.duration_frames == 0 || clip.gain_linear == 0.0 {
+            continue;
+        }
+        let clip_start = clip.start_sample;
+        let clip_end = clip_start.saturating_add(clip.duration_frames);
+        let overlap_start = block_start.max(clip_start);
+        let overlap_end = block_end.min(clip_end);
+        if overlap_start >= overlap_end {
+            continue;
+        }
+
+        let exact_rate = clip.source_sample_rate == graph_sr;
+        let ratio = f64::from(clip.source_sample_rate.max(1)) / f64::from(graph_sr);
+        let clip_len_u64 = clip_len as u64;
+        let fade_out_start = clip.duration_frames.saturating_sub(clip.fade_out_frames);
+
+        let mut pos = overlap_start;
+        while pos < overlap_end {
+            let rel = pos - clip_start;
+            let local_i = (pos - block_start) as usize;
+
+            let (raw_l, raw_r) = if exact_rate {
+                let src_idx = clip.source_offset_frames.saturating_add(rel);
+                if src_idx < clip_len_u64 {
+                    let idx = src_idx as usize;
+                    (clip.left[idx], clip.right[idx])
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                let src_pos = (clip.source_offset_frames as f64) + (rel as f64) * ratio;
+                (
+                    sample_linear_zero_padded(&clip.left[..clip_len], src_pos),
+                    sample_linear_zero_padded(&clip.right[..clip_len], src_pos),
+                )
+            };
+
+            let mut env = clip.gain_linear;
+            if clip.fade_in_frames > 0 && rel < clip.fade_in_frames {
+                env *= (rel as f32) / (clip.fade_in_frames as f32);
+            }
+            if clip.fade_out_frames > 0 && rel >= fade_out_start {
+                let rem = clip.duration_frames.saturating_sub(1).saturating_sub(rel);
+                env *= (rem as f32) / (clip.fade_out_frames as f32);
+            }
+
+            out_l[local_i] = sanitize_sample(out_l[local_i] + sanitize_sample(raw_l) * env);
+            out_r[local_i] = sanitize_sample(out_r[local_i] + sanitize_sample(raw_r) * env);
+            pos += 1;
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+fn sample_linear_zero_padded(buf: &[f32], pos: f64) -> f32 {
+    if buf.is_empty() || !pos.is_finite() || pos < 0.0 {
+        return 0.0;
+    }
+    let idx0 = pos.floor() as usize;
+    if idx0 >= buf.len() {
+        return 0.0;
+    }
+    let frac = (pos - (idx0 as f64)) as f32;
+    let s0 = sanitize_sample(buf[idx0]);
+    let s1 = if idx0 + 1 < buf.len() {
+        sanitize_sample(buf[idx0 + 1])
+    } else {
+        0.0
+    };
+    s0 + (s1 - s0) * frac
 }
 
 #[inline]

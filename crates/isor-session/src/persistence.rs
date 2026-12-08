@@ -1,17 +1,24 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use isor_core::AssetId;
 use isor_protocol::{
-    ASSETS_DIR, CACHE_DIR, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR, RackTomlDto,
-    SCORES_DIR, SESSION_TOML_FILE, SessionTomlDto, TrackKind, validate_relative_isor_path,
+    ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipSnapshot,
+    CACHE_DIR, DecodedAudioBuffer, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR,
+    RackTomlDto, SCORES_DIR, SESSION_TOML_FILE, SessionTomlDto, TrackKind, WaveformMipmap,
+    validate_relative_isor_path, validate_sha256_asset_id,
 };
 use isor_score::{ScoreCompileContext, compile_score, format_score_arcs};
 
 use crate::error::SessionError;
+use crate::media::{
+    DecodedAssetPayload, encode_decoded_buffer_wav_f32, load_stored_audio_asset,
+};
 use crate::state::{SessionState, TrackState};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -147,8 +154,44 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
 
     let mut validated_scores: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut validated_racks: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut validated_assets: BTreeMap<AssetId, (PathBuf, Option<Vec<u8>>, AudioAssetTomlDto)> =
+        BTreeMap::new();
 
     for trk in state.tracks().iter() {
+        if trk.kind == TrackKind::Audio {
+            for clip in trk.audio_clips.iter() {
+                if validated_assets.contains_key(&clip.asset_id) {
+                    continue;
+                }
+                let sha256_hex = validate_sha256_asset_id(&clip.asset_id)?.to_owned();
+                let rel_path = format!("{ASSETS_DIR}/{}.wav", clip.asset_id);
+                validate_relative_isor_path(&rel_path, "assets.relative_path")?;
+                let full_asset_path = project_dir.join(&rel_path);
+
+                let (wav_bytes, sr, ch, frames) = match clip.audio_buffer {
+                    Some(ref buf) => (
+                        Some(encode_decoded_buffer_wav_f32(buf)?),
+                        buf.sample_rate,
+                        buf.channels,
+                        buf.frame_len(),
+                    ),
+                    None => (None, clip.sample_rate, 2_u8, clip.duration_frames),
+                };
+
+                let entry = AudioAssetTomlDto::new(
+                    clip.asset_id.clone(),
+                    sha256_hex,
+                    clip.name.as_ref(),
+                    rel_path,
+                    sr,
+                    ch,
+                    frames,
+                    None,
+                )?;
+                validated_assets.insert(clip.asset_id.clone(), (full_asset_path, wav_bytes, entry));
+            }
+        }
+
         if trk.kind == TrackKind::Midi
             && let Some(ref rel_path) = trk.score_file
         {
@@ -191,7 +234,33 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
         }
     }
 
+    let manifest_payload: Option<(PathBuf, String)> = if validated_assets.is_empty() {
+        None
+    } else {
+        let entries: Vec<AudioAssetTomlDto> = validated_assets
+            .values()
+            .map(|(_, _, dto)| dto.clone())
+            .collect();
+        let mut manifest = AssetManifestTomlDto::new(entries)?;
+        manifest.validate_and_normalize()?;
+        let manifest_path = project_dir.join(ASSETS_DIR).join(ASSETS_MANIFEST_FILE);
+        let manifest_toml =
+            toml::to_string_pretty(&manifest).map_err(|source| SessionError::TomlSerialize {
+                path: manifest_path.clone(),
+                source,
+            })?;
+        Some((manifest_path, manifest_toml))
+    };
+
     ensure_isor_layout(project_dir)?;
+    for (_, (asset_path, maybe_wav, _)) in validated_assets {
+        if let Some(wav_bytes) = maybe_wav {
+            atomic_write_file(&asset_path, &wav_bytes)?;
+        }
+    }
+    if let Some((manifest_path, manifest_toml)) = manifest_payload {
+        atomic_write_file(&manifest_path, manifest_toml.as_bytes())?;
+    }
     for (score_path, maybe_contents) in validated_scores {
         match maybe_contents {
             Some(contents) => {
@@ -259,8 +328,84 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
     let mut updated_tracks: Vec<Arc<TrackState>> = base_state.tracks().to_vec();
     let mut any_child_loaded = false;
 
+    let manifest_path = project_dir.join(ASSETS_DIR).join(ASSETS_MANIFEST_FILE);
+    let manifest_entries: BTreeMap<AssetId, AudioAssetTomlDto> =
+        match fs::read_to_string(&manifest_path) {
+            Ok(raw_manifest) => {
+                let mut dto: AssetManifestTomlDto =
+                    toml::from_str(&raw_manifest).map_err(|source| {
+                        SessionError::TomlDeserialize {
+                            path: manifest_path.clone(),
+                            source,
+                        }
+                    })?;
+                dto.validate_and_normalize()?;
+                dto.assets
+                    .into_iter()
+                    .map(|entry| (entry.asset_id.clone(), entry))
+                    .collect()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(source) => {
+                return Err(SessionError::Io {
+                    path: manifest_path,
+                    source,
+                });
+            }
+        };
+    let mut asset_cache: BTreeMap<AssetId, (Arc<DecodedAudioBuffer>, Arc<WaveformMipmap>)> =
+        BTreeMap::new();
+
     for slot in &mut updated_tracks {
         let mut next_trk: Option<TrackState> = None;
+
+        if slot.kind == TrackKind::Audio && !slot.audio_clips.is_empty() {
+            let mut hydrated_clips: Vec<Arc<AudioClipSnapshot>> =
+                Vec::with_capacity(slot.audio_clips.len());
+            let mut hydrated_any = false;
+            for clip_arc in slot.audio_clips.iter() {
+                if let Some((cached_buf, cached_wf)) = asset_cache.get(&clip_arc.asset_id) {
+                    let updated = (**clip_arc)
+                        .clone()
+                        .with_audio_buffer(Arc::clone(cached_buf))
+                        .with_waveform(Arc::clone(cached_wf));
+                    hydrated_clips.push(Arc::new(updated));
+                    hydrated_any = true;
+                    continue;
+                }
+
+                let manifest_entry = manifest_entries.get(&clip_arc.asset_id);
+                let rel_path: Cow<'_, str> = match manifest_entry {
+                    Some(entry) => {
+                        validate_relative_isor_path(&entry.relative_path, "assets.relative_path")?;
+                        Cow::Borrowed(entry.relative_path.as_str())
+                    }
+                    None => Cow::Owned(format!("{ASSETS_DIR}/{}.wav", clip_arc.asset_id)),
+                };
+                let full_asset_path = project_dir.join(rel_path.as_ref());
+                if full_asset_path.exists() {
+                    let (buf, wf) = load_stored_audio_asset(&clip_arc.asset_id, &full_asset_path)?;
+                    asset_cache.insert(clip_arc.asset_id.clone(), (Arc::clone(&buf), Arc::clone(&wf)));
+                    let updated = (**clip_arc)
+                        .clone()
+                        .with_audio_buffer(buf)
+                        .with_waveform(wf);
+                    hydrated_clips.push(Arc::new(updated));
+                    hydrated_any = true;
+                } else if manifest_entry.is_some() {
+                    return Err(SessionError::MissingAudioAsset {
+                        asset_id: clip_arc.asset_id.clone(),
+                        path: full_asset_path,
+                    });
+                } else {
+                    hydrated_clips.push(Arc::clone(clip_arc));
+                }
+            }
+            if hydrated_any {
+                let trk = next_trk.get_or_insert_with(|| (**slot).clone());
+                trk.audio_clips = Arc::from(hydrated_clips);
+            }
+        }
 
         if slot.kind == TrackKind::Midi
             && let Some(ref rel_path) = slot.score_file
@@ -357,4 +502,64 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
     } else {
         Ok(base_state)
     }
+}
+
+/// Atomically persists a single content-addressed audio asset into `<project>.isor/assets/`
+/// and updates `<project>.isor/assets/manifest.toml` (deduplicating identical `AssetId`s).
+pub fn persist_audio_asset_to_project(
+    project_dir: &Path,
+    payload: &DecodedAssetPayload,
+) -> Result<(), SessionError> {
+    ensure_isor_layout(project_dir)?;
+    let rel_path = format!("{ASSETS_DIR}/{}.wav", payload.asset_id);
+    validate_relative_isor_path(&rel_path, "assets.relative_path")?;
+    let asset_path = project_dir.join(&rel_path);
+    if !asset_path.exists() {
+        atomic_write_file(&asset_path, &payload.canonical_wav_bytes)?;
+    }
+
+    let manifest_path = project_dir.join(ASSETS_DIR).join(ASSETS_MANIFEST_FILE);
+    let mut entries_by_id: BTreeMap<AssetId, AudioAssetTomlDto> =
+        match fs::read_to_string(&manifest_path) {
+            Ok(raw) => {
+                let dto: AssetManifestTomlDto =
+                    toml::from_str(&raw).map_err(|source| SessionError::TomlDeserialize {
+                        path: manifest_path.clone(),
+                        source,
+                    })?;
+                dto.assets
+                    .into_iter()
+                    .map(|e| (e.asset_id.clone(), e))
+                    .collect()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(source) => {
+                return Err(SessionError::Io {
+                    path: manifest_path,
+                    source,
+                });
+            }
+        };
+
+    let next_entry = AudioAssetTomlDto::new(
+        payload.asset_id.clone(),
+        payload.sha256_hex.clone(),
+        payload.original_name.as_ref(),
+        rel_path,
+        payload.buffer.sample_rate,
+        payload.buffer.channels,
+        payload.buffer.frame_len(),
+        payload.estimated_bpm,
+    )?;
+    entries_by_id.insert(payload.asset_id.clone(), next_entry);
+
+    let mut manifest = AssetManifestTomlDto::new(entries_by_id.into_values().collect())?;
+    manifest.validate_and_normalize()?;
+    let rendered =
+        toml::to_string_pretty(&manifest).map_err(|source| SessionError::TomlSerialize {
+            path: manifest_path.clone(),
+            source,
+        })?;
+    atomic_write_file(&manifest_path, rendered.as_bytes())?;
+    Ok(())
 }
