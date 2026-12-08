@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::format::FormatError;
+use crate::media::{AudioClipSnapshot, ExportJob, ImportJob, JobId, JobProgress};
 use crate::midi::{LiveMidiMessage, LiveMidiSource};
 use crate::rack::{CoreRackSpec, MacroBinding, RackFxSpec, RackInstrumentSpec};
 use crate::score::{CompiledMidiClip, HumanizeSpec, MidiNotePatch, MidiNoteSpec, ScoreDiagnostic};
@@ -250,6 +251,21 @@ pub enum ProjectCommand {
         slot: u8,
     },
 
+    // --- Audio Clips, Media Import & Offline Export (Slice 05) ---
+    ImportMedia(ImportJob),
+    UpsertAudioClip {
+        track_id: TrackId,
+        clip: AudioClipSnapshot,
+    },
+    RemoveAudioClip {
+        track_id: TrackId,
+        clip_id: ClipId,
+    },
+    ExportMedia(ExportJob),
+    CancelJob {
+        job_id: JobId,
+    },
+
     // --- Atomic A/B Preview & Musical Diff ---
     BeginPreview {
         summary: String,
@@ -274,6 +290,7 @@ pub enum ProjectCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendEvent {
     SnapshotUpdated(SessionViewSnapshot),
+    JobProgressUpdated(JobProgress),
     TurnStarted { turn_id: TurnId, role: CrewRole },
     TurnCompleted { turn_id: TurnId },
     Diagnostic { message: String },

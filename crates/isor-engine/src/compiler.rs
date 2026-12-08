@@ -8,8 +8,8 @@ use crate::dsp_tables::{
 };
 use crate::error::EngineError;
 use crate::graph::{
-    AudioBlockArena, CompiledGraph, CompiledNoteSpan, CompiledTrack, ScheduledMidiEvent,
-    ScheduledNoteKind,
+    AudioBlockArena, CompiledAudioClip, CompiledGraph, CompiledNoteSpan, CompiledTrack,
+    ScheduledMidiEvent, ScheduledNoteKind,
 };
 use crate::rt::dsp::{StereoZdfSvf, SvfResponse};
 use crate::rt::fx::{
@@ -23,9 +23,9 @@ use crate::rt::instruments::{
 };
 use isor_core::{BarBeat, TempoMap, Tick, TimeSignature};
 use isor_protocol::{
-    CompiledMidiClip, CoreFxKind, CoreInstrumentKind, CoreRackSpec, LoopRange, MIN_GAIN_DB,
-    RackFxKind, RackInstrumentKind, SessionViewSnapshot, TrackKind, TrackSnapshot, TransportMeta,
-    topological_sidechain_order,
+    AudioClipSnapshot, CompiledMidiClip, CoreFxKind, CoreInstrumentKind, CoreRackSpec, LoopRange,
+    MIN_GAIN_DB, RackFxKind, RackInstrumentKind, SessionViewSnapshot, TrackKind, TrackSnapshot,
+    TransportMeta, topological_sidechain_order,
 };
 
 /// Control-plane compiler producing self-contained `Box<CompiledGraph>` instances.
@@ -166,6 +166,7 @@ fn compile_track(
 
     let mut events = Vec::new();
     let mut spans = Vec::new();
+    let mut audio_clips = Vec::new();
 
     if track.kind == TrackKind::Midi {
         for clip in track.clips.iter() {
@@ -178,6 +179,13 @@ fn compile_track(
                 &mut spans,
             )?;
         }
+    } else if track.kind == TrackKind::Audio {
+        for clip in track.audio_clips.iter() {
+            if let Some(compiled) = compile_audio_clip(clip, tempo_map, sample_rate) {
+                audio_clips.push(compiled);
+            }
+        }
+        audio_clips.sort_by_key(|clip| clip.start_sample);
     }
 
     events.sort_by(|a, b| {
@@ -242,6 +250,7 @@ fn compile_track(
         sidechain_source_index,
         events: events.into_boxed_slice(),
         spans: spans.into_boxed_slice(),
+        audio_clips: audio_clips.into_boxed_slice(),
         event_cursor: 0,
         instrument,
         fx_chain,
@@ -637,6 +646,51 @@ fn scale_ticks(ticks: u64, from_ppq: u32, to_ppq: u32) -> u64 {
         ticks
     } else {
         let scaled = (u128::from(ticks) * u128::from(to_ppq)) / u128::from(from_ppq);
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+}
+
+fn compile_audio_clip(
+    clip: &AudioClipSnapshot,
+    tempo_map: &TempoMap,
+    graph_sample_rate: u32,
+) -> Option<CompiledAudioClip> {
+    let buffer = clip.audio_buffer.as_ref()?;
+    if buffer.frame_len() == 0 || clip.duration_frames == 0 {
+        return None;
+    }
+
+    let start_sample = tempo_map.tick_to_sample(clip.start_tick).as_u64();
+    let duration_frames =
+        rescale_frames(clip.duration_frames, clip.sample_rate, graph_sample_rate).max(1);
+    let fade_in_frames = rescale_frames(clip.fade_in_frames, clip.sample_rate, graph_sample_rate)
+        .min(duration_frames);
+    let fade_out_frames = rescale_frames(clip.fade_out_frames, clip.sample_rate, graph_sample_rate)
+        .min(duration_frames.saturating_sub(fade_in_frames));
+    let source_offset_frames =
+        rescale_frames(clip.source_offset_frames, clip.sample_rate, buffer.sample_rate);
+    let gain_linear = db_to_linear_gain(clip.gain_db);
+
+    Some(CompiledAudioClip {
+        left: Arc::clone(&buffer.left),
+        right: Arc::clone(&buffer.right),
+        source_sample_rate: buffer.sample_rate,
+        start_sample,
+        duration_frames,
+        source_offset_frames,
+        gain_linear,
+        fade_in_frames,
+        fade_out_frames,
+    })
+}
+
+#[inline]
+#[must_use]
+fn rescale_frames(frames: u64, from_sr: u32, to_sr: u32) -> u64 {
+    if from_sr == to_sr || from_sr == 0 {
+        frames
+    } else {
+        let scaled = (u128::from(frames) * u128::from(to_sr)) / u128::from(from_sr);
         u64::try_from(scaled).unwrap_or(u64::MAX)
     }
 }

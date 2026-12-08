@@ -13,6 +13,12 @@ pub const MAX_PPQ: u32 = 384_000;
 /// Canonical studio sample rate on macOS CoreAudio (`48,000 Hz`).
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
+/// Minimum supported audio sample rate (`8,000 Hz`).
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+
+/// Maximum supported audio sample rate (`384,000 Hz`).
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+
 /// Default session tempo (`120.0 BPM`).
 pub const DEFAULT_BPM: f64 = 120.0;
 

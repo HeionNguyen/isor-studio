@@ -6,11 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flacenc = { workspace = true }
 isor-core = { workspace = true }
 isor-protocol = { workspace = true }
 isor-score = { workspace = true }
+midly = { workspace = true }
 rubato = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 symphonia = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }

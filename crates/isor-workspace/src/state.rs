@@ -1,4 +1,6 @@
-use isor_core::{BarBeat, DEFAULT_PPQ, SamplePos, ScaleMode, TempoMap, TimeSignature};
+use isor_core::{
+    BarBeat, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, SamplePos, ScaleMode, TempoMap, TimeSignature,
+};
 use isor_protocol::{CrewChatRequest, CrewRole, SessionViewSnapshot, TurnId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -13,6 +15,10 @@ pub const BOTTOM_DRAWER_HEIGHT_PX: f32 = 280.0;
 pub const CREW_DOCK_WIDTH_PX: f32 = 360.0;
 /// Default horizontal zoom scale in pixels per bar.
 pub const DEFAULT_PIXELS_PER_BAR: f32 = 48.0;
+/// Minimum horizontal zoom scale in pixels per bar.
+pub const MIN_PIXELS_PER_BAR: f32 = 12.0;
+/// Maximum horizontal zoom scale in pixels per bar (supports high-zoom waveform inspection).
+pub const MAX_PIXELS_PER_BAR: f32 = 1024.0;
 /// Minimum rendered arrangement span in bars.
 pub const MIN_TIMELINE_BARS: u64 = 16;
 
@@ -104,7 +110,12 @@ impl WorkspaceLayoutConfig {
             480.0,
         )?;
         validate_metric("crew_dock_width_px", crew_dock_width_px, 260.0, 560.0)?;
-        validate_metric("pixels_per_bar", pixels_per_bar, 12.0, 256.0)?;
+        validate_metric(
+            "pixels_per_bar",
+            pixels_per_bar,
+            MIN_PIXELS_PER_BAR,
+            MAX_PIXELS_PER_BAR,
+        )?;
         Ok(Self {
             bottom_drawer_open,
             crew_dock_open,
@@ -244,9 +255,29 @@ pub fn compute_timeline_bar_span(snapshot: &SessionViewSnapshot) -> u64 {
         }
     }
 
+    let tempo_map = TempoMap::new(
+        snapshot.transport.bpm,
+        snapshot.transport.time_signature,
+        snapshot.transport.ppq,
+        DEFAULT_SAMPLE_RATE,
+    )
+    .unwrap_or_default();
+
     for track in snapshot.tracks.iter() {
         for clip in track.clips.iter() {
             let clip_end = clip.end_bar_exclusive();
+            if clip_end > max_bar_exclusive {
+                max_bar_exclusive = clip_end;
+            }
+        }
+        for audio_clip in track.audio_clips.iter() {
+            let end_tick = audio_clip.end_tick(&tempo_map);
+            let end_bb = tempo_map.tick_to_bar_beat(end_tick);
+            let clip_end = if end_bb.beat == 1 && end_bb.tick == 0 {
+                u64::from(end_bb.bar)
+            } else {
+                u64::from(end_bb.bar).saturating_add(1)
+            };
             if clip_end > max_bar_exclusive {
                 max_bar_exclusive = clip_end;
             }

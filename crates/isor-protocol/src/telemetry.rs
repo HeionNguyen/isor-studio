@@ -493,6 +493,21 @@ impl RealtimeTelemetryReader for MasterTelemetryMeterView {
     }
 }
 
+/// Planar stereo PCM render output produced by offline engine bounces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfflineRenderBuffer {
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+impl OfflineRenderBuffer {
+    #[must_use]
+    pub fn frame_len(&self) -> usize {
+        self.left.len().min(self.right.len())
+    }
+}
+
 /// Control-plane bridge implemented by `isor-engine` and optionally attached to `isor-session`.
 pub trait EngineBridge: Send + Sync + 'static {
     fn telemetry(&self) -> Arc<dyn RealtimeTelemetryReader>;
@@ -519,4 +534,36 @@ pub trait EngineBridge: Send + Sync + 'static {
         message: LiveMidiMessage,
         source: LiveMidiSource,
     ) -> Result<(), ProtocolError>;
+
+    /// Renders a synchronized offline stereo master bounce over `[start_sample, start_sample + frame_count)`.
+    ///
+    /// Returning `false` from `on_progress(completed_frames, total_frames)` requests cooperative cancellation.
+    fn render_offline_master(
+        &self,
+        _snapshot: &SessionViewSnapshot,
+        _sample_rate: u32,
+        _start_sample: u64,
+        _frame_count: u64,
+        _on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<OfflineRenderBuffer, ProtocolError> {
+        Err(ProtocolError::BackendUnavailable(
+            "offline master rendering is not supported by this engine bridge".to_owned(),
+        ))
+    }
+
+    /// Renders synchronized per-track stereo stems in a single compiled graph pass so cross-track
+    /// sidechain routing and synth phases match `render_offline_master` sample-for-sample.
+    fn render_offline_stems(
+        &self,
+        _snapshot: &SessionViewSnapshot,
+        _sample_rate: u32,
+        _start_sample: u64,
+        _frame_count: u64,
+        _include_master_bus: bool,
+        _on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<Vec<(TrackId, OfflineRenderBuffer)>, ProtocolError> {
+        Err(ProtocolError::BackendUnavailable(
+            "offline multitrack stem rendering is not supported by this engine bridge".to_owned(),
+        ))
+    }
 }

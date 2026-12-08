@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use isor_protocol::{
-    BackendEvent, CrewChatRequest, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
+    BackendEvent, CrewChatRequest, JobId, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
     StudioBackendHandle, TurnId, async_channel,
 };
 
@@ -42,4 +42,27 @@ impl<B: StudioBackendHandle> ErasedStudioBackend for B {
 pub(crate) enum BackendDispatchJob {
     Command(ProjectCommand),
     ChatTurn(CrewChatRequest),
+}
+
+/// Failure notification sent from any background dispatch lane back to the GPUI foreground shell.
+#[derive(Clone, Debug)]
+pub(crate) struct BackendDispatchError {
+    pub(crate) export_job_id: Option<JobId>,
+    pub(crate) message: String,
+}
+
+impl BackendDispatchError {
+    pub(crate) fn general(message: String) -> Self {
+        Self {
+            export_job_id: None,
+            message,
+        }
+    }
+
+    pub(crate) fn export_failed(job_id: JobId, message: String) -> Self {
+        Self {
+            export_job_id: Some(job_id),
+            message,
+        }
+    }
 }

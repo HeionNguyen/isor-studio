@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::bounce::OfflineBounce;
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
 use crate::gc::GarbageCollector;
@@ -11,8 +12,9 @@ use crate::midi_host::MidiHost;
 use crate::rt::processor::RtCommand;
 use isor_core::{DEFAULT_SAMPLE_RATE, SamplePos, TrackId};
 use isor_protocol::{
-    AbSlot, AtomicTelemetryBank, EngineBridge, LiveMidiMessage, LiveMidiSource, ProtocolError,
-    RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot, TransportMeta,
+    AbSlot, AtomicTelemetryBank, EngineBridge, LiveMidiMessage, LiveMidiSource,
+    OfflineRenderBuffer, ProtocolError, RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot,
+    TransportMeta,
 };
 use rtrb::Producer;
 
@@ -363,6 +365,44 @@ impl EngineBridge for AudioEngine {
             .map_err(ProtocolError::from)?;
 
         Ok(())
+    }
+
+    fn render_offline_master(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<OfflineRenderBuffer, ProtocolError> {
+        OfflineBounce::render_master_planar(
+            snapshot,
+            sample_rate,
+            start_sample,
+            frame_count,
+            on_progress,
+        )
+        .map_err(ProtocolError::from)
+    }
+
+    fn render_offline_stems(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        include_master_bus: bool,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<Vec<(TrackId, OfflineRenderBuffer)>, ProtocolError> {
+        OfflineBounce::render_stems_planar(
+            snapshot,
+            sample_rate,
+            start_sample,
+            frame_count,
+            include_master_bus,
+            on_progress,
+        )
+        .map_err(ProtocolError::from)
     }
 }
 

@@ -50,6 +50,9 @@ midir = "0.10.3"
 rtrb = "0.4.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["pcm", "flac", "mp3", "wav"] }
 rubato = "5.1.0"
+flacenc = "0.5.1"
+midly = "0.5.3"
+sha2 = "0.11.3"
 fundsp = "0.23.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }

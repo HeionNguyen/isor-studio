@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, CursorStyle, Element, ElementId, GlobalElementId, InspectorElementId,
-    LayoutId, Pixels, SharedString, Style, StyleRefinement, Styled, Window, canvas, div, fill,
-    point, px, size,
+    App, Bounds, ClickEvent, CursorStyle, Element, ElementId, ExternalPaths, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, SharedString, Style, StyleRefinement, Styled, Window,
+    canvas, div, fill, point, px, size,
 };
-use isor_core::{ClipId, DEFAULT_SAMPLE_RATE, TempoMap, TimeSignature, TrackId};
+use isor_core::{ClipId, DEFAULT_SAMPLE_RATE, TempoMap, Tick, TimeSignature, TrackId};
 use isor_protocol::{
     CompiledMidiClip, RealtimeTelemetryReader, ScoreClipMode, TrackKind, TrackSnapshot,
 };
@@ -15,9 +15,10 @@ use isor_ui_kit::StudioTheme;
 use crate::transport_clock::{
     PlayheadPaintProbe, build_transport_tempo_map, playhead_x_px, sanitize_sample_rate,
 };
-
-type ClipSelectCallback = Box<dyn Fn(&(TrackId, ClipId), &mut Window, &mut App) + 'static>;
-type TrackSelectCallback = Box<dyn Fn(&TrackId, &mut Window, &mut App) + 'static>;
+use crate::waveform::{
+    ClipSelectCallback, MediaDropCallback, TimelineDropEvent, TrackSelectCallback,
+    WaveformPaintProbe, filter_supported_media_paths, render_audio_clip_card,
+};
 
 /// Computes `(left_px, width_px)` for a [`CompiledMidiClip`] relative to bar `1`.
 #[must_use]
@@ -246,8 +247,10 @@ pub struct MidiClipLane {
     tempo_map: Option<Arc<TempoMap>>,
     telemetry: Option<Arc<dyn RealtimeTelemetryReader>>,
     playhead_probe: Option<Arc<PlayheadPaintProbe>>,
+    waveform_probe: Option<Arc<WaveformPaintProbe>>,
     on_select_clip: Option<ClipSelectCallback>,
     on_select_track: Option<TrackSelectCallback>,
+    on_drop_media: Option<MediaDropCallback>,
 }
 
 impl MidiClipLane {
@@ -278,8 +281,10 @@ impl MidiClipLane {
             tempo_map: None,
             telemetry: None,
             playhead_probe: None,
+            waveform_probe: None,
             on_select_clip: None,
             on_select_track: None,
+            on_drop_media: None,
         }
     }
 
@@ -306,6 +311,12 @@ impl MidiClipLane {
     #[must_use]
     pub fn playhead_probe(mut self, probe: Arc<PlayheadPaintProbe>) -> Self {
         self.playhead_probe = Some(probe);
+        self
+    }
+
+    #[must_use]
+    pub fn waveform_probe(mut self, probe: Arc<WaveformPaintProbe>) -> Self {
+        self.waveform_probe = Some(probe);
         self
     }
 
@@ -342,6 +353,15 @@ impl MidiClipLane {
         handler: impl Fn(&TrackId, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_select_track = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn on_drop_media(
+        mut self,
+        handler: impl Fn(&TimelineDropEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_drop_media = Some(Box::new(handler));
         self
     }
 }
@@ -418,6 +438,21 @@ impl RenderOnce for MidiClipLane {
             let track_id_for_lane = track.id.clone();
             lane = lane.on_click(move |_: &ClickEvent, window, cx| {
                 on_track(&track_id_for_lane, window, cx);
+            });
+        }
+
+        if let Some(on_drop_media) = self.on_drop_media {
+            let track_id_for_drop = track.id.clone();
+            lane = lane.on_drop(move |external: &ExternalPaths, window, cx| {
+                let supported = filter_supported_media_paths(external.paths());
+                if !supported.is_empty() {
+                    let evt = TimelineDropEvent {
+                        paths: supported,
+                        target_track_id: Some(track_id_for_drop.clone()),
+                        place_at_tick: Tick::ZERO,
+                    };
+                    on_drop_media(&evt, window, cx);
+                }
             });
         }
 
@@ -565,12 +600,41 @@ impl RenderOnce for MidiClipLane {
 
                 lane = lane.child(card);
             }
+        } else if track.kind == TrackKind::Audio && !track.audio_clips.is_empty() {
+            let fallback_sr = self.telemetry.as_ref().map_or(DEFAULT_SAMPLE_RATE, |t| {
+                sanitize_sample_rate(t.sample_rate(), DEFAULT_SAMPLE_RATE)
+            });
+            let resolved_tempo_map = self.tempo_map.clone().unwrap_or_else(|| {
+                Arc::new(build_transport_tempo_map(
+                    self.bpm,
+                    ts,
+                    self.ppq,
+                    fallback_sr,
+                ))
+            });
+            for clip in track.audio_clips.iter() {
+                let is_clip_selected =
+                    is_track_selected && selected_clip.as_ref().is_some_and(|sel| sel == &clip.id);
+                let card = render_audio_clip_card(
+                    &track.id,
+                    clip,
+                    &resolved_tempo_map,
+                    ppb,
+                    is_clip_selected,
+                    theme,
+                    self.waveform_probe.clone(),
+                    shared_clip_cb.as_ref(),
+                );
+                lane = lane.child(card);
+            }
         } else {
-            let summary = match (&track.score_file, &track.rack_file) {
-                (Some(score), Some(rack)) => format!("{score} · {rack}"),
-                (Some(score), None) => score.to_string(),
-                (None, Some(rack)) => rack.to_string(),
-                (None, None) => "Empty lane".to_owned(),
+            let summary = match (track.kind, &track.score_file, &track.rack_file) {
+                (TrackKind::Audio, _, Some(rack)) => format!("Drop WAV / FLAC / MP3 · {rack}"),
+                (TrackKind::Audio, _, None) => "Drop WAV / FLAC / MP3".to_owned(),
+                (_, Some(score), Some(rack)) => format!("{score} · {rack}"),
+                (_, Some(score), None) => score.to_string(),
+                (_, None, Some(rack)) => rack.to_string(),
+                (_, None, None) => "Empty lane".to_owned(),
             };
             lane = lane.child(
                 div().h_full().px(px(8.0)).flex().items_center().child(
@@ -590,16 +654,14 @@ impl RenderOnce for MidiClipLane {
 
         if let Some(telemetry) = self.telemetry {
             let ticks_per_bar = ts.ticks_per_bar(self.ppq);
-            let mut overlay = TimelinePlayheadOverlay::new(
-                telemetry,
-                self.bpm,
-                ticks_per_bar,
-                self.ppq,
-                ppb,
-            )
-            .with_id(SharedString::from(format!("timeline-playhead-{}", track.id)))
-            .time_signature(ts)
-            .is_playing(self.is_playing);
+            let mut overlay =
+                TimelinePlayheadOverlay::new(telemetry, self.bpm, ticks_per_bar, self.ppq, ppb)
+                    .with_id(SharedString::from(format!(
+                        "timeline-playhead-{}",
+                        track.id
+                    )))
+                    .time_signature(ts)
+                    .is_playing(self.is_playing);
             if let Some(tm) = self.tempo_map {
                 overlay = overlay.tempo_map(tm);
             }

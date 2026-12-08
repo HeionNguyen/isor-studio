@@ -50,6 +50,8 @@ Applies to all `<ui-crates>`:
    - Enforce process-group cleanup (`kill_on_drop` + explicit session release) so zero orphan CLI/plugin processes survive session close or app exit.
 4. **Disjoint `.isor/` File Ownership at Runtime:** Enforce runtime write guards in `isor-mcp` / `isor-cli` so `@producer` writes only `session.toml`, `@composer` writes only `scores/*.score`, `@sound` writes only `racks/*.rack.toml`, and `@mixer` writes only `mixer.toml`.
 5. **Protocol DTO Validation & Trait Re-Exports (`crates/isor-protocol`):** Every public `Deserialize` domain struct or nested sub-DTO MUST enforce invariants via `#[serde(try_from = "Raw...")]` (never raw `#[derive(Deserialize)]`), and any external channel/wire crate exposed in public `isor-protocol` trait signatures (e.g. `pub use async_channel;`) MUST be re-exported at the crate root.
+6. **3-Lane Media & Cancellation Isolation (`crates/isor-workspace`):** GPUI workspace dispatchers MUST NOT serialize long-running synchronous media jobs (`ImportMedia`, `ExportMedia`) on the same FIFO channel as control-plane commands or `CancelJob`. Partition command dispatch into an ordered control-plane lane, an out-of-band cancellation lane, and a dedicated bounded OS worker thread for blocking media I/O/DSP so neither GPUI foreground nor cooperative `TestDispatcher` workers stall or deadlock.
+7. **RAII Active-Job Cleanup & Benign Late Cancellation (`crates/isor-session`):** Background job handlers (`handle_import_media`, `handle_export_media`) MUST guard registered jobs with RAII cleanup (`ActiveJobGuard`) and contain all `?` error paths inside closures so `active_jobs` cleanup and terminal `JobStatus::Failed` emission always run on error. `CancelJob` for an unknown or already-finished `job_id` MUST return `Ok(())` as a benign no-op rather than fabricating `JobStatus::Cancelled`.
 
 ---
 
@@ -61,6 +63,10 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/refs/midir-0.10.3.md`](docs/refs/midir-0.10.3.md) — Verified `midir = "0.10.3"` macOS CoreMIDI lock-free input callback patterns.
 - [`docs/refs/rtrb-0.4.1.md`](docs/refs/rtrb-0.4.1.md) — Verified `rtrb = "0.4.1"` wait-free SPSC ring-buffer contracts.
 - [`docs/refs/assert_no_alloc-1.1.2.md`](docs/refs/assert_no_alloc-1.1.2.md) — Verified `assert_no_alloc = "1.1.2"` RT audio allocation guard setup.
+- [`docs/refs/symphonia-0.6.1.md`](docs/refs/symphonia-0.6.1.md) — Verified `symphonia = "0.6.1"` (`pcm`/`flac`/`mp3`/`wav`) decoding to planar/interleaved `f32`.
+- [`docs/refs/rubato-5.1.0.md`](docs/refs/rubato-5.1.0.md) — Verified `rubato = "5.1.0"` offline high-quality resampling (`Fft`, `Async`, `audioadapter`, delay/tail handling).
+- [`docs/refs/midly-0.5.3.md`](docs/refs/midly-0.5.3.md) — Verified `midly = "0.5.3"` SMF Format 0/1 parsing & Format 1 writing.
+- [`docs/refs/flacenc-0.5.1.md`](docs/refs/flacenc-0.5.1.md) — Verified `flacenc = "0.5.1"` pure-Rust 24-bit stereo FLAC encoding & roundtrip contracts.
 - [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary, Hard Real-Time Audio & synchronization invariant checks.
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
