@@ -61,6 +61,10 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/refs/midir-0.10.3.md`](docs/refs/midir-0.10.3.md) — Verified `midir = "0.10.3"` macOS CoreMIDI lock-free input callback patterns.
 - [`docs/refs/rtrb-0.4.1.md`](docs/refs/rtrb-0.4.1.md) — Verified `rtrb = "0.4.1"` wait-free SPSC ring-buffer contracts.
 - [`docs/refs/assert_no_alloc-1.1.2.md`](docs/refs/assert_no_alloc-1.1.2.md) — Verified `assert_no_alloc = "1.1.2"` RT audio allocation guard setup.
+- [`docs/refs/symphonia-0.6.1.md`](docs/refs/symphonia-0.6.1.md) — Verified `symphonia = "0.6.1"` (`pcm`/`flac`/`mp3`/`wav`) decoding to planar/interleaved `f32`.
+- [`docs/refs/rubato-5.1.0.md`](docs/refs/rubato-5.1.0.md) — Verified `rubato = "5.1.0"` offline high-quality resampling (`Fft`, `Async`, `audioadapter`, delay/tail handling).
+- [`docs/refs/midly-0.5.3.md`](docs/refs/midly-0.5.3.md) — Verified `midly = "0.5.3"` SMF Format 0/1 parsing & Format 1 writing.
+- [`docs/refs/flacenc-0.5.1.md`](docs/refs/flacenc-0.5.1.md) — Verified `flacenc = "0.5.1"` pure-Rust 24-bit stereo FLAC encoding & roundtrip contracts.
 - [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary, Hard Real-Time Audio & synchronization invariant checks.
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
