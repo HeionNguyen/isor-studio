@@ -8,16 +8,16 @@ use isor_core::{
     TimeSignature, TrackId,
 };
 use isor_protocol::{
-    AbSlot, ChordEvent, ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec,
-    DEFAULT_CORE_MACRO_LABELS, DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec,
-    ISOR_SCHEMA_VERSION, KeySignatureTomlDto, LiveMidiMessage, LoopRange, MAX_GAIN_DB,
-    MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ,
-    MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusSnapshot,
-    MasterBusTomlDto, MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto,
-    MusicalDiffSummary, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec, RackInstrumentKind,
-    RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto,
-    SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection,
-    TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
+    AbSlot, AudioClipSnapshot, AudioClipTomlDto, ChordEvent, ChordTrackTomlDto, CompiledMidiClip,
+    CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec,
+    ISOR_SCHEMA_VERSION, ImportJob, ImportMediaKind, KeySignatureTomlDto, LiveMidiMessage,
+    LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB,
+    MIN_HPF_HZ, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef,
+    MasterBusSnapshot, MasterBusTomlDto, MidiNotePatch, MidiNoteSpec, MixerStripTomlDto,
+    MixerTomlDto, MusicalDiffSummary, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec,
+    RackInstrumentKind, RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic,
+    SectionTomlDto, SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto,
+    SongSection, TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
     round_norm_f64, topological_sidechain_order,
 };
 use isor_score::{
@@ -28,6 +28,7 @@ use isor_score::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
+use crate::media::{import_audio_file, import_smf_bytes_to_clip};
 use crate::persistence::{load_isor_folder, save_isor_folder};
 
 /// Structural-sharing per-track state stored in [`SessionState`] and shared `O(1)` with [`SessionViewSnapshot`].
@@ -427,6 +428,12 @@ impl SessionState {
                 None => (0.0, 0.0, false, false, None, None),
             };
 
+            let audio_clips: Vec<Arc<AudioClipSnapshot>> = trk_dto
+                .audio_clips
+                .iter()
+                .map(|dto| dto.to_snapshot().map(Arc::new))
+                .collect::<Result<Vec<_>, _>>()?;
+
             let track_state = TrackState {
                 id: trk_dto.id,
                 name: Arc::from(trk_dto.name),
@@ -442,6 +449,7 @@ impl SessionState {
                 rack_file: trk_dto.rack_file.map(Arc::from),
                 rack: None,
                 clips: Arc::from([]),
+                audio_clips: Arc::from(audio_clips),
                 score_diagnostics: Arc::from([]),
             };
             tracks.push(Arc::new(track_state));
@@ -486,14 +494,23 @@ impl SessionState {
                 (None, Some(_)) => Some(format!("{RACKS_DIR}/{}.rack.toml", trk.id)),
                 (None, None) => None,
             };
-            track_dtos.push(TrackTomlDto::new(
+            let audio_clip_dtos: Vec<AudioClipTomlDto> = trk
+                .audio_clips
+                .iter()
+                .map(|clip| AudioClipTomlDto::from_snapshot(clip))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut trk_dto = TrackTomlDto::new(
                 trk.id.clone(),
                 trk.name.to_string(),
                 trk.kind,
                 trk.register_hint.as_ref().map(ToString::to_string),
                 trk.score_file.as_ref().map(ToString::to_string),
                 rack_file,
-            )?);
+            )?;
+            if !audio_clip_dtos.is_empty() {
+                trk_dto = trk_dto.with_audio_clips(audio_clip_dtos)?;
+            }
+            track_dtos.push(trk_dto);
 
             let sidechain_source = match trk.sidechain {
                 Some(ref sc) => Some(SidechainSourceTomlDto::from_route(sc)?),
@@ -1960,6 +1977,185 @@ impl SessionState {
             Ok(())
         })
     }
+
+    // --- Audio Clips & Media Import Mutations (Slice 05) ---
+
+    /// Validates that an [`ImportJob`]'s optional `target_track_id` exists and matches `media_kind`.
+    pub fn validate_import_target_track(
+        &self,
+        target_track_id: Option<&TrackId>,
+        media_kind: ImportMediaKind,
+    ) -> Result<(), ProtocolError> {
+        let Some(track_id) = target_track_id else {
+            return Ok(());
+        };
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == *track_id)
+            .ok_or_else(|| ProtocolError::NotFound {
+                kind: "TrackId",
+                id: track_id.to_string(),
+            })?;
+        if media_kind.is_audio() && track.kind != TrackKind::Audio {
+            return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                track_id: track_id.to_string(),
+                kind: track.kind,
+            }));
+        }
+        if media_kind.is_midi() && track.kind != TrackKind::Midi {
+            return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                track_id: track_id.to_string(),
+                kind: track.kind,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Generates a unique `TrackId` with the given snake-case `prefix` that does not collide with existing tracks.
+    #[must_use]
+    pub fn next_unique_track_id(&self, prefix: &str) -> TrackId {
+        let mut index: u64 = 1;
+        loop {
+            let candidate = format!("{prefix}_{index}");
+            if !self.tracks.iter().any(|t| t.id.as_str() == candidate)
+                && let Ok(id) = TrackId::new(candidate)
+            {
+                return id;
+            }
+            index = index.saturating_add(1);
+        }
+    }
+
+    /// Generates a unique `ClipId` with `prefix` across all clips (MIDI + Audio) on `track_id` (or all tracks if `None`).
+    #[must_use]
+    pub fn next_unique_clip_id(&self, track_id: Option<&TrackId>, prefix: &str) -> ClipId {
+        let mut index: u64 = 1;
+        loop {
+            let candidate = format!("{prefix}_{index}");
+            let collides = match track_id {
+                Some(tid) => self.tracks.iter().find(|t| t.id == *tid).is_some_and(|t| {
+                    t.clips.iter().any(|c| c.id.as_str() == candidate)
+                        || t.audio_clips.iter().any(|c| c.id.as_str() == candidate)
+                }),
+                None => self.tracks.iter().any(|t| {
+                    t.clips.iter().any(|c| c.id.as_str() == candidate)
+                        || t.audio_clips.iter().any(|c| c.id.as_str() == candidate)
+                }),
+            };
+            if !collides
+                && let Ok(id) = ClipId::new(candidate)
+            {
+                return id;
+            }
+            index = index.saturating_add(1);
+        }
+    }
+
+    pub fn with_upserted_audio_clip(
+        &self,
+        track_id: &TrackId,
+        clip: AudioClipSnapshot,
+    ) -> Result<Self, ProtocolError> {
+        clip.validate()?;
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Audio {
+                return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let mut clips = trk.audio_clips.to_vec();
+            if let Some(existing) = clips.iter_mut().find(|c| c.id == clip.id) {
+                *existing = Arc::new(clip);
+            } else {
+                clips.push(Arc::new(clip));
+            }
+            clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+            trk.audio_clips = Arc::from(clips);
+            Ok(())
+        })
+    }
+
+    pub fn with_removed_audio_clip(
+        &self,
+        track_id: &TrackId,
+        clip_id: &ClipId,
+    ) -> Result<Self, ProtocolError> {
+        self.map_single_track(track_id, |trk| {
+            if trk.kind != TrackKind::Audio {
+                return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                    track_id: track_id.to_string(),
+                    kind: trk.kind,
+                }));
+            }
+            let prev_len = trk.audio_clips.len();
+            let filtered: Vec<Arc<AudioClipSnapshot>> = trk
+                .audio_clips
+                .iter()
+                .filter(|c| c.id != *clip_id)
+                .cloned()
+                .collect();
+            if filtered.len() == prev_len {
+                return Err(ProtocolError::NotFound {
+                    kind: "ClipId",
+                    id: clip_id.to_string(),
+                });
+            }
+            trk.audio_clips = Arc::from(filtered);
+            Ok(())
+        })
+    }
+
+    /// Places an imported [`AudioClipSnapshot`] onto `target_track_id` (or creates a new `TrackKind::Audio` track if `None`)
+    /// in one atomic state transition.
+    pub fn with_imported_audio_clip(
+        &self,
+        target_track_id: Option<&TrackId>,
+        fallback_track_name: &str,
+        clip: AudioClipSnapshot,
+    ) -> Result<(Self, TrackId), ProtocolError> {
+        clip.validate()?;
+        if let Some(tid) = target_track_id {
+            let next = self.with_upserted_audio_clip(tid, clip)?;
+            return Ok((next, tid.clone()));
+        }
+        let new_id = self.next_unique_track_id("trk_audio");
+        let track_name = fallback_track_name.trim();
+        let safe_name = if track_name.is_empty() {
+            "Audio Track"
+        } else {
+            track_name
+        };
+        let with_track = self.with_added_track(new_id.clone(), safe_name, TrackKind::Audio, None)?;
+        let next = with_track.with_upserted_audio_clip(&new_id, clip)?;
+        Ok((next, new_id))
+    }
+
+    /// Places an imported [`CompiledMidiClip`] onto `target_track_id` (or creates a new `TrackKind::Midi` track if `None`)
+    /// in one atomic state transition.
+    pub fn with_imported_midi_clip(
+        &self,
+        target_track_id: Option<&TrackId>,
+        fallback_track_name: &str,
+        clip: CompiledMidiClip,
+    ) -> Result<(Self, TrackId), ProtocolError> {
+        clip.validate()?;
+        if let Some(tid) = target_track_id {
+            let next = self.with_upserted_midi_clip(tid, clip)?;
+            return Ok((next, tid.clone()));
+        }
+        let new_id = self.next_unique_track_id("trk_midi");
+        let track_name = fallback_track_name.trim();
+        let safe_name = if track_name.is_empty() {
+            "MIDI Track"
+        } else {
+            track_name
+        };
+        let with_track = self.with_added_track(new_id.clone(), safe_name, TrackKind::Midi, None)?;
+        let next = with_track.with_upserted_midi_clip(&new_id, clip)?;
+        Ok((next, new_id))
+    }
 }
 
 
@@ -2318,6 +2514,38 @@ impl SessionStore {
         self.snapshot()
     }
 
+    /// Applies a pre-decoded audio clip import atomically to the active state (base or PreviewB) and advances `revision_id`.
+    pub fn commit_imported_audio_clip(
+        &mut self,
+        target_track_id: Option<&TrackId>,
+        fallback_track_name: &str,
+        clip: AudioClipSnapshot,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
+        let next_rev = self.revision_id.next();
+        self.mutate_target_state(next_rev, |s| {
+            let (updated, _) = s.with_imported_audio_clip(target_track_id, fallback_track_name, clip)?;
+            Ok(updated)
+        })?;
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
+    }
+
+    /// Applies a pre-parsed MIDI clip import atomically to the active state (base or PreviewB) and advances `revision_id`.
+    pub fn commit_imported_midi_clip(
+        &mut self,
+        target_track_id: Option<&TrackId>,
+        fallback_track_name: &str,
+        clip: CompiledMidiClip,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
+        let next_rev = self.revision_id.next();
+        self.mutate_target_state(next_rev, |s| {
+            let (updated, _) = s.with_imported_midi_clip(target_track_id, fallback_track_name, clip)?;
+            Ok(updated)
+        })?;
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
+    }
+
     /// Applies any [`ProjectCommand`] variant atomically and returns the updated [`SessionViewSnapshot`].
     #[allow(clippy::too_many_lines)]
     pub fn apply_command(&mut self, cmd: ProjectCommand) -> Result<SessionViewSnapshot, ProtocolError> {
@@ -2563,6 +2791,33 @@ impl SessionStore {
                     s.with_removed_macro_binding(&track_id, slot)
                 })?;
             }
+            ProjectCommand::UpsertAudioClip { track_id, clip } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_upserted_audio_clip(&track_id, clip)
+                })?;
+            }
+            ProjectCommand::RemoveAudioClip { track_id, clip_id } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_removed_audio_clip(&track_id, &clip_id)
+                })?;
+            }
+            ProjectCommand::ImportMedia(job) => {
+                return self.apply_import_media_sync(job);
+            }
+            ProjectCommand::ExportMedia(job) => {
+                job.validate()?;
+                return Err(ProtocolError::InvalidCommand(
+                    "ExportMedia must be dispatched through SessionBackend".to_owned(),
+                ));
+            }
+            ProjectCommand::CancelJob { job_id } => {
+                if job_id.as_u64() == 0 {
+                    return Err(ProtocolError::Format(FormatError::InvalidJobSpec(
+                        "cancel job_id must be >= 1",
+                    )));
+                }
+                return Ok(self.snapshot());
+            }
             ProjectCommand::BeginPreview { summary } => {
                 if let Some(ref mut existing) = self.preview {
                     let trimmed = summary.trim();
@@ -2637,5 +2892,67 @@ impl SessionStore {
 
         self.revision_id = next_rev;
         Ok(self.snapshot())
+    }
+
+    fn apply_import_media_sync(
+        &mut self,
+        job: ImportJob,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
+        job.validate()?;
+        let media_kind = job.media_kind()?;
+        self.active_state()
+            .validate_import_target_track(job.target_track_id.as_ref(), media_kind)?;
+        let stem_label = job
+            .source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Imported Media")
+            .to_owned();
+
+        if media_kind.is_audio() {
+            let sample_rate = self.active_state().tempo_map().sample_rate();
+            let payload =
+                import_audio_file(&job.source_path, sample_rate, None, Some(job.job_id), |_, _| {})?;
+            let clip_id = self
+                .active_state()
+                .next_unique_clip_id(job.target_track_id.as_ref(), "clip_audio");
+            let clip = AudioClipSnapshot::new(
+                clip_id,
+                stem_label.as_str(),
+                payload.asset_id,
+                job.place_at_tick,
+                payload.buffer.frame_len(),
+                0,
+                payload.buffer.sample_rate,
+                0.0,
+                0,
+                0,
+            )?
+            .with_audio_buffer(payload.buffer)
+            .with_waveform(payload.waveform);
+            self.commit_imported_audio_clip(job.target_track_id.as_ref(), &stem_label, clip)
+        } else {
+            let bytes = std::fs::read(&job.source_path).map_err(|source| SessionError::Io {
+                path: job.source_path.clone(),
+                source,
+            })?;
+            let clip_id = self
+                .active_state()
+                .next_unique_clip_id(job.target_track_id.as_ref(), "clip_midi");
+            let time_sig = self.active_state().time_signature();
+            let ppq = self.active_state().ppq();
+            let (clip, _) = import_smf_bytes_to_clip(
+                &bytes,
+                &job.source_path,
+                clip_id,
+                &stem_label,
+                job.place_at_tick,
+                time_sig,
+                ppq,
+            )?;
+            self.commit_imported_midi_clip(job.target_track_id.as_ref(), &stem_label, clip)
+        }
     }
 }
