@@ -1,6 +1,6 @@
 //! Immutable `Arc` session state store, Undo/Redo stack, atomic A/B preview branching, and `.isor/` folder I/O.
 
-use {rubato as _, symphonia as _};
+use {flacenc as _, midly as _, rubato as _, sha2 as _, symphonia as _};
 
 pub mod backend;
 pub mod demo;

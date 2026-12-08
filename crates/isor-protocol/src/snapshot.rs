@@ -12,6 +12,7 @@ use crate::format::{
     MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
     round_db_f32, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
+use crate::media::AudioClipSnapshot;
 use crate::rack::CoreRackSpec;
 use crate::score::{CompiledMidiClip, ScoreDiagnostic};
 
@@ -532,6 +533,8 @@ struct RawTrackSnapshot {
     #[serde(default)]
     clips: Vec<CompiledMidiClip>,
     #[serde(default)]
+    audio_clips: Vec<AudioClipSnapshot>,
+    #[serde(default)]
     score_diagnostics: Vec<ScoreDiagnostic>,
 }
 
@@ -568,6 +571,8 @@ pub struct TrackSnapshot {
     #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
     pub clips: Arc<[Arc<CompiledMidiClip>]>,
     #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
+    pub audio_clips: Arc<[Arc<AudioClipSnapshot>]>,
+    #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
     pub score_diagnostics: Arc<[ScoreDiagnostic]>,
 }
 
@@ -601,6 +606,7 @@ impl TrackSnapshot {
             sidechain: None,
             rack: None,
             clips: Arc::from([]),
+            audio_clips: Arc::from([]),
             score_diagnostics: Arc::from([]),
         })
     }
@@ -686,6 +692,22 @@ impl TrackSnapshot {
                 });
             }
         }
+        if !self.audio_clips.is_empty() && self.kind != TrackKind::Audio {
+            return Err(FormatError::NonAudioTrackClips {
+                track_id: self.id.to_string(),
+                kind: self.kind,
+            });
+        }
+        let mut seen_audio_clip_ids = std::collections::BTreeSet::new();
+        for clip in self.audio_clips.iter() {
+            clip.validate()?;
+            if !seen_audio_clip_ids.insert(clip.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "ClipId",
+                    id: clip.id.to_string(),
+                });
+            }
+        }
         for diag in self.score_diagnostics.iter() {
             diag.validate()?;
         }
@@ -698,7 +720,11 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
 
     fn try_from(mut raw: RawTrackSnapshot) -> Result<Self, Self::Error> {
         raw.clips.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+        raw.audio_clips
+            .sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
         let arc_clips: Vec<Arc<CompiledMidiClip>> = raw.clips.into_iter().map(Arc::new).collect();
+        let arc_audio_clips: Vec<Arc<AudioClipSnapshot>> =
+            raw.audio_clips.into_iter().map(Arc::new).collect();
         let snap = Self {
             id: raw.id,
             name: raw.name,
@@ -714,6 +740,7 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
             sidechain: raw.sidechain,
             rack: raw.rack.map(Arc::new),
             clips: Arc::from(arc_clips),
+            audio_clips: Arc::from(arc_audio_clips),
             score_diagnostics: Arc::from(raw.score_diagnostics),
         };
         snap.validate()?;

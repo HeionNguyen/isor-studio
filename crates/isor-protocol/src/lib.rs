@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod format;
+pub mod media;
 pub mod midi;
 pub mod mock;
 pub mod rack;
@@ -13,18 +14,27 @@ pub mod telemetry;
 use std::sync::Arc;
 
 pub use async_channel;
+pub use isor_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 pub use commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
 };
 pub use format::{
-    ASSETS_DIR, CACHE_DIR, ChordTrackTomlDto, FormatError, FxDeviceTomlDto, ISOR_SCHEMA_VERSION,
-    InstrumentTomlDto, KeySignatureTomlDto, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ,
-    MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ,
-    MIN_RELEASE_MS, MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto, MacroTargetTomlDto,
-    MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto, SCORES_DIR,
-    SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto, TrackTomlDto,
-    round_bpm, round_db_f32, round_norm_f32, round_norm_f64, validate_relative_isor_path,
+    ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipTomlDto,
+    CACHE_DIR, CURRENT_SCHEMA_VERSION, ChordTrackTomlDto, FormatError, FxDeviceTomlDto,
+    ISOR_SCHEMA_VERSION, InstrumentTomlDto, KeySignatureTomlDto, MAX_CEILING_DBTP, MAX_GAIN_DB,
+    MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB,
+    MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto,
+    MacroTargetTomlDto, MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto,
+    SCORES_DIR, SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto,
+    TrackTomlDto, round_bpm, round_db_f32, round_norm_f32, round_norm_f64,
+    validate_relative_isor_path,
+};
+pub use media::{
+    AudioClipSnapshot, CANONICAL_MIPMAP_FACTORS, DecodedAudioBuffer, ExportBarRange, ExportFormat,
+    ExportJob, ImportJob, ImportMediaKind, JobId, JobKind, JobProgress, JobStage, JobStatus,
+    WavBitDepth, WaveformMipmap, WaveformMipmapLevel, WaveformPeakBucket, format_stem_filename,
+    validate_sha256_asset_id,
 };
 pub use midi::{
     LiveMidiMessage, LiveMidiRecord, LiveMidiSource, MAX_PITCH_BEND, MIN_PITCH_BEND, MidiChannel,
@@ -50,7 +60,7 @@ pub use snapshot::{
 };
 pub use telemetry::{
     AtomicTelemetryBank, EngineBridge, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS,
-    MasterTelemetryMeterView, RealtimeTelemetryReader, StereoPeakRms,
+    MasterTelemetryMeterView, OfflineRenderBuffer, RealtimeTelemetryReader, StereoPeakRms,
 };
 
 /// Asynchronous boundary trait through which GPUI dispatches commands and subscribes to Backend state.

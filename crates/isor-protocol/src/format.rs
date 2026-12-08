@@ -3,11 +3,13 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use isor_core::{
-    BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DeviceId, MAX_BPM, MAX_PPQ, MIN_BPM, PitchClass,
-    Scale, ScaleMode, SectionId, TimeSignature, TrackId,
+    AssetId, BarBeat, ClipId, CoreError, DEFAULT_BPM, DEFAULT_PPQ, DeviceId, MAX_BPM, MAX_PPQ,
+    MIN_BPM, PitchClass, Scale, ScaleMode, SectionId, Tick, TimeSignature, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::media::{AudioClipSnapshot, validate_sample_rate, validate_sha256_asset_id};
 
 use crate::rack::{
     CoreRackSpec, MacroBinding, MacroTargetDevice, MacroTargetRef, RESERVED_INSTRUMENT_DEVICE_ID,
@@ -20,12 +22,16 @@ use crate::snapshot::{
 /// Canonical `.isor/` TOML schema version for MVP (`M0`–`M3`).
 pub const ISOR_SCHEMA_VERSION: u32 = 1;
 
+/// Alias for [`ISOR_SCHEMA_VERSION`] used by asset and session manifests.
+pub const CURRENT_SCHEMA_VERSION: u32 = ISOR_SCHEMA_VERSION;
+
 /// Canonical filenames and subdirectories inside a `<name>.isor/` project bundle.
 pub const SESSION_TOML_FILE: &str = "session.toml";
 pub const MIXER_TOML_FILE: &str = "mixer.toml";
 pub const SCORES_DIR: &str = "scores";
 pub const RACKS_DIR: &str = "racks";
 pub const ASSETS_DIR: &str = "assets";
+pub const ASSETS_MANIFEST_FILE: &str = "manifest.toml";
 pub const CACHE_DIR: &str = ".isor-cache";
 
 /// Acoustic parameter bounds enforced across commands and `.isor/` TOML files.
@@ -141,6 +147,21 @@ pub enum FormatError {
         track_id: String,
         source_track_id: String,
     },
+
+    #[error("non-audio track '{track_id}' ({kind:?}) cannot contain audio clips")]
+    NonAudioTrackClips { track_id: String, kind: TrackKind },
+
+    #[error("invalid SHA-256 audio asset hash '{0}' (expected 'sha256-<64 lowercase hex>')")]
+    InvalidAudioAssetHash(String),
+
+    #[error("invalid waveform mipmap: {0}")]
+    InvalidWaveformMipmap(&'static str),
+
+    #[error("unsupported media file extension '{0}'")]
+    UnsupportedMediaExtension(String),
+
+    #[error("invalid media job specification: {0}")]
+    InvalidJobSpec(&'static str),
 }
 
 /// Canonicalize `-0.0` to `0.0` and round BPM to `2` decimal places (`docs/04` §1).
@@ -428,6 +449,148 @@ impl TryFrom<RawChordTrackTomlDto> for ChordTrackTomlDto {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct RawAudioClipTomlDto {
+    id: ClipId,
+    name: String,
+    asset_id: AssetId,
+    start_tick: u64,
+    duration_frames: u64,
+    #[serde(default)]
+    source_offset_frames: u64,
+    sample_rate: u32,
+    #[serde(default)]
+    gain_db: f32,
+    #[serde(default)]
+    fade_in_frames: u64,
+    #[serde(default)]
+    fade_out_frames: u64,
+}
+
+/// `[[tracks.audio_clips]]` entry in `session.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawAudioClipTomlDto")]
+pub struct AudioClipTomlDto {
+    pub id: ClipId,
+    pub name: String,
+    pub asset_id: AssetId,
+    pub start_tick: u64,
+    pub duration_frames: u64,
+    #[serde(default)]
+    pub source_offset_frames: u64,
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub fade_in_frames: u64,
+    #[serde(default)]
+    pub fade_out_frames: u64,
+}
+
+impl AudioClipTomlDto {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: ClipId,
+        name: impl Into<String>,
+        asset_id: AssetId,
+        start_tick: u64,
+        duration_frames: u64,
+        source_offset_frames: u64,
+        sample_rate: u32,
+        gain_db: f32,
+        fade_in_frames: u64,
+        fade_out_frames: u64,
+    ) -> Result<Self, FormatError> {
+        let raw_name = name.into();
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "audio_clips.name",
+            });
+        }
+        let _ = validate_sha256_asset_id(&asset_id)?;
+        if duration_frames == 0 {
+            return Err(FormatError::OutOfRange {
+                field: "audio_clips.duration_frames",
+                value: 0.0,
+                min: 1.0,
+                max: u64::MAX as f64,
+            });
+        }
+        validate_sample_rate("audio_clips.sample_rate", sample_rate)?;
+        validate_f32_range("audio_clips.gain_db", gain_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
+        if fade_in_frames.saturating_add(fade_out_frames) > duration_frames {
+            return Err(FormatError::OutOfRange {
+                field: "audio_clips.fade_frames",
+                value: fade_in_frames.saturating_add(fade_out_frames) as f64,
+                min: 0.0,
+                max: duration_frames as f64,
+            });
+        }
+        Ok(Self {
+            id,
+            name: trimmed.to_owned(),
+            asset_id,
+            start_tick,
+            duration_frames,
+            source_offset_frames,
+            sample_rate,
+            gain_db: round_db_f32(gain_db),
+            fade_in_frames,
+            fade_out_frames,
+        })
+    }
+
+    pub fn to_snapshot(&self) -> Result<AudioClipSnapshot, FormatError> {
+        AudioClipSnapshot::new(
+            self.id.clone(),
+            self.name.as_str(),
+            self.asset_id.clone(),
+            Tick::new(self.start_tick),
+            self.duration_frames,
+            self.source_offset_frames,
+            self.sample_rate,
+            self.gain_db,
+            self.fade_in_frames,
+            self.fade_out_frames,
+        )
+    }
+
+    pub fn from_snapshot(clip: &AudioClipSnapshot) -> Result<Self, FormatError> {
+        Self::new(
+            clip.id.clone(),
+            clip.name.as_ref(),
+            clip.asset_id.clone(),
+            clip.start_tick.as_u64(),
+            clip.duration_frames,
+            clip.source_offset_frames,
+            clip.sample_rate,
+            clip.gain_db,
+            clip.fade_in_frames,
+            clip.fade_out_frames,
+        )
+    }
+}
+
+impl TryFrom<RawAudioClipTomlDto> for AudioClipTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawAudioClipTomlDto) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.id,
+            raw.name,
+            raw.asset_id,
+            raw.start_tick,
+            raw.duration_frames,
+            raw.source_offset_frames,
+            raw.sample_rate,
+            raw.gain_db,
+            raw.fade_in_frames,
+            raw.fade_out_frames,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct RawTrackTomlDto {
     id: TrackId,
     name: String,
@@ -438,10 +601,14 @@ struct RawTrackTomlDto {
     score_file: Option<String>,
     #[serde(default)]
     rack_file: Option<String>,
+    #[serde(default)]
+    audio_clips: Vec<AudioClipTomlDto>,
 }
 
 /// `[[tracks]]` entry in `session.toml`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Scalar fields precede `audio_clips` so `toml::to_string_pretty` always serializes without `ValueAfterTable`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawTrackTomlDto")]
 pub struct TrackTomlDto {
     pub id: TrackId,
@@ -453,6 +620,8 @@ pub struct TrackTomlDto {
     pub score_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rack_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_clips: Vec<AudioClipTomlDto>,
 }
 
 impl TrackTomlDto {
@@ -490,7 +659,46 @@ impl TrackTomlDto {
             register_hint,
             score_file,
             rack_file,
+            audio_clips: Vec::new(),
         })
+    }
+
+    pub fn with_audio_clips(
+        mut self,
+        audio_clips: Vec<AudioClipTomlDto>,
+    ) -> Result<Self, FormatError> {
+        if !audio_clips.is_empty() && self.kind != TrackKind::Audio {
+            return Err(FormatError::NonAudioTrackClips {
+                track_id: self.id.to_string(),
+                kind: self.kind,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(audio_clips.len());
+        for clip in audio_clips {
+            let clean = AudioClipTomlDto::new(
+                clip.id,
+                clip.name,
+                clip.asset_id,
+                clip.start_tick,
+                clip.duration_frames,
+                clip.source_offset_frames,
+                clip.sample_rate,
+                clip.gain_db,
+                clip.fade_in_frames,
+                clip.fade_out_frames,
+            )?;
+            if !seen.insert(clean.id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "ClipId",
+                    id: clean.id.to_string(),
+                });
+            }
+            normalized.push(clean);
+        }
+        normalized.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+        self.audio_clips = normalized;
+        Ok(self)
     }
 }
 
@@ -505,7 +713,8 @@ impl TryFrom<RawTrackTomlDto> for TrackTomlDto {
             raw.register_hint,
             raw.score_file,
             raw.rack_file,
-        )
+        )?
+        .with_audio_clips(raw.audio_clips)
     }
 }
 
@@ -659,22 +868,26 @@ impl SessionTomlDto {
         self.chords.events = parsed_chords.iter().map(ChordEvent::to_wire_string).collect();
 
         let mut trk_ids = BTreeSet::new();
+        let mut normalized_tracks = Vec::with_capacity(self.tracks.len());
         for trk in &self.tracks {
-            TrackTomlDto::new(
+            let clean_trk = TrackTomlDto::new(
                 trk.id.clone(),
                 trk.name.clone(),
                 trk.kind,
                 trk.register_hint.clone(),
                 trk.score_file.clone(),
                 trk.rack_file.clone(),
-            )?;
-            if !trk_ids.insert(trk.id.clone()) {
+            )?
+            .with_audio_clips(trk.audio_clips.clone())?;
+            if !trk_ids.insert(clean_trk.id.clone()) {
                 return Err(FormatError::DuplicateId {
                     kind: "TrackId",
-                    id: trk.id.to_string(),
+                    id: clean_trk.id.to_string(),
                 });
             }
+            normalized_tracks.push(clean_trk);
         }
+        self.tracks = normalized_tracks;
 
         Ok(())
     }
@@ -1449,6 +1662,211 @@ impl TryFrom<RawRackTomlDto> for RackTomlDto {
             instrument: raw.instrument,
             fx_chain: raw.fx_chain,
             macros: raw.macros,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `assets/manifest.toml` DTOs (Content-Addressed Audio Asset Registry)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawAudioAssetTomlDto {
+    asset_id: AssetId,
+    sha256_hex: String,
+    original_name: String,
+    relative_path: String,
+    sample_rate: u32,
+    channels: u8,
+    frame_count: u64,
+    #[serde(default)]
+    estimated_bpm: Option<f64>,
+}
+
+/// `[[assets]]` entry in `<name>.isor/assets/manifest.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawAudioAssetTomlDto")]
+pub struct AudioAssetTomlDto {
+    pub asset_id: AssetId,
+    pub sha256_hex: String,
+    pub original_name: String,
+    pub relative_path: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_bpm: Option<f64>,
+}
+
+impl AudioAssetTomlDto {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        asset_id: AssetId,
+        sha256_hex: impl Into<String>,
+        original_name: impl Into<String>,
+        relative_path: impl Into<String>,
+        sample_rate: u32,
+        channels: u8,
+        frame_count: u64,
+        estimated_bpm: Option<f64>,
+    ) -> Result<Self, FormatError> {
+        let expected_hex = validate_sha256_asset_id(&asset_id)?;
+        let sha256_hex = sha256_hex.into();
+        if sha256_hex != expected_hex {
+            return Err(FormatError::InvalidAudioAssetHash(sha256_hex));
+        }
+        let original_name = original_name.into();
+        let trimmed_name = original_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "assets.original_name",
+            });
+        }
+        let relative_path = relative_path.into();
+        validate_relative_isor_path(&relative_path, "assets.relative_path")?;
+        let Some(sub_path) = relative_path.strip_prefix("assets/") else {
+            return Err(FormatError::InvalidRelativePath {
+                field: "assets.relative_path",
+                path: relative_path,
+            });
+        };
+        if sub_path.is_empty() {
+            return Err(FormatError::InvalidRelativePath {
+                field: "assets.relative_path",
+                path: relative_path,
+            });
+        }
+        validate_sample_rate("assets.sample_rate", sample_rate)?;
+        if channels != 1 && channels != 2 {
+            return Err(FormatError::OutOfRange {
+                field: "assets.channels",
+                value: f64::from(channels),
+                min: 1.0,
+                max: 2.0,
+            });
+        }
+        if frame_count == 0 {
+            return Err(FormatError::OutOfRange {
+                field: "assets.frame_count",
+                value: 0.0,
+                min: 1.0,
+                max: u64::MAX as f64,
+            });
+        }
+        let normalized_bpm = match estimated_bpm {
+            Some(bpm) => {
+                validate_f64_range("assets.estimated_bpm", bpm, MIN_BPM, MAX_BPM)?;
+                Some(round_bpm(bpm))
+            }
+            None => None,
+        };
+        Ok(Self {
+            asset_id,
+            sha256_hex,
+            original_name: trimmed_name.to_owned(),
+            relative_path,
+            sample_rate,
+            channels,
+            frame_count,
+            estimated_bpm: normalized_bpm,
+        })
+    }
+}
+
+impl TryFrom<RawAudioAssetTomlDto> for AudioAssetTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawAudioAssetTomlDto) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.asset_id,
+            raw.sha256_hex,
+            raw.original_name,
+            raw.relative_path,
+            raw.sample_rate,
+            raw.channels,
+            raw.frame_count,
+            raw.estimated_bpm,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawAssetManifestTomlDto {
+    schema_version: u32,
+    #[serde(default)]
+    assets: Vec<AudioAssetTomlDto>,
+}
+
+/// Validated wire DTO for `<name>.isor/assets/manifest.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawAssetManifestTomlDto")]
+pub struct AssetManifestTomlDto {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AudioAssetTomlDto>,
+}
+
+impl AssetManifestTomlDto {
+    pub fn new(assets: Vec<AudioAssetTomlDto>) -> Result<Self, FormatError> {
+        let mut dto = Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            assets,
+        };
+        dto.validate_and_normalize()?;
+        Ok(dto)
+    }
+
+    pub fn validate_and_normalize(&mut self) -> Result<(), FormatError> {
+        if self.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(FormatError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(self.assets.len());
+        for asset in &self.assets {
+            let clean = AudioAssetTomlDto::new(
+                asset.asset_id.clone(),
+                asset.sha256_hex.clone(),
+                asset.original_name.clone(),
+                asset.relative_path.clone(),
+                asset.sample_rate,
+                asset.channels,
+                asset.frame_count,
+                asset.estimated_bpm,
+            )?;
+            if !seen.insert(clean.asset_id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "AssetId",
+                    id: clean.asset_id.to_string(),
+                });
+            }
+            normalized.push(clean);
+        }
+        normalized.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+        self.assets = normalized;
+        Ok(())
+    }
+}
+
+impl Default for AssetManifestTomlDto {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            assets: Vec::new(),
+        }
+    }
+}
+
+impl TryFrom<RawAssetManifestTomlDto> for AssetManifestTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawAssetManifestTomlDto) -> Result<Self, Self::Error> {
+        let mut dto = Self {
+            schema_version: raw.schema_version,
+            assets: raw.assets,
         };
         dto.validate_and_normalize()?;
         Ok(dto)

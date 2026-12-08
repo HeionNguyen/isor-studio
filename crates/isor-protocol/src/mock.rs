@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use isor_core::{
-    ClipId, DEFAULT_SAMPLE_RATE, MAX_BPM, MIN_BPM, Pitch, RevisionId, Tick, TimeSignature, TrackId,
+    AssetId, ClipId, DEFAULT_SAMPLE_RATE, MAX_BPM, MAX_SAMPLE_RATE, MIN_BPM, MIN_SAMPLE_RATE,
+    NoteId, Pitch, RevisionId, TempoMap, Tick, TimeSignature, TrackId,
 };
 
 use crate::StudioBackendHandle;
@@ -16,14 +18,18 @@ use crate::format::{
     MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
     validate_f32_range, validate_f64_range,
 };
+use crate::media::{
+    AudioClipSnapshot, DecodedAudioBuffer, ExportFormat, ExportJob, ImportJob, ImportMediaKind,
+    JobId, JobKind, JobProgress, JobStage, JobStatus, WaveformMipmap, format_stem_filename,
+};
 use crate::midi::{LiveMidiMessage, LiveMidiRecord};
 use crate::rack::{
     CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE,
     MacroBinding, MacroTargetDevice, MacroTargetRef, RackFxSpec, RackInstrumentKind,
 };
 use crate::score::{
-    CompiledMidiClip, CompiledMidiNote, HumanizeSpec, ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY,
-    MIN_MIDI_VELOCITY, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
+    CompiledMidiClip, CompiledMidiNote, GridResolution, HumanizeSpec, ISOR_SCORE_V1_HEADER,
+    MAX_MIDI_VELOCITY, MIN_MIDI_VELOCITY, ScoreClipMode, ScoreDiagnostic, ScoreDiagnosticKind,
     ScoreDiagnosticSeverity, ScoreSpan,
 };
 use crate::snapshot::{
@@ -187,6 +193,11 @@ impl MockDocState {
     }
 }
 
+enum PendingMockJob {
+    Import(ImportJob),
+    Export(ExportJob),
+}
+
 struct MockInner {
     revision_id: RevisionId,
     is_playing: bool,
@@ -199,6 +210,11 @@ struct MockInner {
     commands: Vec<ProjectCommand>,
     live_midi_records: Vec<LiveMidiRecord>,
     chat_requests: Vec<(TurnId, CrewChatRequest)>,
+    manual_job_stepping: bool,
+    import_jobs: Vec<ImportJob>,
+    export_jobs: Vec<ExportJob>,
+    cancelled_jobs: Vec<JobId>,
+    pending_jobs: BTreeMap<JobId, PendingMockJob>,
     subscribers: Vec<async_channel::Sender<BackendEvent>>,
     event_capacity: usize,
 }
@@ -319,6 +335,293 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+fn synthesize_mock_asset_id(job_id: JobId, source_path: &Path) -> Result<AssetId, ProtocolError> {
+    let mut h0: u64 = 0x243F_6A88_85A3_08D3 ^ job_id.as_u64();
+    let mut h1: u64 = 0x1319_8A2E_0370_7344;
+    let mut h2: u64 = 0xA409_3822_299F_31D0;
+    let mut h3: u64 = 0x082E_FA98_EC4E_6C89;
+    for byte in source_path.to_string_lossy().as_bytes() {
+        h0 = splitmix64(h0 ^ u64::from(*byte));
+        h1 = splitmix64(h1.wrapping_add(h0));
+        h2 = splitmix64(h2 ^ h1);
+        h3 = splitmix64(h3.wrapping_add(h2));
+    }
+    let raw = format!("sha256-{h0:016x}{h1:016x}{h2:016x}{h3:016x}");
+    Ok(AssetId::new(raw)?)
+}
+
+fn file_stem_or_default(path: &Path, fallback: &str) -> String {
+    let candidate = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if candidate.is_empty() {
+        fallback.to_owned()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+fn allocate_unique_track_id(tracks: &[Arc<TrackSnapshot>], base: &str) -> Result<TrackId, ProtocolError> {
+    let mut candidate = base.to_owned();
+    let mut suffix = 2_u32;
+    while tracks.iter().any(|t| t.id.as_str() == candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    Ok(TrackId::new(candidate)?)
+}
+
+fn allocate_unique_audio_clip_id(
+    clips: &[Arc<AudioClipSnapshot>],
+    base: &str,
+) -> Result<ClipId, ProtocolError> {
+    let mut candidate = base.to_owned();
+    let mut suffix = 2_u32;
+    while clips.iter().any(|c| c.id.as_str() == candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    Ok(ClipId::new(candidate)?)
+}
+
+fn allocate_unique_midi_clip_id(
+    clips: &[Arc<CompiledMidiClip>],
+    base: &str,
+) -> Result<ClipId, ProtocolError> {
+    let mut candidate = base.to_owned();
+    let mut suffix = 2_u32;
+    while clips.iter().any(|c| c.id.as_str() == candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    Ok(ClipId::new(candidate)?)
+}
+
+fn mock_export_output_paths(doc: &MockDocState, job: &ExportJob) -> Vec<PathBuf> {
+    match job.format {
+        ExportFormat::MasterWav { .. }
+        | ExportFormat::MasterFlac24
+        | ExportFormat::StandardMidiFormat1 => vec![job.output_path.clone()],
+        ExportFormat::StemsWav { .. } => {
+            if doc.tracks.is_empty() {
+                vec![job.output_path.join(format_stem_filename(1, "master"))]
+            } else {
+                doc.tracks
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, trk)| {
+                        job.output_path
+                            .join(format_stem_filename(idx + 1, trk.name.as_ref()))
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+fn validate_import_target_track(
+    doc: &MockDocState,
+    job: &ImportJob,
+    media_kind: ImportMediaKind,
+) -> Result<(), ProtocolError> {
+    if let Some(ref target_id) = job.target_track_id {
+        let trk = doc
+            .tracks
+            .iter()
+            .find(|t| t.id == *target_id)
+            .ok_or_else(|| ProtocolError::NotFound {
+                kind: "TrackId",
+                id: target_id.to_string(),
+            })?;
+        if media_kind.is_audio() && trk.kind != TrackKind::Audio {
+            return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                track_id: target_id.to_string(),
+                kind: trk.kind,
+            }));
+        }
+        if media_kind.is_midi() && trk.kind != TrackKind::Midi {
+            return Err(ProtocolError::Format(FormatError::NonMidiTrackClips {
+                track_id: target_id.to_string(),
+                kind: trk.kind,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn apply_mock_import_to_doc(
+    doc: &mut MockDocState,
+    job: &ImportJob,
+    media_kind: ImportMediaKind,
+    sample_rate: u32,
+) -> Result<(), ProtocolError> {
+    validate_import_target_track(doc, job, media_kind)?;
+    let safe_sr = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
+    let tempo_map = TempoMap::new(doc.bpm, doc.time_signature, doc.ppq, safe_sr)?;
+    let clip_label = file_stem_or_default(&job.source_path, "Imported Media");
+
+    if media_kind.is_audio() {
+        let asset_id = synthesize_mock_asset_id(job.job_id, &job.source_path)?;
+        let bar_ticks = doc.time_signature.ticks_per_bar(doc.ppq);
+        let frame_count = tempo_map
+            .tick_to_sample(Tick::new(bar_ticks))
+            .as_u64()
+            .clamp(256, u64::from(safe_sr).saturating_mul(8)) as usize;
+        let mut left = Vec::with_capacity(frame_count);
+        let mut right = Vec::with_capacity(frame_count);
+        let sr_f = f64::from(safe_sr);
+        let denom = frame_count.max(1) as f64;
+        for idx in 0..frame_count {
+            let t = idx as f64 / sr_f;
+            let env = (1.0 - (idx as f64 / denom) * 0.35) as f32;
+            left.push(((std::f64::consts::TAU * 220.0 * t).sin() as f32) * 0.65 * env);
+            right.push(((std::f64::consts::TAU * 330.0 * t).sin() as f32) * 0.55 * env);
+        }
+        let waveform = Arc::new(WaveformMipmap::from_planar_f32(
+            asset_id.clone(),
+            safe_sr,
+            &left,
+            Some(&right),
+        )?);
+        let audio_buffer = Arc::new(DecodedAudioBuffer::new_stereo(safe_sr, left, right)?);
+
+        let mut track_list = doc.tracks.to_vec();
+        let target_idx = match job.target_track_id {
+            Some(ref tid) => track_list
+                .iter()
+                .position(|t| t.id == *tid)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "TrackId",
+                    id: tid.to_string(),
+                })?,
+            None => {
+                let new_id = allocate_unique_track_id(
+                    &track_list,
+                    &format!("trk_audio_import_{}", job.job_id.as_u64()),
+                )?;
+                let new_track = TrackSnapshot::new(new_id, clip_label.as_str(), TrackKind::Audio)?;
+                track_list.push(Arc::new(new_track));
+                track_list.len() - 1
+            }
+        };
+
+        let clip_id = allocate_unique_audio_clip_id(
+            &track_list[target_idx].audio_clips,
+            &format!("clip_audio_{}", job.job_id.as_u64()),
+        )?;
+        let clip = AudioClipSnapshot::new(
+            clip_id,
+            clip_label.as_str(),
+            asset_id,
+            job.place_at_tick,
+            frame_count as u64,
+            0,
+            safe_sr,
+            0.0,
+            0,
+            0,
+        )?
+        .with_waveform(waveform)
+        .with_audio_buffer(audio_buffer);
+
+        let mut next_clips = track_list[target_idx].audio_clips.to_vec();
+        next_clips.push(Arc::new(clip));
+        next_clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+        let mut updated_track = (*track_list[target_idx]).clone();
+        updated_track.audio_clips = Arc::from(next_clips);
+        updated_track.validate()?;
+        track_list[target_idx] = Arc::new(updated_track);
+        doc.tracks = Arc::from(track_list);
+        Ok(())
+    } else {
+        let mut track_list = doc.tracks.to_vec();
+        let target_idx = match job.target_track_id {
+            Some(ref tid) => track_list
+                .iter()
+                .position(|t| t.id == *tid)
+                .ok_or_else(|| ProtocolError::NotFound {
+                    kind: "TrackId",
+                    id: tid.to_string(),
+                })?,
+            None => {
+                let new_id = allocate_unique_track_id(
+                    &track_list,
+                    &format!("trk_midi_import_{}", job.job_id.as_u64()),
+                )?;
+                let new_track = TrackSnapshot::new(new_id, clip_label.as_str(), TrackKind::Midi)?;
+                track_list.push(Arc::new(new_track));
+                track_list.len() - 1
+            }
+        };
+
+        let desired_bar = tempo_map.tick_to_bar_beat(job.place_at_tick).bar.max(1);
+        let existing_clips = &track_list[target_idx].clips;
+        let overlaps = existing_clips.iter().any(|c| {
+            u64::from(desired_bar) < c.end_bar_exclusive()
+                && u64::from(c.bar_start) < u64::from(desired_bar).saturating_add(1)
+        });
+        let bar_start = if overlaps {
+            existing_clips
+                .iter()
+                .map(|c| c.end_bar_exclusive())
+                .max()
+                .unwrap_or(1)
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            desired_bar
+        };
+
+        let clip_id = allocate_unique_midi_clip_id(
+            existing_clips,
+            &format!("clip_midi_{}", job.job_id.as_u64()),
+        )?;
+        let beat_ticks = u64::from(doc.time_signature.ticks_per_beat(doc.ppq));
+        let clip_ticks = doc.time_signature.ticks_per_bar(doc.ppq);
+        let note_dur = (beat_ticks / 2).max(1);
+        let pitches = [60_u8, 64, 67, 71];
+        let mut notes = Vec::new();
+        for (idx, &midi_num) in pitches.iter().enumerate() {
+            let start = (idx as u64).saturating_mul(beat_ticks);
+            if start >= clip_ticks {
+                break;
+            }
+            notes.push(CompiledMidiNote::new_authored(
+                NoteId::new((idx as u64) + 1),
+                Pitch::from_midi(midi_num)?,
+                Tick::new(start),
+                note_dur.min(clip_ticks - start).max(1),
+                100,
+            )?);
+        }
+
+        let clip = CompiledMidiClip::new(
+            clip_id,
+            clip_label.as_str(),
+            bar_start,
+            1,
+            None,
+            ScoreClipMode::Notes,
+            GridResolution::Sixteenth,
+            None,
+            doc.ppq,
+            HumanizeSpec::default(),
+            notes,
+        )?;
+        let mut next_clips = existing_clips.to_vec();
+        next_clips.push(Arc::new(clip));
+        next_clips.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+        validate_non_overlapping_clips(&track_list[target_idx].id, &next_clips)?;
+        let mut updated_track = (*track_list[target_idx]).clone();
+        updated_track.clips = Arc::from(next_clips);
+        updated_track.validate()?;
+        track_list[target_idx] = Arc::new(updated_track);
+        doc.tracks = Arc::from(track_list);
+        Ok(())
+    }
 }
 
 fn mock_rehumanize_note(
@@ -509,6 +812,11 @@ impl MockStudioBackend {
                 commands: Vec::new(),
                 live_midi_records: Vec::new(),
                 chat_requests: Vec::new(),
+                manual_job_stepping: false,
+                import_jobs: Vec::new(),
+                export_jobs: Vec::new(),
+                cancelled_jobs: Vec::new(),
+                pending_jobs: BTreeMap::new(),
                 subscribers: Vec::new(),
                 event_capacity: cap,
             })),
@@ -538,6 +846,83 @@ impl MockStudioBackend {
     #[must_use]
     pub fn recorded_chat_turns(&self) -> Vec<(TurnId, CrewChatRequest)> {
         lock_unpoisoned(&self.inner).chat_requests.clone()
+    }
+
+    pub fn set_manual_job_stepping(&self, enabled: bool) {
+        lock_unpoisoned(&self.inner).manual_job_stepping = enabled;
+    }
+
+    pub fn emit_job_progress(&self, progress: JobProgress) -> Result<(), ProtocolError> {
+        progress.validate()?;
+        let mut guard = lock_unpoisoned(&self.inner);
+        if progress.is_terminal() {
+            let _ = guard.pending_jobs.remove(&progress.job_id);
+        }
+        Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(progress));
+        Ok(())
+    }
+
+    pub fn complete_pending_job(&self, job_id: JobId) -> Result<(), ProtocolError> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let Some(pending) = guard.pending_jobs.remove(&job_id) else {
+            return Err(ProtocolError::NotFound {
+                kind: "JobId",
+                id: job_id.to_string(),
+            });
+        };
+        match pending {
+            PendingMockJob::Import(job) => {
+                let media_kind = job.media_kind()?;
+                let sr = self.telemetry.sample_rate();
+                guard.mutate_target_doc(|doc| apply_mock_import_to_doc(doc, &job, media_kind, sr))?;
+                guard.revision_id = guard.revision_id.next();
+                let updated = guard.build_snapshot();
+                Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(updated));
+                let done = JobProgress::new(
+                    job.job_id,
+                    JobKind::Import,
+                    JobStatus::Completed,
+                    JobStage::Completed,
+                    100,
+                    100,
+                    1.0,
+                    format!("Imported {}", file_stem_or_default(&job.source_path, "media")),
+                    Vec::new(),
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(done));
+            }
+            PendingMockJob::Export(job) => {
+                let paths = mock_export_output_paths(guard.active_doc(), &job);
+                let done = JobProgress::new(
+                    job.job_id,
+                    JobKind::Export,
+                    JobStatus::Completed,
+                    JobStage::Completed,
+                    100,
+                    100,
+                    1.0,
+                    format!("Exported {} artifact(s)", paths.len()),
+                    paths,
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(done));
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn recorded_import_jobs(&self) -> Vec<ImportJob> {
+        lock_unpoisoned(&self.inner).import_jobs.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_export_jobs(&self) -> Vec<ExportJob> {
+        lock_unpoisoned(&self.inner).export_jobs.clone()
+    }
+
+    #[must_use]
+    pub fn cancelled_job_ids(&self) -> Vec<JobId> {
+        lock_unpoisoned(&self.inner).cancelled_jobs.clone()
     }
 
     pub fn push_snapshot(&self, next: SessionViewSnapshot) {
@@ -1645,6 +2030,229 @@ impl StudioBackendHandle for MockStudioBackend {
                         Ok(())
                     })
                 })?;
+            }
+            ProjectCommand::ImportMedia(job) => {
+                job.validate()?;
+                let media_kind = job.media_kind()?;
+                validate_import_target_track(guard.active_doc(), job, media_kind)?;
+                let job_owned = job.clone();
+                guard.import_jobs.push(job_owned.clone());
+                guard.commands.push(cmd);
+                let label = file_stem_or_default(&job_owned.source_path, "media");
+                let active_stage = if media_kind.is_audio() {
+                    JobStage::Decoding
+                } else {
+                    JobStage::CompilingMidi
+                };
+
+                if guard.manual_job_stepping {
+                    guard
+                        .pending_jobs
+                        .insert(job_owned.job_id, PendingMockJob::Import(job_owned.clone()));
+                    let initial = JobProgress::new(
+                        job_owned.job_id,
+                        JobKind::Import,
+                        JobStatus::Running,
+                        active_stage,
+                        25,
+                        100,
+                        0.25,
+                        format!("Importing {label}"),
+                        Vec::new(),
+                    )?;
+                    Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(initial));
+                    return Ok(());
+                }
+
+                let mid = JobProgress::new(
+                    job_owned.job_id,
+                    JobKind::Import,
+                    JobStatus::Running,
+                    active_stage,
+                    50,
+                    100,
+                    0.5,
+                    format!("Importing {label}"),
+                    Vec::new(),
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(mid));
+
+                let sr = self.telemetry.sample_rate();
+                guard.mutate_target_doc(|doc| {
+                    apply_mock_import_to_doc(doc, &job_owned, media_kind, sr)
+                })?;
+                guard.revision_id = guard.revision_id.next();
+                let updated = guard.build_snapshot();
+                Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(updated));
+
+                let done = JobProgress::new(
+                    job_owned.job_id,
+                    JobKind::Import,
+                    JobStatus::Completed,
+                    JobStage::Completed,
+                    100,
+                    100,
+                    1.0,
+                    format!("Imported {label}"),
+                    Vec::new(),
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(done));
+                return Ok(());
+            }
+            ProjectCommand::UpsertAudioClip { track_id, clip } => {
+                clip.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    let mut track_list = doc.tracks.to_vec();
+                    let track_slot = track_list
+                        .iter_mut()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    if track_slot.kind != TrackKind::Audio {
+                        return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                            track_id: track_id.to_string(),
+                            kind: track_slot.kind,
+                        }));
+                    }
+                    let mut clips = track_slot.audio_clips.to_vec();
+                    if let Some(existing) = clips.iter_mut().find(|c| c.id == clip.id) {
+                        *existing = Arc::new(clip.clone());
+                    } else {
+                        clips.push(Arc::new(clip.clone()));
+                    }
+                    clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+                    let mut updated_track = (**track_slot).clone();
+                    updated_track.audio_clips = Arc::from(clips);
+                    updated_track.validate()?;
+                    *track_slot = Arc::new(updated_track);
+                    doc.tracks = Arc::from(track_list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::RemoveAudioClip { track_id, clip_id } => {
+                guard.mutate_target_doc(|doc| {
+                    let mut track_list = doc.tracks.to_vec();
+                    let track_slot = track_list
+                        .iter_mut()
+                        .find(|t| t.id == *track_id)
+                        .ok_or_else(|| ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        })?;
+                    if track_slot.kind != TrackKind::Audio {
+                        return Err(ProtocolError::Format(FormatError::NonAudioTrackClips {
+                            track_id: track_id.to_string(),
+                            kind: track_slot.kind,
+                        }));
+                    }
+                    let prev_len = track_slot.audio_clips.len();
+                    let filtered: Vec<Arc<AudioClipSnapshot>> = track_slot
+                        .audio_clips
+                        .iter()
+                        .filter(|c| c.id != *clip_id)
+                        .cloned()
+                        .collect();
+                    if filtered.len() == prev_len {
+                        return Err(ProtocolError::NotFound {
+                            kind: "ClipId",
+                            id: clip_id.to_string(),
+                        });
+                    }
+                    let mut updated_track = (**track_slot).clone();
+                    updated_track.audio_clips = Arc::from(filtered);
+                    *track_slot = Arc::new(updated_track);
+                    doc.tracks = Arc::from(track_list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::ExportMedia(job) => {
+                job.validate()?;
+                let job_owned = job.clone();
+                guard.export_jobs.push(job_owned.clone());
+                guard.commands.push(cmd);
+
+                if guard.manual_job_stepping {
+                    guard
+                        .pending_jobs
+                        .insert(job_owned.job_id, PendingMockJob::Export(job_owned.clone()));
+                    let initial = JobProgress::new(
+                        job_owned.job_id,
+                        JobKind::Export,
+                        JobStatus::Running,
+                        JobStage::RenderingAudio,
+                        25,
+                        100,
+                        0.25,
+                        "Rendering offline export",
+                        Vec::new(),
+                    )?;
+                    Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(initial));
+                    return Ok(());
+                }
+
+                let mid = JobProgress::new(
+                    job_owned.job_id,
+                    JobKind::Export,
+                    JobStatus::Running,
+                    JobStage::RenderingAudio,
+                    50,
+                    100,
+                    0.5,
+                    "Rendering offline export",
+                    Vec::new(),
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(mid));
+
+                let paths = mock_export_output_paths(guard.active_doc(), &job_owned);
+                let done = JobProgress::new(
+                    job_owned.job_id,
+                    JobKind::Export,
+                    JobStatus::Completed,
+                    JobStage::Completed,
+                    100,
+                    100,
+                    1.0,
+                    format!("Exported {} artifact(s)", paths.len()),
+                    paths,
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(done));
+                return Ok(());
+            }
+            ProjectCommand::CancelJob { job_id } => {
+                if job_id.as_u64() == 0 {
+                    return Err(ProtocolError::Format(FormatError::InvalidJobSpec(
+                        "cancel job_id must be >= 1",
+                    )));
+                }
+                let target_job_id = *job_id;
+                guard.cancelled_jobs.push(target_job_id);
+                guard.commands.push(cmd);
+                let kind = match guard.pending_jobs.remove(&target_job_id) {
+                    Some(PendingMockJob::Import(_)) => JobKind::Import,
+                    Some(PendingMockJob::Export(_)) => JobKind::Export,
+                    None => {
+                        if guard.import_jobs.iter().any(|j| j.job_id == target_job_id) {
+                            JobKind::Import
+                        } else {
+                            JobKind::Export
+                        }
+                    }
+                };
+                let cancelled = JobProgress::new(
+                    target_job_id,
+                    kind,
+                    JobStatus::Cancelled,
+                    JobStage::Cancelled,
+                    0,
+                    100,
+                    0.0,
+                    format!("Cancelled {target_job_id}"),
+                    Vec::new(),
+                )?;
+                Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(cancelled));
+                return Ok(());
             }
             ProjectCommand::BeginPreview { summary } => {
                 let label: Arc<str> = if summary.trim().is_empty() {
