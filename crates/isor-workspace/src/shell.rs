@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -33,7 +33,7 @@ use crate::actions::{
     TogglePlay, Undo, register_workspace_keybindings,
 };
 use crate::backend_bridge::{
-    BackendDispatchJob, DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend,
+    BackendDispatchError, BackendDispatchJob, DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend,
 };
 use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
 use crate::export_dialog::{ExportDialogState, render_export_dialog_overlay};
@@ -91,10 +91,31 @@ pub fn open_workspace_window<B: StudioBackendHandle>(
     })
 }
 
+/// RAII guard decrementing `in_flight_media_jobs` after a media command completes and any
+/// dispatch error notification has been sent.
+struct InFlightMediaGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InFlightMediaGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self { counter }
+    }
+}
+
+impl Drop for InFlightMediaGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Single-Window 4-Zone Linear GPUI Shell for `isor-studio`.
 pub struct IsorWorkspace {
     pub(crate) telemetry: Arc<dyn RealtimeTelemetryReader>,
     dispatch_tx: async_channel::Sender<BackendDispatchJob>,
+    cancel_tx: async_channel::Sender<ProjectCommand>,
+    media_tx: async_channel::Sender<ProjectCommand>,
+    in_flight_media_jobs: Arc<AtomicUsize>,
     pub(crate) snapshot: SessionViewSnapshot,
     tempo_map: Arc<TempoMap>,
     pub(crate) layout: WorkspaceLayoutConfig,
@@ -158,9 +179,17 @@ impl IsorWorkspace {
         let event_rx = backend.subscribe_events();
         let (dispatch_tx, dispatch_rx) =
             async_channel::bounded::<BackendDispatchJob>(DEFAULT_COMMAND_QUEUE_CAPACITY);
-        let (error_tx, error_rx) = async_channel::bounded::<String>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let (cancel_tx, cancel_rx) =
+            async_channel::bounded::<ProjectCommand>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let (media_tx, media_rx) =
+            async_channel::bounded::<ProjectCommand>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let (error_tx, error_rx) =
+            async_channel::bounded::<BackendDispatchError>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let in_flight_media_jobs = Arc::new(AtomicUsize::new(0));
 
+        // Lane 1: Ordered control-plane commands & crew chat turns on `cx.background_executor()`.
         let bg_backend = Arc::clone(&backend);
+        let control_error_tx = error_tx.clone();
         let dispatch_worker = cx.background_executor().spawn(async move {
             while let Ok(job) = dispatch_rx.recv().await {
                 let outcome = match job {
@@ -170,18 +199,62 @@ impl IsorWorkspace {
                     }
                 };
                 if let Err(err) = outcome {
-                    let _ = error_tx.try_send(err.to_string());
+                    let _ =
+                        control_error_tx.force_send(BackendDispatchError::general(err.to_string()));
                 }
             }
         });
 
+        // Lane 2: Out-of-band cancellation lane on `cx.background_executor()` so `[Cancel]`
+        // never queues behind long-running media import/export jobs.
+        let cancel_backend = Arc::clone(&backend);
+        let cancel_error_tx = error_tx.clone();
+        let cancel_worker = cx.background_executor().spawn(async move {
+            while let Ok(cmd) = cancel_rx.recv().await {
+                if let Err(err) = cancel_backend.send_command(cmd) {
+                    let _ =
+                        cancel_error_tx.force_send(BackendDispatchError::general(err.to_string()));
+                }
+            }
+        });
+
+        // Lane 3: Dedicated OS worker thread for synchronous audio/MIDI import & offline export
+        // so neither GPUI foreground nor cooperative `TestDispatcher` workers are blocked.
+        let media_backend = Arc::clone(&backend);
+        let media_error_tx = error_tx;
+        let media_in_flight = Arc::clone(&in_flight_media_jobs);
+        let mut initial_last_error = None;
+        if let Err(spawn_err) = std::thread::Builder::new()
+            .name("isor-workspace-media".to_owned())
+            .spawn(move || {
+                while let Ok(cmd) = media_rx.recv_blocking() {
+                    let _in_flight_guard = InFlightMediaGuard::new(Arc::clone(&media_in_flight));
+                    let export_job_id = match &cmd {
+                        ProjectCommand::ExportMedia(job) => Some(job.job_id),
+                        _ => None,
+                    };
+                    if let Err(err) = media_backend.send_command(cmd) {
+                        let dispatch_err = match export_job_id {
+                            Some(job_id) => {
+                                BackendDispatchError::export_failed(job_id, err.to_string())
+                            }
+                            None => BackendDispatchError::general(err.to_string()),
+                        };
+                        let _ = media_error_tx.force_send(dispatch_err);
+                    }
+                }
+            })
+        {
+            initial_last_error = Some(format!("media worker thread unavailable: {spawn_err}"));
+        }
+
         let dispatch_task = cx.spawn(async move |this, cx| {
-            let _bg = dispatch_worker;
-            while let Ok(err_msg) = error_rx.recv().await {
+            let _bg_control = dispatch_worker;
+            let _bg_cancel = cancel_worker;
+            while let Ok(dispatch_err) = error_rx.recv().await {
                 if this
                     .update(cx, |ws, cx| {
-                        ws.last_error = Some(err_msg);
-                        cx.notify();
+                        ws.handle_dispatch_error(dispatch_err, cx);
                     })
                     .is_err()
                 {
@@ -246,6 +319,9 @@ impl IsorWorkspace {
         Self {
             telemetry,
             dispatch_tx,
+            cancel_tx,
+            media_tx,
+            in_flight_media_jobs,
             snapshot: initial_snapshot,
             tempo_map,
             layout: WorkspaceLayoutConfig::default(),
@@ -265,7 +341,7 @@ impl IsorWorkspace {
             explicit_crew_target: None,
             chat_draft: String::new(),
             chat_log: Vec::new(),
-            last_error: None,
+            last_error: initial_last_error,
             workspace_focus,
             chat_input_focus,
             _focus_subscriptions: [on_chat_focus, on_chat_blur],
@@ -579,6 +655,20 @@ impl IsorWorkspace {
         self.last_import_progress.as_ref()
     }
 
+    /// Number of media import/export commands currently queued or executing on the dedicated
+    /// `"isor-workspace-media"` worker thread.
+    #[must_use]
+    pub fn in_flight_media_dispatches(&self) -> usize {
+        self.in_flight_media_jobs.load(Ordering::Acquire)
+    }
+
+    /// Whether at least one media import/export command is currently queued or executing on the
+    /// dedicated `"isor-workspace-media"` worker thread.
+    #[must_use]
+    pub fn has_in_flight_media_dispatch(&self) -> bool {
+        self.in_flight_media_dispatches() > 0
+    }
+
     /// Whether the modal offline `ExportDialog` overlay is currently open.
     #[must_use]
     pub const fn is_export_dialog_open(&self) -> bool {
@@ -672,8 +762,8 @@ impl IsorWorkspace {
         cx.notify();
     }
 
-    /// Dispatches [`ProjectCommand::ExportMedia`] on `cx.background_executor()` using the active
-    /// `ExportDialogState` settings, returning the allocated [`JobId`] on success.
+    /// Dispatches [`ProjectCommand::ExportMedia`] onto the dedicated media worker thread using
+    /// the active `ExportDialogState` settings, returning the allocated [`JobId`] if enqueued.
     pub fn start_export(&mut self, cx: &mut Context<Self>) -> Option<JobId> {
         if self.export_dialog.is_job_running() {
             return self.export_dialog.active_job_id;
@@ -681,10 +771,13 @@ impl IsorWorkspace {
         let job_id = self.allocate_job_id();
         match self.export_dialog.build_export_job(job_id) {
             Ok(job) => {
-                self.export_dialog.mark_job_started(job_id);
-                self.dispatch_project_command(ProjectCommand::ExportMedia(job), cx);
-                cx.notify();
-                Some(job_id)
+                if self.try_dispatch_project_command(ProjectCommand::ExportMedia(job), cx) {
+                    self.export_dialog.mark_job_started(job_id);
+                    cx.notify();
+                    Some(job_id)
+                } else {
+                    None
+                }
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -694,7 +787,8 @@ impl IsorWorkspace {
         }
     }
 
-    /// Dispatches [`ProjectCommand::CancelJob`] on `cx.background_executor()` for an in-flight export.
+    /// Dispatches [`ProjectCommand::CancelJob`] on the out-of-band cancellation lane for an
+    /// in-flight export.
     pub fn cancel_active_export(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.export_dialog.is_job_running() {
             return false;
@@ -702,9 +796,12 @@ impl IsorWorkspace {
         let Some(job_id) = self.export_dialog.active_job_id else {
             return false;
         };
-        self.dispatch_project_command(ProjectCommand::CancelJob { job_id }, cx);
-        cx.notify();
-        true
+        if self.try_dispatch_project_command(ProjectCommand::CancelJob { job_id }, cx) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     /// Lock-free atomic probe recording Zone 3 Tab 3 `MixerConsoleView` 120Hz meter paint passes.
@@ -742,12 +839,62 @@ impl IsorWorkspace {
         bbt
     }
 
-    /// Enqueues a [`ProjectCommand`] for non-blocking execution on `cx.background_executor()`.
-    pub fn dispatch_project_command(&mut self, cmd: ProjectCommand, cx: &mut Context<Self>) {
-        if let Err(err) = self.dispatch_tx.try_send(BackendDispatchJob::Command(cmd)) {
-            self.last_error = Some(format!("command queue unavailable: {err}"));
-            cx.notify();
+    /// Enqueues a [`ProjectCommand`] onto the appropriate non-blocking execution lane:
+    /// - [`ProjectCommand::ImportMedia`] / [`ProjectCommand::ExportMedia`] -> dedicated
+    ///   `"isor-workspace-media"` OS worker thread (`media_tx`)
+    /// - [`ProjectCommand::CancelJob`] -> out-of-band cancellation worker (`cancel_tx`)
+    /// - All other commands -> ordered control-plane worker (`dispatch_tx`)
+    ///
+    /// Returns `true` if enqueue succeeded, or `false` after recording `self.last_error`.
+    pub fn try_dispatch_project_command(
+        &mut self,
+        cmd: ProjectCommand,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            ProjectCommand::ImportMedia(_) | ProjectCommand::ExportMedia(_) => {
+                self.in_flight_media_jobs.fetch_add(1, Ordering::AcqRel);
+                if let Err(err) = self.media_tx.try_send(cmd) {
+                    self.in_flight_media_jobs.fetch_sub(1, Ordering::AcqRel);
+                    self.last_error = Some(format!("media command queue unavailable: {err}"));
+                    cx.notify();
+                    return false;
+                }
+                true
+            }
+            ProjectCommand::CancelJob { .. } => {
+                if let Err(err) = self.cancel_tx.try_send(cmd) {
+                    self.last_error = Some(format!("cancel command queue unavailable: {err}"));
+                    cx.notify();
+                    return false;
+                }
+                true
+            }
+            other => {
+                if let Err(err) = self
+                    .dispatch_tx
+                    .try_send(BackendDispatchJob::Command(other))
+                {
+                    self.last_error = Some(format!("command queue unavailable: {err}"));
+                    cx.notify();
+                    return false;
+                }
+                true
+            }
         }
+    }
+
+    /// Enqueues a [`ProjectCommand`] for non-blocking execution on its designated background lane.
+    pub fn dispatch_project_command(&mut self, cmd: ProjectCommand, cx: &mut Context<Self>) {
+        let _ = self.try_dispatch_project_command(cmd, cx);
+    }
+
+    fn handle_dispatch_error(&mut self, err: BackendDispatchError, cx: &mut Context<Self>) {
+        if let Some(job_id) = err.export_job_id {
+            let _ = self.export_dialog.mark_job_failed(job_id, &err.message);
+        }
+        self.last_error = Some(err.message);
+        cx.notify();
     }
 
     /// Submits a [`CrewChatRequest`] asynchronously via `cx.background_executor()`.
