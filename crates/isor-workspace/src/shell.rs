@@ -1,43 +1,46 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
+    AnyElement, App, Bounds, ClickEvent, CursorStyle, Entity, ExternalPaths, FocusHandle,
+    Focusable, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription,
+    Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
 };
-use isor_core::{ClipId, SamplePos, Scale, TempoMap, TrackId};
-use isor_mixer_ui::{
-    MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames,
-};
+use isor_core::{ClipId, SamplePos, Scale, TempoMap, Tick, TrackId};
+use isor_mixer_ui::{MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames};
 use isor_protocol::{
-    AbSlot, BackendEvent, CrewChatRequest, CrewRole, LiveMidiMessage, LiveMidiSource, LoopRange,
+    AbSlot, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange, ExportFormat, ImportJob,
+    ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage, LiveMidiSource, LoopRange,
     ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind,
     TrackSnapshot, async_channel,
 };
 use isor_timeline_ui::{
     ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, PlayheadPaintProbe, SongBlockRuler,
-    build_transport_tempo_map, format_dual_playhead_clock, toggle_or_init_loop_range,
+    TimelineDropEvent, WaveformPaintProbe, build_transport_tempo_map, filter_supported_media_paths,
+    format_dual_playhead_clock, toggle_or_init_loop_range,
 };
 use isor_ui_kit::{
     PeakMeter, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
 };
 
 use crate::actions::{
-    AcceptPreviewAction, BlurChat, FocusChat, KEY_CONTEXT_CHAT_INPUT,
-    KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_PENDING_PREVIEW, KEY_CONTEXT_WORKSPACE, Redo,
-    ReturnToStart, RevertPreviewAction, ToggleAbPreview, ToggleBottomDrawer,
-    ToggleComputerKeyboard, ToggleCrewDock, ToggleLoop, TogglePlay, Undo,
-    register_workspace_keybindings,
+    AcceptPreviewAction, BlurChat, CloseExportDialog, FocusChat, KEY_CONTEXT_CHAT_INPUT,
+    KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_EXPORT_DIALOG, KEY_CONTEXT_PENDING_PREVIEW,
+    KEY_CONTEXT_WORKSPACE, OpenExportDialog, Redo, ReturnToStart, RevertPreviewAction,
+    ToggleAbPreview, ToggleBottomDrawer, ToggleComputerKeyboard, ToggleCrewDock, ToggleLoop,
+    TogglePlay, Undo, register_workspace_keybindings,
 };
 use crate::backend_bridge::{
     BackendDispatchJob, DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend,
 };
 use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
+use crate::export_dialog::{ExportDialogState, render_export_dialog_overlay};
 use crate::state::{
-    ChatEntry, InspectorTab, TRACK_HEADER_WIDTH_PX, WorkspaceLayoutConfig,
-    compute_timeline_bar_span, crew_role_tag, format_playhead_clocks, parse_crew_chat_request,
+    ChatEntry, InspectorTab, MAX_PIXELS_PER_BAR, MIN_PIXELS_PER_BAR, TRACK_HEADER_WIDTH_PX,
+    WorkspaceLayoutConfig, compute_timeline_bar_span, crew_role_tag, format_playhead_clocks,
+    parse_crew_chat_request,
 };
 use crate::transport_bar::{
     DEFAULT_MIDI_WAKE_FRAMES, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
@@ -98,8 +101,12 @@ pub struct IsorWorkspace {
     pub(crate) computer_midi: ComputerMidiController,
     zone1_paint_state: Arc<Zone1TelemetryPaintState>,
     timeline_playhead_probe: Arc<PlayheadPaintProbe>,
+    waveform_paint_probe: Arc<WaveformPaintProbe>,
     mixer_meter_probe: Arc<MixerMeterPaintProbe>,
     mixer_wake_frames: Arc<AtomicU32>,
+    next_job_id: JobId,
+    pub(crate) export_dialog: ExportDialogState,
+    last_import_progress: Option<JobProgress>,
     render_count: usize,
     selected_track_id: Option<TrackId>,
     selected_clip_id: Option<ClipId>,
@@ -231,6 +238,11 @@ impl IsorWorkspace {
             cx.notify();
         });
 
+        let export_dialog = ExportDialogState::for_session_title(
+            &initial_snapshot.transport.title,
+            telemetry.sample_rate(),
+        );
+
         Self {
             telemetry,
             dispatch_tx,
@@ -240,8 +252,12 @@ impl IsorWorkspace {
             computer_midi: ComputerMidiController::new(),
             zone1_paint_state: Arc::new(Zone1TelemetryPaintState::new()),
             timeline_playhead_probe: Arc::new(PlayheadPaintProbe::new()),
+            waveform_paint_probe: Arc::new(WaveformPaintProbe::new()),
             mixer_meter_probe: Arc::new(MixerMeterPaintProbe::new()),
             mixer_wake_frames: Arc::new(AtomicU32::new(0)),
+            next_job_id: JobId::FIRST,
+            export_dialog,
+            last_import_progress: None,
             render_count: 0,
             selected_track_id,
             selected_clip_id,
@@ -479,6 +495,218 @@ impl IsorWorkspace {
         &self.timeline_playhead_probe
     }
 
+    /// Lock-free atomic probe recording Zone 2 `WaveformMipmapElement` paint passes.
+    #[must_use]
+    pub fn waveform_paint_probe(&self) -> &Arc<WaveformPaintProbe> {
+        &self.waveform_paint_probe
+    }
+
+    /// Current horizontal timeline zoom scale (`pixels_per_bar`).
+    #[must_use]
+    pub const fn pixels_per_bar(&self) -> f32 {
+        self.layout.pixels_per_bar
+    }
+
+    /// Updates horizontal timeline zoom scale (`MIN_PIXELS_PER_BAR..=MAX_PIXELS_PER_BAR`).
+    pub fn set_pixels_per_bar(&mut self, pixels_per_bar: f32, cx: &mut Context<Self>) {
+        if !pixels_per_bar.is_finite() {
+            return;
+        }
+        let clamped = pixels_per_bar.clamp(MIN_PIXELS_PER_BAR, MAX_PIXELS_PER_BAR);
+        if (self.layout.pixels_per_bar - clamped).abs() > f32::EPSILON {
+            self.layout.pixels_per_bar = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Allocates the next monotonic [`JobId`] for asynchronous media import/export jobs.
+    fn allocate_job_id(&mut self) -> JobId {
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.next();
+        id
+    }
+
+    /// Imports supported audio (`.wav`, `.flac`, `.mp3`) and MIDI (`.mid`, `.midi`) files onto the
+    /// timeline by dispatching [`ProjectCommand::ImportMedia`] strictly on `cx.background_executor()`.
+    pub fn import_media_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_track_id: Option<TrackId>,
+        place_at_tick: Tick,
+        cx: &mut Context<Self>,
+    ) {
+        let supported = filter_supported_media_paths(&paths);
+        if supported.is_empty() {
+            return;
+        }
+
+        let target_kind = target_track_id.as_ref().and_then(|tid| {
+            self.snapshot
+                .tracks
+                .iter()
+                .find(|t| &t.id == tid)
+                .map(|t| t.kind)
+        });
+
+        for path in supported {
+            let Ok(kind) = ImportMediaKind::detect_from_path(&path) else {
+                continue;
+            };
+            let resolved_target = match (&target_track_id, target_kind) {
+                (Some(tid), Some(TrackKind::Audio)) if kind.is_audio() => Some(tid.clone()),
+                (Some(tid), Some(TrackKind::Midi)) if kind.is_midi() => Some(tid.clone()),
+                (Some(_), Some(_)) => None,
+                (Some(tid), None) => Some(tid.clone()),
+                (None, _) => None,
+            };
+
+            let job_id = self.allocate_job_id();
+            match ImportJob::new(job_id, path, resolved_target, place_at_tick) {
+                Ok(job) => {
+                    self.dispatch_project_command(ProjectCommand::ImportMedia(job), cx);
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Latest [`JobProgress`] emitted for a background media import job.
+    #[must_use]
+    pub fn last_import_progress(&self) -> Option<&JobProgress> {
+        self.last_import_progress.as_ref()
+    }
+
+    /// Whether the modal offline `ExportDialog` overlay is currently open.
+    #[must_use]
+    pub const fn is_export_dialog_open(&self) -> bool {
+        self.export_dialog.is_open
+    }
+
+    /// Opens the modal offline `ExportDialog` overlay (`Cmd+Shift+E` / Zone 1 `[Export]`).
+    pub fn open_export_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.export_dialog.is_open {
+            self.export_dialog.is_open = true;
+            cx.notify();
+        }
+    }
+
+    /// Closes the modal offline `ExportDialog` overlay (`Escape`).
+    pub fn close_export_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.export_dialog.is_open {
+            self.export_dialog.is_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Toggles visibility of the modal offline `ExportDialog` overlay.
+    pub fn toggle_export_dialog(&mut self, cx: &mut Context<Self>) {
+        self.export_dialog.is_open = !self.export_dialog.is_open;
+        cx.notify();
+    }
+
+    /// Returns the immutable [`ExportDialogState`] backing the modal Export overlay.
+    #[must_use]
+    pub const fn export_dialog_state(&self) -> &ExportDialogState {
+        &self.export_dialog
+    }
+
+    /// Selects the target [`ExportFormat`] in the Export dialog.
+    pub fn set_export_format(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        let title = self.snapshot.transport.title.to_string();
+        self.export_dialog.set_format(format, &title);
+        cx.notify();
+    }
+
+    /// Selects the target sample rate in Hz for audio export formats.
+    pub fn set_export_sample_rate(&mut self, sample_rate: u32, cx: &mut Context<Self>) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        self.export_dialog.set_sample_rate(sample_rate);
+        cx.notify();
+    }
+
+    /// Sets an explicit destination path for offline export output.
+    pub fn set_export_output_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        self.export_dialog.set_output_path(path);
+        cx.notify();
+    }
+
+    /// Sets an optional bar range (`None` = full arrangement) for offline export.
+    pub fn set_export_bar_range(
+        &mut self,
+        bar_range: Option<ExportBarRange>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        self.export_dialog.bar_range = bar_range;
+        cx.notify();
+    }
+
+    /// Toggles `include_master_bus` when exporting Multitrack Stems WAV.
+    pub fn toggle_export_include_master_bus(&mut self, cx: &mut Context<Self>) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        self.export_dialog.toggle_include_master_bus();
+        cx.notify();
+    }
+
+    /// Toggles WAV bit depth (`24-bit PCM` / `32-bit Float`) for Multitrack Stems WAV.
+    pub fn toggle_export_stems_bit_depth(&mut self, cx: &mut Context<Self>) {
+        if self.export_dialog.is_job_running() {
+            return;
+        }
+        self.export_dialog.toggle_stems_bit_depth();
+        cx.notify();
+    }
+
+    /// Dispatches [`ProjectCommand::ExportMedia`] on `cx.background_executor()` using the active
+    /// `ExportDialogState` settings, returning the allocated [`JobId`] on success.
+    pub fn start_export(&mut self, cx: &mut Context<Self>) -> Option<JobId> {
+        if self.export_dialog.is_job_running() {
+            return self.export_dialog.active_job_id;
+        }
+        let job_id = self.allocate_job_id();
+        match self.export_dialog.build_export_job(job_id) {
+            Ok(job) => {
+                self.export_dialog.mark_job_started(job_id);
+                self.dispatch_project_command(ProjectCommand::ExportMedia(job), cx);
+                cx.notify();
+                Some(job_id)
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    /// Dispatches [`ProjectCommand::CancelJob`] on `cx.background_executor()` for an in-flight export.
+    pub fn cancel_active_export(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.export_dialog.is_job_running() {
+            return false;
+        }
+        let Some(job_id) = self.export_dialog.active_job_id else {
+            return false;
+        };
+        self.dispatch_project_command(ProjectCommand::CancelJob { job_id }, cx);
+        cx.notify();
+        true
+    }
+
     /// Lock-free atomic probe recording Zone 3 Tab 3 `MixerConsoleView` 120Hz meter paint passes.
     #[must_use]
     pub fn mixer_meter_probe(&self) -> &Arc<MixerMeterPaintProbe> {
@@ -564,11 +792,18 @@ impl IsorWorkspace {
                 let desired_clip = self.selected_clip_id.clone();
                 self.piano_roll.update(cx, |st, _| {
                     if desired_clip.is_some() {
-                        st.select_clip(desired_clip);
+                        st.select_clip(desired_clip.clone());
                     }
                     st.sync_with_track(active_track);
                 });
-                self.selected_clip_id = self.piano_roll.read(cx).selected_clip_id().cloned();
+                self.selected_clip_id = match active_track {
+                    Some(trk) if trk.kind == TrackKind::Audio => desired_clip
+                        .filter(|cid| trk.audio_clips.iter().any(|c| &c.id == cid))
+                        .or_else(|| trk.audio_clips.first().map(|c| c.id.clone())),
+                    _ => self.piano_roll.read(cx).selected_clip_id().cloned(),
+                };
+                self.export_dialog
+                    .sync_default_path_if_unmodified(&next.transport.title);
                 if (next.transport.bpm - self.snapshot.transport.bpm).abs() > f64::EPSILON
                     || next.transport.time_signature != self.snapshot.transport.time_signature
                     || next.transport.ppq != self.snapshot.transport.ppq
@@ -582,6 +817,14 @@ impl IsorWorkspace {
                 }
                 self.snapshot = next;
             }
+            BackendEvent::JobProgressUpdated(progress) => match progress.kind {
+                JobKind::Export => {
+                    self.export_dialog.apply_job_progress(progress);
+                }
+                JobKind::Import => {
+                    self.last_import_progress = Some(progress);
+                }
+            },
             BackendEvent::TurnStarted { turn_id, role } => {
                 self.chat_log.push(ChatEntry::CrewTurn {
                     turn_id,
@@ -742,13 +985,23 @@ impl IsorWorkspace {
         self.toggle_computer_keyboard_command(window, cx);
     }
 
-    pub(crate) fn on_undo_action(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_undo_action(
+        &mut self,
+        _: &Undo,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.snapshot.can_undo && !self.snapshot.has_pending_preview {
             self.dispatch_project_command(ProjectCommand::Undo, cx);
         }
     }
 
-    pub(crate) fn on_redo_action(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_redo_action(
+        &mut self,
+        _: &Redo,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.snapshot.can_redo && !self.snapshot.has_pending_preview {
             self.dispatch_project_command(ProjectCommand::Redo, cx);
         }
@@ -821,6 +1074,27 @@ impl IsorWorkspace {
         if self.snapshot.has_pending_preview {
             self.dispatch_project_command(ProjectCommand::RevertPreview, cx);
         }
+    }
+
+    fn on_open_export_dialog_action(
+        &mut self,
+        _: &OpenExportDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+        self.toggle_export_dialog(cx);
+    }
+
+    fn on_close_export_dialog_action(
+        &mut self,
+        _: &CloseExportDialog,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_export_dialog(cx);
     }
 
     fn on_chat_key_down(
@@ -902,7 +1176,10 @@ impl IsorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(msg) = self.computer_midi.handle_key_up(event.keystroke.key.as_str()) {
+        if let Some(msg) = self
+            .computer_midi
+            .handle_key_up(event.keystroke.key.as_str())
+        {
             self.dispatch_live_midi(msg, cx);
             self.zone1_paint_state.schedule_next_frame_wake(window);
         }
@@ -979,6 +1256,12 @@ impl IsorWorkspace {
                     }
                 }),
             )
+            .on_drop(cx.listener(|ws, external: &ExternalPaths, _, cx| {
+                let supported = filter_supported_media_paths(external.paths());
+                if !supported.is_empty() {
+                    ws.import_media_paths(supported, None, Tick::ZERO, cx);
+                }
+            }))
             .child(ruler)
             .child(chord_strip)
             .child(
@@ -1040,16 +1323,34 @@ impl IsorWorkspace {
             None
         })
         .telemetry(Arc::clone(&self.telemetry))
-        .on_select_clip(cx.listener(|ws, (tid, cid): &(TrackId, ClipId), window, cx| {
-            if ws.select_clip_with_flush(tid.clone(), cid.clone(), true, cx) {
-                ws.zone1_paint_state.schedule_next_frame_wake(window);
-            }
-        }))
+        .on_select_clip(
+            cx.listener(|ws, (tid, cid): &(TrackId, ClipId), window, cx| {
+                let is_midi = ws
+                    .snapshot
+                    .tracks
+                    .iter()
+                    .any(|t| &t.id == tid && t.kind == TrackKind::Midi);
+                if ws.select_clip_with_flush(tid.clone(), cid.clone(), is_midi, cx) {
+                    ws.zone1_paint_state.schedule_next_frame_wake(window);
+                }
+            }),
+        )
         .on_select_track(cx.listener(|ws, tid: &TrackId, window, cx| {
             if ws.select_track_with_flush(Some(tid.clone()), cx) {
                 ws.zone1_paint_state.schedule_next_frame_wake(window);
             }
+        }))
+        .on_drop_media(cx.listener(|ws, evt: &TimelineDropEvent, _, cx| {
+            ws.import_media_paths(
+                evt.paths.clone(),
+                evt.target_track_id.clone(),
+                evt.place_at_tick,
+                cx,
+            );
         }));
+        if track.kind == TrackKind::Audio {
+            clip_lane = clip_lane.waveform_probe(Arc::clone(&self.waveform_paint_probe));
+        }
         if idx == 0 {
             clip_lane = clip_lane.playhead_probe(Arc::clone(&self.timeline_playhead_probe));
         }
@@ -1686,6 +1987,10 @@ impl Render for IsorWorkspace {
             root_context.push(' ');
             root_context.push_str(KEY_CONTEXT_COMPUTER_KEYBOARD);
         }
+        if self.export_dialog.is_open {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_EXPORT_DIALOG);
+        }
 
         let top_bar = self.render_zone1_top_bar(&theme, cx);
         let timeline = self.render_zone2_timeline(&theme, cx);
@@ -1724,8 +2029,9 @@ impl Render for IsorWorkspace {
             body_row = body_row.child(dock);
         }
 
-        div()
+        let mut root = div()
             .id("isor-workspace-root")
+            .relative()
             .size_full()
             .bg(theme.surface_canvas)
             .text_color(theme.text_primary)
@@ -1744,12 +2050,20 @@ impl Render for IsorWorkspace {
             .on_action(cx.listener(Self::on_toggle_ab_action))
             .on_action(cx.listener(Self::on_accept_preview_action))
             .on_action(cx.listener(Self::on_revert_preview_action))
+            .on_action(cx.listener(Self::on_open_export_dialog_action))
+            .on_action(cx.listener(Self::on_close_export_dialog_action))
             .on_key_down(cx.listener(Self::on_workspace_key_down))
             .on_key_up(cx.listener(Self::on_workspace_key_up))
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(top_bar)
-            .child(body_row)
+            .child(body_row);
+
+        if self.export_dialog.is_open {
+            root = root.child(render_export_dialog_overlay(self, &theme, cx));
+        }
+
+        root
     }
 }

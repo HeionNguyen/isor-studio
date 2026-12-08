@@ -12,17 +12,14 @@ use isor_core::{
     DEFAULT_BPM, DEFAULT_SAMPLE_RATE, MAX_BPM, MIN_BPM, PitchClass, ScaleMode, TempoMap,
     TimeSignature,
 };
-use isor_protocol::{
-    AbSlot, MasterTelemetryMeterView, ProjectCommand, RealtimeTelemetryReader,
-};
-use isor_timeline_ui::{
-    format_dual_playhead_clock, project_playhead, sanitize_sample_rate,
-};
+use isor_protocol::{AbSlot, MasterTelemetryMeterView, ProjectCommand, RealtimeTelemetryReader};
+use isor_timeline_ui::{format_dual_playhead_clock, project_playhead, sanitize_sample_rate};
 use isor_ui_kit::{
     MeterOrientation, PeakMeter, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme,
 };
 
 use crate::actions::{Redo, ToggleCrewDock, Undo};
+use crate::export_dialog::TOP_EXPORT_BTN_SELECTOR;
 use crate::shell::IsorWorkspace;
 use crate::state::{TOP_BAR_HEIGHT_PX, scale_mode_label};
 
@@ -366,19 +363,45 @@ impl<const N: usize> core::fmt::Write for AsciiStackBuf<N> {
 /// Compact 5x7 studio LCD bitmap glyph table for zero-allocation quad text painting.
 const fn lcd_glyph_5x7(ch: u8) -> [u8; 7] {
     match ch {
-        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        b'7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        b'.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
-        b':' => [0b00000, 0b00110, 0b00110, 0b00000, 0b00110, 0b00110, 0b00000],
-        b'%' => [0b11001, 0b11010, 0b00100, 0b01000, 0b10110, 0b00110, 0b00000],
+        b'0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        b'1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        b'2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        b'3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        b'4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        b'5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        b'6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        b'7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        b'8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        b'9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        b'.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110,
+        ],
+        b':' => [
+            0b00000, 0b00110, 0b00110, 0b00000, 0b00110, 0b00110, 0b00000,
+        ],
+        b'%' => [
+            0b11001, 0b11010, 0b00100, 0b01000, 0b10110, 0b00110, 0b00000,
+        ],
         _ => [0; 7],
     }
 }
@@ -919,11 +942,8 @@ pub(crate) fn render_zone1_transport_bar(
         Arc::clone(&paint_state),
     );
     let midi_led = MidiInLedElement::new(Arc::clone(&ws.telemetry), Arc::clone(&paint_state));
-    let rt_cpu = RtCpuReadoutElement::new(
-        Arc::clone(&ws.telemetry),
-        transport.is_playing,
-        paint_state,
-    );
+    let rt_cpu =
+        RtCpuReadoutElement::new(Arc::clone(&ws.telemetry), transport.is_playing, paint_state);
     let master_meter = PeakMeter::from_telemetry(
         "zone1-master-meter-bar",
         Arc::new(MasterTelemetryMeterView(Arc::clone(&ws.telemetry))),
@@ -1167,6 +1187,16 @@ pub(crate) fn render_zone1_transport_bar(
                         .debug_selector("top-ab-indicator")
                         .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
                             ws.dispatch_project_command(ProjectCommand::ToggleAbSlot, cx);
+                        })),
+                )
+                .child(
+                    StudioButton::new(TOP_EXPORT_BTN_SELECTOR, "Export")
+                        .size(StudioButtonSize::Compact)
+                        .variant(StudioButtonVariant::Primary)
+                        .active(ws.is_export_dialog_open())
+                        .debug_selector(TOP_EXPORT_BTN_SELECTOR)
+                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                            ws.toggle_export_dialog(cx);
                         })),
                 )
                 .child(
