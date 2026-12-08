@@ -67,6 +67,10 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/refs/rubato-5.1.0.md`](docs/refs/rubato-5.1.0.md) — Verified `rubato = "5.1.0"` offline high-quality resampling (`Fft`, `Async`, `audioadapter`, delay/tail handling).
 - [`docs/refs/midly-0.5.3.md`](docs/refs/midly-0.5.3.md) — Verified `midly = "0.5.3"` SMF Format 0/1 parsing & Format 1 writing.
 - [`docs/refs/flacenc-0.5.1.md`](docs/refs/flacenc-0.5.1.md) — Verified `flacenc = "0.5.1"` pure-Rust 24-bit stereo FLAC encoding & roundtrip contracts.
+- [`docs/refs/rmcp-3.12.1.md`](docs/refs/rmcp-3.12.1.md) — Verified `rmcp = "3.12.1"` embedded server & client over `tokio::net::UnixStream`, dynamic `ServerHandler` tool dispatch, structured results/errors, and shutdown.
+- [`docs/refs/schemars-1.2.3.md`](docs/refs/schemars-1.2.3.md) — Verified `schemars = "1.2.3"` Draft 2020-12 JSON Schema generation into `rmcp::model::Tool::input_schema` (`Arc<JsonObject>`).
+- [`docs/refs/serde_json-1.0.154.md`](docs/refs/serde_json-1.0.154.md) — Verified `serde_json = "1.0.154"` `Value`/`Map` (`JsonObject`) helpers and MCP tool argument/result encoding.
+- [`docs/refs/clap-4.6.10.md`](docs/refs/clap-4.6.10.md) — Verified `clap = "4.6.10"` (`derive`, `env`) global flag & `ValueEnum` patterns for `ISOR_SESSION_SOCKET` and `ISOR_CREW_ROLE`.
 - [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary, Hard Real-Time Audio & synchronization invariant checks.
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
