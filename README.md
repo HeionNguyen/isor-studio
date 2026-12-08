@@ -43,7 +43,10 @@ Thay vì tạo ra một file âm thanh trộn sẵn kiểu "hộp đen" khó ch�
 
 ## 4. Tiến độ Triển khai & Chạy Thử (macOS)
 
-- **Đã hoàn thành (`Slice 00` – `Slice 04`):** Khung 14 crates chuẩn DAG (`isor-core`, `isor-protocol`), lưu trữ thư mục `<name>.isor/` kèm `Undo/Redo` & nhánh `Preview A/B` (`isor-session`), trình biên dịch `IsorScore v1` + Piano Roll (`isor-score`, `isor-timeline-ui`), đồ thị `CoreAudio`/`CoreMIDI` không cấp phát heap (`assert_no_alloc`) kèm trọn bộ **Built-in Core Rack** 4 nhạc cụ (`IsorDrum`, `IsorKeys`, `IsorPoly`, `IsorLoop`), 5 FX (`ParametricEq4`, `SidechainComp`, `TapeSaturator`, `ChorusDelay`, `LushReverb`), định tuyến Sidechain không chu trình, **8-Knob Smart Macro Rack**, **120Hz Mixer Console** (`isor-engine`, `isor-mixer-ui`, `isor-workspace`) và ứng dụng desktop `isor-app`.
+- **Đã hoàn thành (`Slice 00` – `Slice 05`, hoàn tất giai đoạn M1 — Core DAW Skeleton & Built-in Sound):**
+  - Khung 14 crates chuẩn DAG (`isor-core`, `isor-protocol`), lưu trữ thư mục `<name>.isor/` kèm `Undo/Redo` & nhánh `Preview A/B` (`isor-session`), trình biên dịch `IsorScore v1` + Piano Roll (`isor-score`, `isor-timeline-ui`).
+  - Đồ thị `CoreAudio`/`CoreMIDI` không cấp phát heap (`assert_no_alloc`) kèm trọn bộ **Built-in Core Rack** 4 nhạc cụ (`IsorDrum`, `IsorKeys`, `IsorPoly`, `IsorLoop`), 5 FX (`ParametricEq4`, `SidechainComp`, `TapeSaturator`, `ChorusDelay`, `LushReverb`), định tuyến Sidechain không chu trình, **8-Knob Smart Macro Rack**, và **120Hz Mixer Console** (`isor-engine`, `isor-mixer-ui`, `isor-workspace`).
+  - **Nhập/Xuất Media & Sóng âm GPU (`Slice 05`):** Nhập file `.wav`/`.flac`/`.mp3` (`symphonia`) kèm lấy mẫu lại chất lượng cao (`rubato`), lưu trữ `assets/` định địa chỉ nội dung `SHA-256`, tháp sóng âm 4 mức `WaveformMipmap` vẽ GPU theo độ thu phóng trên Timeline (`isor-timeline-ui`), phát lại Audio Clip 0-alloc trên luồng RT (`isor-engine`), chuyển đổi hai chiều MIDI SMF Format 0/1 <-> `IsorScore` (`midly`), và hộp thoại **Export** (`Cmd+Shift+E`) hỗ trợ xuất **Master WAV (24/32-bit)**, **FLAC 24-bit** (`flacenc`), **Multitrack Stems WAV** khớp pha `< 1e-6`, **Standard MIDI Format 1** với thanh tiến trình trực tiếp và hủy tác vụ không chặn (`isor-session`, `isor-workspace`, `isor-app`).
 
 ### Chạy ứng dụng bản địa macOS
 
