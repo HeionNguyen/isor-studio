@@ -4,17 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
-use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
+use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES, sanitize_sample};
 use crate::host::{
     DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_GARBAGE_QUEUE_CAPACITY, DEFAULT_GRAPH_QUEUE_CAPACITY,
 };
 use crate::midi_host::DEFAULT_MIDI_QUEUE_CAPACITY;
 use crate::rt::processor::{RtCommand, RtProcessor};
+use isor_core::{CoreError, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TrackId};
 use isor_protocol::{
-    AbSlot, AtomicTelemetryBank, LiveMidiSource, RealtimeTelemetryReader, RtMidiEvent,
-    SessionViewSnapshot,
+    AbSlot, AtomicTelemetryBank, LiveMidiSource, OfflineRenderBuffer, ProtocolError,
+    RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot,
 };
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+/// Canonical sub-block frame chunk size shared by offline master and stem bounces for deterministic parity.
+pub const OFFLINE_RENDER_CHUNK_FRAMES: usize = 1024;
 
 /// Deterministic offline renderer wrapping [`RtProcessor`] and lock-free SPSC queues.
 ///
@@ -193,6 +197,166 @@ impl OfflineBounce {
         bounce.process_interleaved(&mut output, 2);
         let _ = bounce.drain_retired_graphs();
         Ok(output)
+    }
+
+    /// Renders a synchronized offline stereo master bounce over `[start_sample, start_sample + frame_count)`.
+    ///
+    /// Returning `false` from `on_progress(completed_frames, total_frames)` aborts with [`EngineError::Cancelled`].
+    pub fn render_master_planar(
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<OfflineRenderBuffer, EngineError> {
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(EngineError::Core(CoreError::InvalidSampleRate(sample_rate)));
+        }
+        let total_frames = usize::try_from(frame_count).map_err(|_| {
+            EngineError::Protocol(ProtocolError::InvalidCommand(
+                "offline render frame_count exceeds platform limits".to_owned(),
+            ))
+        })?;
+
+        let mut graph = GraphCompiler::compile(snapshot, sample_rate)?;
+        if !on_progress(0, frame_count) {
+            return Err(EngineError::Cancelled);
+        }
+
+        let mut left = Vec::with_capacity(total_frames);
+        let mut right = Vec::with_capacity(total_frames);
+
+        let mut rendered = 0usize;
+        while rendered < total_frames {
+            let chunk = (total_frames - rendered).min(OFFLINE_RENDER_CHUNK_FRAMES);
+            let block_start = start_sample.saturating_add(rendered as u64);
+            graph.render_subblock(block_start, chunk, true);
+            left.extend_from_slice(&graph.arena.mix_left[..chunk]);
+            right.extend_from_slice(&graph.arena.mix_right[..chunk]);
+            rendered += chunk;
+            if !on_progress(rendered as u64, frame_count) {
+                return Err(EngineError::Cancelled);
+            }
+        }
+
+        Ok(OfflineRenderBuffer {
+            sample_rate,
+            left,
+            right,
+        })
+    }
+
+    /// Renders synchronized per-track stereo stems in one single [`CompiledGraph`] pass so cross-track
+    /// sidechain routing, synth phases, and master bus gain/limiting match [`Self::render_master_planar`]
+    /// sample-for-sample.
+    pub fn render_stems_planar(
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        include_master_bus: bool,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<Vec<(TrackId, OfflineRenderBuffer)>, EngineError> {
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(EngineError::Core(CoreError::InvalidSampleRate(sample_rate)));
+        }
+        let total_frames = usize::try_from(frame_count).map_err(|_| {
+            EngineError::Protocol(ProtocolError::InvalidCommand(
+                "offline stem render frame_count exceeds platform limits".to_owned(),
+            ))
+        })?;
+
+        let mut graph = GraphCompiler::compile(snapshot, sample_rate)?;
+        if !on_progress(0, frame_count) {
+            return Err(EngineError::Cancelled);
+        }
+
+        let mut stems: Vec<(TrackId, OfflineRenderBuffer)> = graph
+            .tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.track_id.clone(),
+                    OfflineRenderBuffer {
+                        sample_rate,
+                        left: Vec::with_capacity(total_frames),
+                        right: Vec::with_capacity(total_frames),
+                    },
+                )
+            })
+            .collect();
+
+        let master_gain = graph.master_gain_linear;
+        let ceiling = graph.master_limiter_ceiling_linear.max(0.0);
+
+        let mut rendered = 0usize;
+        while rendered < total_frames {
+            let chunk = (total_frames - rendered).min(OFFLINE_RENDER_CHUNK_FRAMES);
+            let block_start = start_sample.saturating_add(rendered as u64);
+            graph.render_subblock(block_start, chunk, true);
+
+            if include_master_bus {
+                for i in 0..chunk {
+                    let mut sum_l = 0.0_f32;
+                    let mut sum_r = 0.0_f32;
+                    for &track_idx in graph.execution_order.iter() {
+                        if let Some(track) = graph.tracks.get(track_idx)
+                            && track.audible
+                            && let Some((tl, tr)) = graph.track_buffer(track_idx, chunk)
+                        {
+                            sum_l += tl[i];
+                            sum_r += tr[i];
+                        }
+                    }
+
+                    let pre_l = sanitize_sample(sum_l * master_gain);
+                    let pre_r = sanitize_sample(sum_r * master_gain);
+                    let abs_l = pre_l.abs();
+                    let abs_r = pre_r.abs();
+                    let scale_l = if abs_l > ceiling && abs_l > 0.0 {
+                        master_gain * (ceiling / abs_l)
+                    } else {
+                        master_gain
+                    };
+                    let scale_r = if abs_r > ceiling && abs_r > 0.0 {
+                        master_gain * (ceiling / abs_r)
+                    } else {
+                        master_gain
+                    };
+
+                    for (track_idx, (_, buf)) in stems.iter_mut().enumerate() {
+                        if graph.tracks[track_idx].audible
+                            && let Some((tl, tr)) = graph.track_buffer(track_idx, chunk)
+                        {
+                            buf.left.push(sanitize_sample(tl[i] * scale_l));
+                            buf.right.push(sanitize_sample(tr[i] * scale_r));
+                        } else {
+                            buf.left.push(0.0);
+                            buf.right.push(0.0);
+                        }
+                    }
+                }
+            } else {
+                for (track_idx, (_, buf)) in stems.iter_mut().enumerate() {
+                    if graph.tracks[track_idx].audible
+                        && let Some((tl, tr)) = graph.track_buffer(track_idx, chunk)
+                    {
+                        buf.left.extend_from_slice(tl);
+                        buf.right.extend_from_slice(tr);
+                    } else {
+                        buf.left.resize(buf.left.len() + chunk, 0.0);
+                        buf.right.resize(buf.right.len() + chunk, 0.0);
+                    }
+                }
+            }
+
+            rendered += chunk;
+            if !on_progress(rendered as u64, frame_count) {
+                return Err(EngineError::Cancelled);
+            }
+        }
+
+        Ok(stems)
     }
 }
 

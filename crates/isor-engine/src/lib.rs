@@ -13,7 +13,7 @@ pub mod host;
 pub mod midi_host;
 pub mod rt;
 
-pub use bounce::OfflineBounce;
+pub use bounce::{OFFLINE_RENDER_CHUNK_FRAMES, OfflineBounce};
 pub use compiler::{GraphCompiler, constant_power_pan, db_to_linear_ceiling, db_to_linear_gain};
 pub use dsp_tables::{
     ChorusDelayBuffers, DRUM_PAD_COUNT, DrumPadSample, FDN_BRANCH_COUNT, LoopAudioBuffer,
@@ -25,8 +25,8 @@ pub use engine::{AudioEngine, DEFAULT_BUFFER_FRAMES, EngineConfig};
 pub use error::EngineError;
 pub use gc::GarbageCollector;
 pub use graph::{
-    AudioBlockArena, CompiledGraph, CompiledNoteSpan, CompiledTrack, GraphUpdate,
-    MAX_BLOCK_FRAMES, ScheduledMidiEvent, ScheduledNoteKind, compute_stereo_peak_rms,
+    AudioBlockArena, CompiledAudioClip, CompiledGraph, CompiledNoteSpan, CompiledTrack,
+    GraphUpdate, MAX_BLOCK_FRAMES, ScheduledMidiEvent, ScheduledNoteKind, compute_stereo_peak_rms,
 };
 pub use host::{AudioHost, AudioHostMode};
 pub use midi_host::{DEFAULT_MIDI_QUEUE_CAPACITY, MAX_HARDWARE_MIDI_PORTS, MidiHost};

@@ -30,6 +30,9 @@ pub enum EngineError {
 
     #[error("MIDI host error: {0}")]
     MidiHost(String),
+
+    #[error("offline render cancelled")]
+    Cancelled,
 }
 
 impl From<EngineError> for ProtocolError {
@@ -38,6 +41,7 @@ impl From<EngineError> for ProtocolError {
             EngineError::Core(core_err) => Self::Core(core_err),
             EngineError::Format(fmt_err) => Self::Format(fmt_err),
             EngineError::Protocol(proto_err) => proto_err,
+            EngineError::Cancelled => Self::InvalidCommand("offline render cancelled".to_owned()),
             other => Self::BackendUnavailable(other.to_string()),
         }
     }
