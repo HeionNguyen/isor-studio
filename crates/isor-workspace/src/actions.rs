@@ -29,6 +29,10 @@ actions!(
         AcceptPreviewAction,
         /// Reverts pending AI preview branch (`Escape` when not typing in chat).
         RevertPreviewAction,
+        /// Opens or toggles the offline Audio / Stems / MIDI Export modal dialog (`Cmd+Shift+E`).
+        OpenExportDialog,
+        /// Closes the offline Export modal dialog (`Escape` when open).
+        CloseExportDialog,
     ]
 );
 
@@ -43,6 +47,9 @@ pub const KEY_CONTEXT_CHAT_INPUT: &str = "ChatInput";
 
 /// Key context flag added when `Cmd+K` Mac musical typing is armed.
 pub const KEY_CONTEXT_COMPUTER_KEYBOARD: &str = "ComputerKeyboard";
+
+/// Key context flag added when the modal `ExportDialog` overlay is open.
+pub const KEY_CONTEXT_EXPORT_DIALOG: &str = "ExportDialogOpen";
 
 struct WorkspaceKeybindingsInstalled;
 
@@ -67,6 +74,7 @@ pub fn register_workspace_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-z", Undo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-z", Redo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-e", ToggleBottomDrawer, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-shift-e", OpenExportDialog, Some("IsorWorkspace")),
         KeyBinding::new("cmd-j", ToggleCrewDock, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-j", FocusChat, Some("IsorWorkspace")),
         KeyBinding::new("alt-tab", ToggleAbPreview, Some("IsorWorkspace")),
@@ -77,8 +85,13 @@ pub fn register_workspace_keybindings(cx: &mut App) {
         ),
         KeyBinding::new(
             "escape",
+            CloseExportDialog,
+            Some("IsorWorkspace && ExportDialogOpen"),
+        ),
+        KeyBinding::new(
+            "escape",
             RevertPreviewAction,
-            Some("IsorWorkspace && HasPendingPreview && !ChatInput"),
+            Some("IsorWorkspace && HasPendingPreview && !ChatInput && !ExportDialogOpen"),
         ),
         KeyBinding::new("escape", BlurChat, Some("ChatInput")),
     ]);
