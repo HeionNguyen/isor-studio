@@ -13,10 +13,10 @@ use std::sync::{Arc, Barrier};
 
 use isor_core::{AssetId, ClipId, DEFAULT_PPQ, SamplePos, Tick, TrackId};
 use isor_protocol::{
-    AbSlot, ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioClipSnapshot,
+    ASSETS_DIR, ASSETS_MANIFEST_FILE, AbSlot, AssetManifestTomlDto, AudioClipSnapshot,
     BackendEvent, CANONICAL_MIPMAP_FACTORS, DecodedAudioBuffer, EngineBridge, ExportBarRange,
-    ExportFormat, ExportJob, FormatError, ImportJob, JobId, JobProgress, JobStatus,
-    LiveMidiMessage, LiveMidiSource, OfflineRenderBuffer, ProjectCommand, ProtocolError,
+    ExportFormat, ExportJob, FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage,
+    JobStatus, LiveMidiMessage, LiveMidiSource, OfflineRenderBuffer, ProjectCommand, ProtocolError,
     RealtimeTelemetryReader, SCORES_DIR, ScoreClipMode, SessionViewSnapshot, StudioBackendHandle,
     TrackKind, TransportMeta, WavBitDepth, WaveformMipmap, format_stem_filename,
 };
@@ -56,7 +56,13 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn synth_stereo_offline_buf(sample_rate: u32, frames: usize, freq_l: f32, freq_r: f32, amp: f32) -> OfflineRenderBuffer {
+fn synth_stereo_offline_buf(
+    sample_rate: u32,
+    frames: usize,
+    freq_l: f32,
+    freq_r: f32,
+    amp: f32,
+) -> OfflineRenderBuffer {
     let mut left = Vec::with_capacity(frames);
     let mut right = Vec::with_capacity(frames);
     let sr = sample_rate as f32;
@@ -225,9 +231,7 @@ impl EngineBridge for TestOfflineEngineBridge {
                 }
             }
             rendered += chunk;
-            if !barrier_hit
-                && let Some(ref barrier) = self.cancel_barrier
-            {
+            if !barrier_hit && let Some(ref barrier) = self.cancel_barrier {
                 barrier_hit = true;
                 self.started_flag.store(true, Ordering::Release);
                 // Synchronize with main test thread: first barrier signals export started,
@@ -257,7 +261,8 @@ fn audio_import_wav_flac_rubato_resample_dedup_mipmap_and_isor_roundtrip() {
 
     // 1. Synthesize a 44.1 kHz 24-bit WAV (0.5s = 22,050 frames) and a 96 kHz 24-bit FLAC (0.25s = 24,000 frames)
     let wav_44k_buf = synth_stereo_offline_buf(44_100, 22_050, 220.0, 330.0, 0.55);
-    let wav_44k_bytes = encode_wav_stereo(&wav_44k_buf, WavBitDepth::Pcm24).expect("encode 44.1k wav");
+    let wav_44k_bytes =
+        encode_wav_stereo(&wav_44k_buf, WavBitDepth::Pcm24).expect("encode 44.1k wav");
     let wav_44k_path = tmp.path().join("Warm Loop 44k.wav");
     fs::write(&wav_44k_path, &wav_44k_bytes).expect("write wav");
 
@@ -289,7 +294,10 @@ fn audio_import_wav_flac_rubato_resample_dedup_mipmap_and_isor_roundtrip() {
         "progress updates must be throttled to <= 25, got {}",
         job1_updates.len()
     );
-    assert_eq!(job1_updates.last().expect("terminal").status, JobStatus::Completed);
+    assert_eq!(
+        job1_updates.last().expect("terminal").status,
+        JobStatus::Completed
+    );
 
     let snap1 = backend.snapshot();
     assert_eq!(snap1.tracks.len(), 1);
@@ -321,8 +329,7 @@ fn audio_import_wav_flac_rubato_resample_dedup_mipmap_and_isor_roundtrip() {
     let snap2 = backend.snapshot();
     assert_eq!(snap2.tracks[0].audio_clips.len(), 2);
     assert_eq!(
-        snap2.tracks[0].audio_clips[0].asset_id,
-        snap2.tracks[0].audio_clips[1].asset_id,
+        snap2.tracks[0].audio_clips[0].asset_id, snap2.tracks[0].audio_clips[1].asset_id,
         "identical imported audio must deduplicate to identical sha256 AssetId"
     );
 
@@ -396,7 +403,10 @@ fn midi_smf_format0_and_format1_import_to_isor_score_and_smf1_export_roundtrip()
     let tmp = TempDirGuard::new("midi_roundtrip");
 
     // 1. Build a 480-PPQ SMF Format 0 file using NoteOn vel=0 as NoteOff
-    let mut smf0 = Smf::new(Header::new(Format::SingleTrack, Timing::Metrical(u15::new(480))));
+    let mut smf0 = Smf::new(Header::new(
+        Format::SingleTrack,
+        Timing::Metrical(u15::new(480)),
+    ));
     smf0.tracks.push(vec![
         TrackEvent {
             delta: u28::new(0),
@@ -492,7 +502,11 @@ fn midi_smf_format0_and_format1_import_to_isor_score_and_smf1_export_roundtrip()
         is_percussion: false,
     };
     let recompiled = compile_score(&dsl, &ctx);
-    assert!(!recompiled.has_errors(), "IsorScore diagnostics: {:?}", recompiled.diagnostics);
+    assert!(
+        !recompiled.has_errors(),
+        "IsorScore diagnostics: {:?}",
+        recompiled.diagnostics
+    );
     assert_eq!(recompiled.clips[0].notes.len(), 2);
 
     // Verify `.isor/` save writes `scores/<track_id>.score` cleanly
@@ -502,7 +516,12 @@ fn midi_smf_format0_and_format1_import_to_isor_score_and_smf1_export_roundtrip()
             path: proj_dir.clone(),
         })
         .expect("save midi project");
-    assert!(proj_dir.join(SCORES_DIR).join(format!("{}.score", midi_trk.id)).exists());
+    assert!(
+        proj_dir
+            .join(SCORES_DIR)
+            .join(format!("{}.score", midi_trk.id))
+            .exists()
+    );
 
     // 4. Export to Standard MIDI Format 1 and verify Track 0 conductor + MIDI tracks via midly
     let export_mid_path = tmp.path().join("exported.mid");
@@ -523,12 +542,15 @@ fn midi_smf_format0_and_format1_import_to_isor_score_and_smf1_export_roundtrip()
     assert_eq!(parsed.header.format, Format::Parallel);
     assert_eq!(parsed.header.timing, Timing::Metrical(u15::new(960)));
     assert_eq!(parsed.tracks.len(), 2, "Track 0 conductor + 1 MIDI track");
-    assert!(parsed.tracks[0]
-        .iter()
-        .any(|e| matches!(e.kind, TrackEventKind::Meta(MetaMessage::Tempo(_)))));
-    assert!(parsed.tracks[0]
-        .iter()
-        .any(|e| matches!(e.kind, TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, _, _)))));
+    assert!(
+        parsed.tracks[0]
+            .iter()
+            .any(|e| matches!(e.kind, TrackEventKind::Meta(MetaMessage::Tempo(_))))
+    );
+    assert!(parsed.tracks[0].iter().any(|e| matches!(
+        e.kind,
+        TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, _, _))
+    )));
 
     // Re-import the exported Format 1 MIDI back onto a new track and verify notes match!
     let reimport_job =
@@ -676,7 +698,8 @@ fn export_master_wav_flac24_and_four_track_stems_sum_within_1e_6() {
 
     let decode = |p: &Path, ext: &str| {
         let bytes = fs::read(p).expect("read artifact");
-        decode_audio_bytes_to_planar_f32(bytes, Some(ext), p, None, None).expect("decode via symphonia")
+        decode_audio_bytes_to_planar_f32(bytes, Some(ext), p, None, None)
+            .expect("decode via symphonia")
     };
 
     let m24 = decode(&master_pcm24_path, "wav");
@@ -690,7 +713,8 @@ fn export_master_wav_flac24_and_four_track_stems_sum_within_1e_6() {
     let mut flac_vs_pcm24_diff = 0.0_f32;
     for ch in 0..2 {
         for i in 0..m24.planar[ch].len() {
-            flac_vs_pcm24_diff = flac_vs_pcm24_diff.max((m24.planar[ch][i] - mflac.planar[ch][i]).abs());
+            flac_vs_pcm24_diff =
+                flac_vs_pcm24_diff.max((m24.planar[ch][i] - mflac.planar[ch][i]).abs());
         }
     }
     assert!(
@@ -765,7 +789,10 @@ fn concurrent_cancel_job_aborts_export_without_writing_partial_file() {
     barrier.wait();
 
     let worker_res = worker.join().expect("join export worker");
-    assert!(worker_res.is_ok(), "cancelled export should settle cleanly: {worker_res:?}");
+    assert!(
+        worker_res.is_ok(),
+        "cancelled export should settle cleanly: {worker_res:?}"
+    );
     assert!(
         !cancel_out_path.exists(),
         "cancelled export must NOT write partial output file"
@@ -834,7 +861,9 @@ fn upsert_and_remove_audio_clip_support_undo_redo_and_ab_preview_isolation() {
     });
     assert!(matches!(
         wrong_kind,
-        Err(ProtocolError::Format(FormatError::NonAudioTrackClips { .. }))
+        Err(ProtocolError::Format(
+            FormatError::NonAudioTrackClips { .. }
+        ))
     ));
 
     // Upsert on Audio track -> Undo -> Redo
@@ -846,9 +875,13 @@ fn upsert_and_remove_audio_clip_support_undo_redo_and_ab_preview_isolation() {
         .expect("upsert audio clip");
     assert_eq!(backend.snapshot().tracks[0].audio_clips.len(), 1);
 
-    backend.send_command(ProjectCommand::Undo).expect("undo upsert");
+    backend
+        .send_command(ProjectCommand::Undo)
+        .expect("undo upsert");
     assert_eq!(backend.snapshot().tracks[0].audio_clips.len(), 0);
-    backend.send_command(ProjectCommand::Redo).expect("redo upsert");
+    backend
+        .send_command(ProjectCommand::Redo)
+        .expect("redo upsert");
     assert_eq!(backend.snapshot().tracks[0].audio_clips.len(), 1);
 
     // A/B Preview isolation for RemoveAudioClip
@@ -887,7 +920,9 @@ fn upsert_and_remove_audio_clip_support_undo_redo_and_ab_preview_isolation() {
     .expect("job");
     assert!(matches!(
         backend.send_command(ProjectCommand::ImportMedia(bad_audio)),
-        Err(ProtocolError::Format(FormatError::NonAudioTrackClips { .. }))
+        Err(ProtocolError::Format(
+            FormatError::NonAudioTrackClips { .. }
+        ))
     ));
 
     let bad_midi = ImportJob::new(
@@ -901,4 +936,279 @@ fn upsert_and_remove_audio_clip_support_undo_redo_and_ab_preview_isolation() {
         backend.send_command(ProjectCommand::ImportMedia(bad_midi)),
         Err(ProtocolError::Format(FormatError::NonMidiTrackClips { .. }))
     ));
+}
+
+#[test]
+fn late_cancel_job_after_export_and_import_completion_is_benign_noop() {
+    let tmp = TempDirGuard::new("late_cancel_noop");
+    let sr = 48_000;
+    let demo_state = build_demo_core_rack_session(sr).expect("demo session");
+    let bridge = Arc::new(TestOfflineEngineBridge::new(sr));
+    let backend = SessionBackend::with_engine_bridge(demo_state, bridge);
+    let rx = backend.subscribe_events();
+    let _ = drain_events(&rx);
+
+    // JobId(0) remains rejected with InvalidJobSpec.
+    assert!(matches!(
+        backend.send_command(ProjectCommand::CancelJob {
+            job_id: JobId::new(0),
+        }),
+        Err(ProtocolError::Format(FormatError::InvalidJobSpec(_)))
+    ));
+
+    // Unknown/never-started job ID is a benign no-op with zero synthetic events.
+    backend
+        .send_command(ProjectCommand::CancelJob {
+            job_id: JobId::new(999),
+        })
+        .expect("unknown cancel is benign no-op");
+    assert!(
+        drain_events(&rx)
+            .iter()
+            .all(|e| !matches!(e, BackendEvent::JobProgressUpdated(_))),
+        "unknown CancelJob must not fabricate JobProgressUpdated events"
+    );
+
+    // 1. Complete an audio ImportMedia job, then send a late CancelJob for the same JobId.
+    let wav_buf = synth_stereo_offline_buf(sr, 4_800, 220.0, 330.0, 0.4);
+    let wav_bytes = encode_wav_stereo(&wav_buf, WavBitDepth::Pcm24).expect("encode wav");
+    let wav_path = tmp.path().join("late_cancel_src.wav");
+    fs::write(&wav_path, &wav_bytes).expect("write wav");
+
+    let import_job_id = JobId::new(101);
+    let import_job =
+        ImportJob::new(import_job_id, &wav_path, None, Tick::ZERO).expect("import job");
+    backend
+        .send_command(ProjectCommand::ImportMedia(import_job))
+        .expect("import succeeds");
+    assert_eq!(backend.active_job_count(), 0);
+
+    let import_events = drain_events(&rx);
+    let import_terminal = import_events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::JobProgressUpdated(p) if p.job_id == import_job_id => Some(p),
+            _ => None,
+        })
+        .next_back()
+        .expect("import terminal progress");
+    assert_eq!(import_terminal.kind, JobKind::Import);
+    assert_eq!(import_terminal.status, JobStatus::Completed);
+
+    backend
+        .send_command(ProjectCommand::CancelJob {
+            job_id: import_job_id,
+        })
+        .expect("late cancel after import completion is benign no-op");
+    let post_import_cancel_events = drain_events(&rx);
+    assert!(
+        post_import_cancel_events
+            .iter()
+            .all(|e| !matches!(e, BackendEvent::JobProgressUpdated(_))),
+        "late CancelJob after ImportMedia completion must emit zero extra JobProgressUpdated events, got: {post_import_cancel_events:?}"
+    );
+
+    // 2. Complete an ExportMedia job, then send a late CancelJob for the same JobId.
+    let export_path = tmp.path().join("late_cancel_export.wav");
+    let export_job_id = JobId::new(102);
+    let export_job = ExportJob::new(
+        export_job_id,
+        ExportFormat::MasterWav {
+            bit_depth: WavBitDepth::Pcm24,
+        },
+        &export_path,
+        sr,
+        Some(ExportBarRange::new(1, 2).expect("bar 1..2")),
+    )
+    .expect("export job");
+    backend
+        .send_command(ProjectCommand::ExportMedia(export_job))
+        .expect("export succeeds");
+    assert_eq!(backend.active_job_count(), 0);
+
+    let export_events = drain_events(&rx);
+    let export_terminal = export_events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::JobProgressUpdated(p) if p.job_id == export_job_id => Some(p),
+            _ => None,
+        })
+        .next_back()
+        .expect("export terminal progress");
+    assert_eq!(export_terminal.kind, JobKind::Export);
+    assert_eq!(export_terminal.status, JobStatus::Completed);
+
+    backend
+        .send_command(ProjectCommand::CancelJob {
+            job_id: export_job_id,
+        })
+        .expect("late cancel after export completion is benign no-op");
+    let post_export_cancel_events = drain_events(&rx);
+    assert!(
+        post_export_cancel_events
+            .iter()
+            .all(|e| !matches!(e, BackendEvent::JobProgressUpdated(_))),
+        "late CancelJob after ExportMedia completion must emit zero extra JobProgressUpdated events, got: {post_export_cancel_events:?}"
+    );
+}
+
+#[test]
+fn failing_audio_import_unregisters_active_job_and_emits_terminal_failed() {
+    let tmp = TempDirGuard::new("failing_audio_import");
+    let sr = 48_000;
+    let backend = SessionBackend::new(SessionState::default());
+
+    let midi_track_id = TrackId::new("trk_midi_only").expect("midi id");
+    let audio_track_id = TrackId::new("trk_audio_target").expect("audio id");
+    backend
+        .send_command(ProjectCommand::AddTrack {
+            track_id: midi_track_id.clone(),
+            name: "Synth".to_owned(),
+            kind: TrackKind::Midi,
+            register_hint: None,
+        })
+        .expect("add midi track");
+    backend
+        .send_command(ProjectCommand::AddTrack {
+            track_id: audio_track_id.clone(),
+            name: "Audio".to_owned(),
+            kind: TrackKind::Audio,
+            register_hint: None,
+        })
+        .expect("add audio track");
+
+    // Persist project so `SessionStore::project_path` is set and `persist_audio_asset_to_project` runs.
+    let proj_dir = tmp.path().join("fail_import.isor");
+    backend
+        .send_command(ProjectCommand::SaveProject {
+            path: proj_dir.clone(),
+        })
+        .expect("save project");
+
+    let wav_buf = synth_stereo_offline_buf(sr, 4_800, 330.0, 440.0, 0.5);
+    let wav_bytes = encode_wav_stereo(&wav_buf, WavBitDepth::Pcm24).expect("encode wav");
+    let wav_path = tmp.path().join("valid_take.wav");
+    fs::write(&wav_path, &wav_bytes).expect("write wav");
+
+    let rx = backend.subscribe_events();
+    let _ = drain_events(&rx);
+
+    let assert_terminal_failed = |job_id: JobId, expected_kind: JobKind| {
+        let events = drain_events(&rx);
+        let terminal = events
+            .iter()
+            .filter_map(|e| match e {
+                BackendEvent::JobProgressUpdated(p) if p.job_id == job_id => Some(p),
+                _ => None,
+            })
+            .next_back()
+            .expect("terminal JobProgressUpdated event must be emitted on failure");
+        assert_eq!(terminal.kind, expected_kind);
+        assert_eq!(terminal.status, JobStatus::Failed);
+        assert_eq!(terminal.stage, JobStage::Failed);
+        assert_eq!(
+            backend.active_job_count(),
+            0,
+            "failed job {job_id} must be unregistered from active_jobs"
+        );
+    };
+
+    // (a) Audio import targeting a MIDI track fails cleanly with terminal Failed event & unregistered job.
+    let midi_target_job =
+        ImportJob::new(JobId::new(201), &wav_path, Some(midi_track_id), Tick::ZERO).expect("job");
+    assert!(matches!(
+        backend.send_command(ProjectCommand::ImportMedia(midi_target_job)),
+        Err(ProtocolError::Format(
+            FormatError::NonAudioTrackClips { .. }
+        ))
+    ));
+    assert_terminal_failed(JobId::new(201), JobKind::Import);
+
+    // (b) Audio import targeting a nonexistent TrackId fails cleanly with terminal Failed event.
+    let missing_track_id = TrackId::new("trk_nonexistent").expect("missing id");
+    let missing_target_job = ImportJob::new(
+        JobId::new(202),
+        &wav_path,
+        Some(missing_track_id),
+        Tick::ZERO,
+    )
+    .expect("job");
+    assert!(matches!(
+        backend.send_command(ProjectCommand::ImportMedia(missing_target_job)),
+        Err(ProtocolError::NotFound {
+            kind: "TrackId",
+            ..
+        })
+    ));
+    assert_terminal_failed(JobId::new(202), JobKind::Import);
+
+    // (c) Corrupt `assets/manifest.toml` fails inside `persist_audio_asset_to_project` after decode/mipmap.
+    let manifest_path = proj_dir.join(ASSETS_DIR).join(ASSETS_MANIFEST_FILE);
+    fs::write(&manifest_path, "[[[corrupt manifest toml").expect("corrupt manifest");
+    let corrupt_manifest_job = ImportJob::new(
+        JobId::new(203),
+        &wav_path,
+        Some(audio_track_id.clone()),
+        Tick::ZERO,
+    )
+    .expect("job");
+    assert!(matches!(
+        backend.send_command(ProjectCommand::ImportMedia(corrupt_manifest_job)),
+        Err(ProtocolError::Persistence(_))
+    ));
+    assert_terminal_failed(JobId::new(203), JobKind::Import);
+
+    // (d) Obstructed/unwritable `assets/` directory fails I/O inside `persist_audio_asset_to_project`.
+    let assets_path = proj_dir.join(ASSETS_DIR);
+    fs::remove_dir_all(&assets_path).expect("remove assets dir");
+    fs::write(&assets_path, b"not a directory").expect("obstruct assets dir with file");
+    let unwritable_assets_job = ImportJob::new(
+        JobId::new(204),
+        &wav_path,
+        Some(audio_track_id.clone()),
+        Tick::ZERO,
+    )
+    .expect("job");
+    assert!(matches!(
+        backend.send_command(ProjectCommand::ImportMedia(unwritable_assets_job)),
+        Err(ProtocolError::Persistence(_))
+    ));
+    assert_terminal_failed(JobId::new(204), JobKind::Import);
+
+    // (e) Repair `assets/` and verify the failed JobId(203) was truly unregistered and can be reused cleanly.
+    fs::remove_file(&assets_path).expect("remove obstructing file");
+    let retry_job = ImportJob::new(JobId::new(203), &wav_path, Some(audio_track_id), Tick::ZERO)
+        .expect("retry job");
+    backend
+        .send_command(ProjectCommand::ImportMedia(retry_job))
+        .expect("reusing previously failed JobId succeeds when active_jobs has zero leak");
+    assert_eq!(backend.active_job_count(), 0);
+    let retry_events = drain_events(&rx);
+    let retry_terminal = retry_events
+        .iter()
+        .filter_map(|e| match e {
+            BackendEvent::JobProgressUpdated(p) if p.job_id == JobId::new(203) => Some(p),
+            _ => None,
+        })
+        .next_back()
+        .expect("retry terminal event");
+    assert_eq!(retry_terminal.status, JobStatus::Completed);
+
+    // (f) Failing ExportMedia (no EngineBridge attached) also unregisters active_jobs and emits Failed.
+    let export_out = tmp.path().join("no_bridge.wav");
+    let fail_export = ExportJob::new(
+        JobId::new(205),
+        ExportFormat::MasterWav {
+            bit_depth: WavBitDepth::Pcm24,
+        },
+        &export_out,
+        sr,
+        None,
+    )
+    .expect("export job");
+    assert!(matches!(
+        backend.send_command(ProjectCommand::ExportMedia(fail_export)),
+        Err(ProtocolError::BackendUnavailable(_))
+    ));
+    assert_terminal_failed(JobId::new(205), JobKind::Export);
 }

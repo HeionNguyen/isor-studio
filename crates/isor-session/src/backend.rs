@@ -218,6 +218,23 @@ struct ActiveJobEntry {
     cancelled: Arc<AtomicBool>,
 }
 
+struct ActiveJobGuard<'a> {
+    backend: &'a SessionBackend,
+    job_id: JobId,
+}
+
+impl<'a> ActiveJobGuard<'a> {
+    const fn new(backend: &'a SessionBackend, job_id: JobId) -> Self {
+        Self { backend, job_id }
+    }
+}
+
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.unregister_active_job(self.job_id);
+    }
+}
+
 struct BackendInner {
     store: SessionStore,
     subscribers: Vec<async_channel::Sender<BackendEvent>>,
@@ -512,6 +529,11 @@ impl SessionBackend {
         guard.subscribers.len()
     }
 
+    #[must_use]
+    pub fn active_job_count(&self) -> usize {
+        lock_unpoisoned(&self.inner).active_jobs.len()
+    }
+
     fn broadcast(inner: &mut BackendInner, event: BackendEvent) {
         inner
             .subscribers
@@ -557,18 +579,26 @@ impl SessionBackend {
             .unwrap_or("Imported Media")
             .to_owned();
 
-        let (captured_epoch, sample_rate, time_signature, ppq, project_dir, cancel_flag) = {
+        let (
+            captured_epoch,
+            sample_rate,
+            time_signature,
+            ppq,
+            project_dir,
+            cancel_flag,
+            target_validation,
+        ) = {
             let mut guard = lock_unpoisoned(&self.inner);
-            guard
-                .store
-                .active_state()
-                .validate_import_target_track(job.target_track_id.as_ref(), media_kind)?;
             if guard.active_jobs.contains_key(&job.job_id) {
                 return Err(ProtocolError::InvalidCommand(format!(
                     "media job {} is already running",
                     job.job_id
                 )));
             }
+            let target_validation = guard
+                .store
+                .active_state()
+                .validate_import_target_track(job.target_track_id.as_ref(), media_kind);
             let cancel_flag = Arc::new(AtomicBool::new(false));
             guard.active_jobs.insert(
                 job.job_id,
@@ -584,129 +614,135 @@ impl SessionBackend {
                 guard.store.active_state().ppq(),
                 guard.store.project_path().map(Path::to_path_buf),
                 cancel_flag,
+                target_validation,
             )
         };
+        let active_job_guard = ActiveJobGuard::new(self, job.job_id);
 
         let mut throttler = JobProgressThrottler::new(job.job_id, JobKind::Import);
-        throttler.emit_running(
-            self,
-            JobStage::Queued,
-            0,
-            100,
-            0.0,
-            format!("Queued import for {stem_label}"),
-        );
 
-        let result: Result<(), SessionError> = if media_kind.is_audio() {
-            let payload = import_audio_file(
-                &job.source_path,
-                sample_rate,
-                Some(&cancel_flag),
-                Some(job.job_id),
-                |stage_name, frac| {
-                    let stage = match stage_name {
-                        "resampling" => JobStage::Resampling,
-                        "mipmap" => JobStage::BuildingMipmap,
-                        _ => JobStage::Decoding,
-                    };
-                    let done = (frac * 100.0).round() as u64;
-                    throttler.emit_running(
-                        self,
-                        stage,
-                        done,
-                        100,
-                        frac,
-                        format!("Importing {stem_label} ({stage_name})"),
-                    );
-                },
-            );
-
-            match payload {
-                Ok(asset) => {
-                    if cancel_flag.load(Ordering::Acquire) {
-                        Err(SessionError::JobCancelled { job_id: job.job_id })
-                    } else {
-                        if let Some(ref dir) = project_dir {
-                            persist_audio_asset_to_project(dir, &asset)?;
-                        }
-
-                        let commit_plan: Result<SyncCommitPlan<'_>, ProtocolError> = {
-                            let mut guard = lock_unpoisoned(&self.inner);
-                            let _ = guard.active_jobs.remove(&job.job_id);
-                            if cancel_flag.load(Ordering::Acquire)
-                                || guard.open_epoch != captured_epoch
-                            {
-                                Ok(None)
-                            } else {
-                                let clip_id = guard
-                                    .store
-                                    .active_state()
-                                    .next_unique_clip_id(job.target_track_id.as_ref(), "clip_audio");
-                                let clip = AudioClipSnapshot::new(
-                                    clip_id,
-                                    stem_label.as_str(),
-                                    asset.asset_id,
-                                    job.place_at_tick,
-                                    asset.buffer.frame_len(),
-                                    0,
-                                    asset.buffer.sample_rate,
-                                    0.0,
-                                    0,
-                                    0,
-                                )?
-                                .with_audio_buffer(asset.buffer)
-                                .with_waveform(asset.waveform);
-
-                                let snap = guard.store.commit_imported_audio_clip(
-                                    job.target_track_id.as_ref(),
-                                    &stem_label,
-                                    clip,
-                                )?;
-                                let sync_plan = if self.engine_bridge.is_some() {
-                                    EngineSyncPlan {
-                                        graphs: Some((
-                                            guard.store.base_snapshot(),
-                                            guard.store.preview_snapshot(),
-                                            guard.store.active_ab_slot(),
-                                        )),
-                                        transport: None,
-                                        ab_slot: None,
-                                    }
-                                } else {
-                                    EngineSyncPlan::default()
-                                };
-                                Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
-                                let sync_guard = self
-                                    .engine_bridge
-                                    .as_ref()
-                                    .map(|_| lock_unpoisoned(&self.engine_sync_gate));
-                                Ok(Some((sync_plan, sync_guard)))
-                            }
+        let result: Result<(), SessionError> = if let Err(err) = target_validation {
+            Err(SessionError::Protocol(err))
+        } else if media_kind.is_audio() {
+            (|| -> Result<(), SessionError> {
+                throttler.emit_running(
+                    self,
+                    JobStage::Queued,
+                    0,
+                    100,
+                    0.0,
+                    format!("Queued import for {stem_label}"),
+                );
+                let asset = import_audio_file(
+                    &job.source_path,
+                    sample_rate,
+                    Some(&cancel_flag),
+                    Some(job.job_id),
+                    |stage_name, frac| {
+                        let stage = match stage_name {
+                            "resampling" => JobStage::Resampling,
+                            "mipmap" => JobStage::BuildingMipmap,
+                            _ => JobStage::Decoding,
                         };
+                        let done = (frac * 100.0).round() as u64;
+                        throttler.emit_running(
+                            self,
+                            stage,
+                            done,
+                            100,
+                            frac,
+                            format!("Importing {stem_label} ({stage_name})"),
+                        );
+                    },
+                )?;
 
-                        match commit_plan {
-                            Ok(Some((plan, sync_guard))) => {
-                                let sync_res = self.execute_engine_sync(plan);
-                                drop(sync_guard);
-                                sync_res.map_err(SessionError::Protocol)
-                            }
-                            Ok(None) => Err(SessionError::JobCancelled { job_id: job.job_id }),
-                            Err(err) => Err(SessionError::Protocol(err)),
-                        }
-                    }
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(SessionError::JobCancelled { job_id: job.job_id });
                 }
-                Err(err) => Err(err),
-            }
+
+                if let Some(ref dir) = project_dir {
+                    persist_audio_asset_to_project(dir, &asset)?;
+                }
+
+                let commit_plan: Result<SyncCommitPlan<'_>, ProtocolError> = (|| {
+                    let mut guard = lock_unpoisoned(&self.inner);
+                    let _ = guard.active_jobs.remove(&job.job_id);
+                    if cancel_flag.load(Ordering::Acquire) || guard.open_epoch != captured_epoch {
+                        return Ok(None);
+                    }
+                    let clip_id = guard
+                        .store
+                        .active_state()
+                        .next_unique_clip_id(job.target_track_id.as_ref(), "clip_audio");
+                    let clip = AudioClipSnapshot::new(
+                        clip_id,
+                        stem_label.as_str(),
+                        asset.asset_id,
+                        job.place_at_tick,
+                        asset.buffer.frame_len(),
+                        0,
+                        asset.buffer.sample_rate,
+                        0.0,
+                        0,
+                        0,
+                    )?
+                    .with_audio_buffer(asset.buffer)
+                    .with_waveform(asset.waveform);
+
+                    let snap = guard.store.commit_imported_audio_clip(
+                        job.target_track_id.as_ref(),
+                        &stem_label,
+                        clip,
+                    )?;
+                    let sync_plan = if self.engine_bridge.is_some() {
+                        EngineSyncPlan {
+                            graphs: Some((
+                                guard.store.base_snapshot(),
+                                guard.store.preview_snapshot(),
+                                guard.store.active_ab_slot(),
+                            )),
+                            transport: None,
+                            ab_slot: None,
+                        }
+                    } else {
+                        EngineSyncPlan::default()
+                    };
+                    Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+                    let sync_guard = self
+                        .engine_bridge
+                        .as_ref()
+                        .map(|_| lock_unpoisoned(&self.engine_sync_gate));
+                    Ok(Some((sync_plan, sync_guard)))
+                })();
+
+                match commit_plan {
+                    Ok(Some((plan, sync_guard))) => {
+                        let sync_res = self.execute_engine_sync(plan);
+                        drop(sync_guard);
+                        sync_res.map_err(SessionError::Protocol)
+                    }
+                    Ok(None) => Err(SessionError::JobCancelled { job_id: job.job_id }),
+                    Err(err) => Err(SessionError::Protocol(err)),
+                }
+            })()
         } else {
-            throttler.emit_running(
-                self,
-                JobStage::CompilingMidi,
-                35,
-                100,
-                0.35,
-                format!("Parsing MIDI {stem_label}"),
-            );
-            let midi_res: Result<(), SessionError> = (|| {
+            (|| -> Result<(), SessionError> {
+                throttler.emit_running(
+                    self,
+                    JobStage::Queued,
+                    0,
+                    100,
+                    0.0,
+                    format!("Queued import for {stem_label}"),
+                );
+                throttler.emit_running(
+                    self,
+                    JobStage::CompilingMidi,
+                    35,
+                    100,
+                    0.35,
+                    format!("Parsing MIDI {stem_label}"),
+                );
                 if cancel_flag.load(Ordering::Acquire) {
                     return Err(SessionError::JobCancelled { job_id: job.job_id });
                 }
@@ -729,44 +765,43 @@ impl SessionBackend {
                     ppq,
                 )?;
 
-                let commit_plan: Result<SyncCommitPlan<'_>, ProtocolError> = {
+                let commit_plan: Result<SyncCommitPlan<'_>, ProtocolError> = (|| {
                     let mut guard = lock_unpoisoned(&self.inner);
                     let _ = guard.active_jobs.remove(&job.job_id);
                     if cancel_flag.load(Ordering::Acquire) || guard.open_epoch != captured_epoch {
-                        Ok(None)
-                    } else {
-                        let unique_id = guard
-                            .store
-                            .active_state()
-                            .next_unique_clip_id(job.target_track_id.as_ref(), "clip_midi");
-                        let mut final_clip = parsed_clip;
-                        final_clip.id = unique_id;
-                        let snap = guard.store.commit_imported_midi_clip(
-                            job.target_track_id.as_ref(),
-                            &stem_label,
-                            final_clip,
-                        )?;
-                        let sync_plan = if self.engine_bridge.is_some() {
-                            EngineSyncPlan {
-                                graphs: Some((
-                                    guard.store.base_snapshot(),
-                                    guard.store.preview_snapshot(),
-                                    guard.store.active_ab_slot(),
-                                )),
-                                transport: None,
-                                ab_slot: None,
-                            }
-                        } else {
-                            EngineSyncPlan::default()
-                        };
-                        Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
-                        let sync_guard = self
-                            .engine_bridge
-                            .as_ref()
-                            .map(|_| lock_unpoisoned(&self.engine_sync_gate));
-                        Ok(Some((sync_plan, sync_guard)))
+                        return Ok(None);
                     }
-                };
+                    let unique_id = guard
+                        .store
+                        .active_state()
+                        .next_unique_clip_id(job.target_track_id.as_ref(), "clip_midi");
+                    let mut final_clip = parsed_clip;
+                    final_clip.id = unique_id;
+                    let snap = guard.store.commit_imported_midi_clip(
+                        job.target_track_id.as_ref(),
+                        &stem_label,
+                        final_clip,
+                    )?;
+                    let sync_plan = if self.engine_bridge.is_some() {
+                        EngineSyncPlan {
+                            graphs: Some((
+                                guard.store.base_snapshot(),
+                                guard.store.preview_snapshot(),
+                                guard.store.active_ab_slot(),
+                            )),
+                            transport: None,
+                            ab_slot: None,
+                        }
+                    } else {
+                        EngineSyncPlan::default()
+                    };
+                    Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+                    let sync_guard = self
+                        .engine_bridge
+                        .as_ref()
+                        .map(|_| lock_unpoisoned(&self.engine_sync_gate));
+                    Ok(Some((sync_plan, sync_guard)))
+                })();
 
                 match commit_plan {
                     Ok(Some((plan, sync_guard))) => {
@@ -777,11 +812,10 @@ impl SessionBackend {
                     Ok(None) => Err(SessionError::JobCancelled { job_id: job.job_id }),
                     Err(err) => Err(SessionError::Protocol(err)),
                 }
-            })();
-            midi_res
+            })()
         };
 
-        self.unregister_active_job(job.job_id);
+        drop(active_job_guard);
 
         match result {
             Ok(()) => {
@@ -821,6 +855,7 @@ impl SessionBackend {
     fn handle_export_media(&self, job: ExportJob) -> Result<(), ProtocolError> {
         job.validate()?;
         let cancel_flag = self.register_active_job(job.job_id)?;
+        let active_job_guard = ActiveJobGuard::new(self, job.job_id);
         let snapshot = {
             let guard = lock_unpoisoned(&self.inner);
             guard.store.snapshot()
@@ -1044,8 +1079,7 @@ impl SessionBackend {
                         .map_or(track_id.as_str(), |t| t.name.as_ref());
                     let filename = format_stem_filename(idx + 1, track_name);
                     let dest_path = job.output_path.join(filename);
-                    let frac = 0.75
-                        + 0.22 * (((idx + 1) as f32) / (stem_count.max(1) as f32));
+                    let frac = 0.75 + 0.22 * (((idx + 1) as f32) / (stem_count.max(1) as f32));
                     throttler.emit_running(
                         self,
                         JobStage::EncodingOutput,
@@ -1066,7 +1100,7 @@ impl SessionBackend {
             })(),
         };
 
-        self.unregister_active_job(job.job_id);
+        drop(active_job_guard);
 
         match export_res {
             Ok(output_paths) => {
@@ -1109,23 +1143,12 @@ impl SessionBackend {
                 "cancel job_id must be >= 1",
             )));
         }
-        let mut guard = lock_unpoisoned(&self.inner);
+        let guard = lock_unpoisoned(&self.inner);
         if let Some(entry) = guard.active_jobs.get(&job_id) {
             entry.cancelled.store(true, Ordering::Release);
-            return Ok(());
         }
-        let cancelled = JobProgress::new(
-            job_id,
-            JobKind::Export,
-            JobStatus::Cancelled,
-            JobStage::Cancelled,
-            0,
-            100,
-            0.0,
-            format!("Cancelled {job_id}"),
-            Vec::new(),
-        )?;
-        Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(cancelled));
+        // Benign no-op when `job_id` is not active (already completed, failed, cancelled, or unknown):
+        // never fabricate a synthetic `JobStatus::Cancelled` event that could clobber terminal state.
         Ok(())
     }
 
