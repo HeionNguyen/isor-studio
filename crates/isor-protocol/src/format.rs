@@ -16,7 +16,8 @@ use crate::rack::{
     RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
 };
 use crate::snapshot::{
-    ChordEvent, MasterBusSnapshot, SidechainRoute, SongSection, TrackKind,
+    AutomationLaneSnapshot, ChordEvent, IntoOptionalText, MasterBusSnapshot, SendRoute,
+    SidechainRoute, SongSection, TrackKind,
 };
 
 /// Canonical `.isor/` TOML schema version for MVP (`M0`–`M3`).
@@ -99,7 +100,9 @@ pub enum FormatError {
     #[error("invalid macro slot {0} (must be within 1..=8 and unique)")]
     InvalidMacroSlot(u8),
 
-    #[error("clip '{id}' has invalid bar/loop span (bar_start={bar_start}, length_bars={length_bars}, loop_bars={loop_bars:?})")]
+    #[error(
+        "clip '{id}' has invalid bar/loop span (bar_start={bar_start}, length_bars={length_bars}, loop_bars={loop_bars:?})"
+    )]
     InvalidClipSpan {
         id: String,
         bar_start: u32,
@@ -162,6 +165,24 @@ pub enum FormatError {
 
     #[error("invalid media job specification: {0}")]
     InvalidJobSpec(&'static str),
+
+    #[error("unknown Studio Crew role '{0}' (expected producer, composer, sound, or mixer)")]
+    UnknownCrewRole(String),
+
+    #[error("track '{0}' cannot route a mixer send to itself")]
+    SelfSend(String),
+
+    #[error("invalid tool argument '{field}': {reason}")]
+    InvalidToolArguments {
+        field: &'static str,
+        reason: &'static str,
+    },
+
+    #[error("invalid MCP tool JSON schema: {0}")]
+    InvalidJsonSchema(&'static str),
+
+    #[error("invalid Musical Context Sieve payload: {0}")]
+    InvalidMusicalSieve(&'static str),
 }
 
 /// Canonicalize `-0.0` to `0.0` and round BPM to `2` decimal places (`docs/04` §1).
@@ -195,7 +216,7 @@ pub fn round_norm_f64(value: f64) -> f64 {
 /// Validates that `raw` is a clean relative path inside `<name>.isor/` with no parent (`..`) or root components.
 pub fn validate_relative_isor_path(raw: &str, field: &'static str) -> Result<(), FormatError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed != raw || raw.contains('\\') {
+    if trimmed.is_empty() || trimmed != raw || raw.contains('\\') || raw.contains('\0') {
         return Err(FormatError::InvalidRelativePath {
             field,
             path: raw.to_owned(),
@@ -284,7 +305,11 @@ pub struct KeySignatureTomlDto {
 }
 
 impl KeySignatureTomlDto {
-    pub fn new(root: impl Into<String>, mode: ScaleMode, scale_lock: bool) -> Result<Self, FormatError> {
+    pub fn new(
+        root: impl Into<String>,
+        mode: ScaleMode,
+        scale_lock: bool,
+    ) -> Result<Self, FormatError> {
         let root_str = root.into();
         let trimmed = root_str.trim();
         let _ = PitchClass::parse(trimmed)?;
@@ -332,6 +357,8 @@ struct RawSectionTomlDto {
     bar_start: u32,
     length_bars: u32,
     color: String,
+    #[serde(default)]
+    energy_hint: Option<String>,
 }
 
 /// `[[sections]]` entry in `session.toml`.
@@ -343,6 +370,8 @@ pub struct SectionTomlDto {
     pub bar_start: u32,
     pub length_bars: u32,
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_hint: Option<String>,
 }
 
 impl SectionTomlDto {
@@ -356,7 +385,9 @@ impl SectionTomlDto {
         let name = name.into();
         let color = color.into();
         if name.trim().is_empty() {
-            return Err(FormatError::EmptyField { field: "sections.name" });
+            return Err(FormatError::EmptyField {
+                field: "sections.name",
+            });
         }
         if color.trim().is_empty() {
             return Err(FormatError::EmptyField {
@@ -379,7 +410,29 @@ impl SectionTomlDto {
             bar_start,
             length_bars,
             color,
+            energy_hint: None,
         })
+    }
+
+    pub fn with_energy_hint(
+        mut self,
+        energy_hint: impl IntoOptionalText,
+    ) -> Result<Self, FormatError> {
+        match energy_hint.into_optional_text() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(FormatError::EmptyField {
+                        field: "sections.energy_hint",
+                    });
+                }
+                self.energy_hint = Some(trimmed.to_owned());
+            }
+            None => {
+                self.energy_hint = None;
+            }
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -388,13 +441,14 @@ impl SectionTomlDto {
     }
 
     pub fn to_song_section(&self) -> Result<SongSection, FormatError> {
-        SongSection::new(
+        let sec = SongSection::new(
             self.id.clone(),
             self.name.as_str(),
             self.bar_start,
             self.length_bars,
             self.color.as_str(),
-        )
+        )?;
+        sec.with_energy_hint(self.energy_hint.as_ref())
     }
 
     #[must_use]
@@ -405,6 +459,7 @@ impl SectionTomlDto {
             bar_start: sec.bar_start,
             length_bars: sec.length_bars,
             color: sec.color.to_string(),
+            energy_hint: sec.energy_hint.as_ref().map(|h| h.to_string()),
         }
     }
 }
@@ -413,7 +468,8 @@ impl TryFrom<RawSectionTomlDto> for SectionTomlDto {
     type Error = FormatError;
 
     fn try_from(raw: RawSectionTomlDto) -> Result<Self, Self::Error> {
-        Self::new(raw.id, raw.name, raw.bar_start, raw.length_bars, raw.color)
+        let dto = Self::new(raw.id, raw.name, raw.bar_start, raw.length_bars, raw.color)?;
+        dto.with_energy_hint(raw.energy_hint)
     }
 }
 
@@ -696,7 +752,11 @@ impl TrackTomlDto {
             }
             normalized.push(clean);
         }
-        normalized.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+        normalized.sort_by(|a, b| {
+            a.start_tick
+                .cmp(&b.start_tick)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         self.audio_clips = normalized;
         Ok(self)
     }
@@ -838,22 +898,26 @@ impl SessionTomlDto {
         let _ = self.key_signature.to_scale()?;
 
         let mut sec_ids = BTreeSet::new();
+        let mut normalized_sections = Vec::with_capacity(self.sections.len());
         for sec in &self.sections {
-            SectionTomlDto::new(
+            let clean_sec = SectionTomlDto::new(
                 sec.id.clone(),
                 sec.name.clone(),
                 sec.bar_start,
                 sec.length_bars,
                 sec.color.clone(),
-            )?;
-            if !sec_ids.insert(sec.id.clone()) {
+            )?
+            .with_energy_hint(sec.energy_hint.as_ref())?;
+            if !sec_ids.insert(clean_sec.id.clone()) {
                 return Err(FormatError::DuplicateId {
                     kind: "SectionId",
-                    id: sec.id.to_string(),
+                    id: clean_sec.id.to_string(),
                 });
             }
+            normalized_sections.push(clean_sec);
         }
-        self.sections.sort_by_key(|s| s.bar_start);
+        normalized_sections.sort_by_key(|s| s.bar_start);
+        self.sections = normalized_sections;
         for pair in self.sections.windows(2) {
             if pair[0].end_bar_exclusive() > u64::from(pair[1].bar_start) {
                 return Err(FormatError::OverlappingSections {
@@ -865,7 +929,10 @@ impl SessionTomlDto {
         }
 
         let parsed_chords = self.parsed_chords()?;
-        self.chords.events = parsed_chords.iter().map(ChordEvent::to_wire_string).collect();
+        self.chords.events = parsed_chords
+            .iter()
+            .map(ChordEvent::to_wire_string)
+            .collect();
 
         let mut trk_ids = BTreeSet::new();
         let mut normalized_tracks = Vec::with_capacity(self.tracks.len());
@@ -1066,11 +1133,16 @@ struct RawMixerStripTomlDto {
     hpf_hz: Option<f32>,
     #[serde(default)]
     sidechain_source: Option<SidechainSourceTomlDto>,
+    #[serde(default)]
+    sends: Vec<SendRoute>,
+    #[serde(default)]
+    automation_lanes: Vec<AutomationLaneSnapshot>,
 }
 
 /// `[[strips]]` entry in `mixer.toml`.
 ///
-/// Note: `sidechain_source` is placed last so scalar fields always precede nested tables in TOML output.
+/// Note: `sidechain_source`, `sends`, and `automation_lanes` are placed after all scalar fields
+/// so `toml::to_string_pretty` never fails with `ValueAfterTable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawMixerStripTomlDto")]
 pub struct MixerStripTomlDto {
@@ -1083,6 +1155,10 @@ pub struct MixerStripTomlDto {
     pub hpf_hz: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain_source: Option<SidechainSourceTomlDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<SendRoute>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_lanes: Vec<AutomationLaneSnapshot>,
 }
 
 impl MixerStripTomlDto {
@@ -1117,7 +1193,52 @@ impl MixerStripTomlDto {
             solo,
             hpf_hz: normalized_hpf,
             sidechain_source,
+            sends: Vec::new(),
+            automation_lanes: Vec::new(),
         })
+    }
+
+    pub fn with_sends(mut self, sends: Vec<SendRoute>) -> Result<Self, FormatError> {
+        let mut seen_buses = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(sends.len());
+        for send in sends {
+            let clean = SendRoute::new_for_source(
+                &self.track_id,
+                send.bus_track_id,
+                send.level_db,
+                send.pre_fader,
+            )?;
+            if !seen_buses.insert(clean.bus_track_id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "SendRoute.bus_track_id",
+                    id: clean.bus_track_id.to_string(),
+                });
+            }
+            normalized.push(clean);
+        }
+        self.sends = normalized;
+        Ok(self)
+    }
+
+    pub fn with_automation_lanes(
+        mut self,
+        automation_lanes: Vec<AutomationLaneSnapshot>,
+    ) -> Result<Self, FormatError> {
+        let mut seen_params = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(automation_lanes.len());
+        for lane in automation_lanes {
+            let clean =
+                AutomationLaneSnapshot::new(Arc::clone(&lane.target_param), lane.points.to_vec())?;
+            if !seen_params.insert(clean.target_param.to_string()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "AutomationLane.target_param",
+                    id: clean.target_param.to_string(),
+                });
+            }
+            normalized.push(clean);
+        }
+        self.automation_lanes = normalized;
+        Ok(self)
     }
 }
 
@@ -1133,7 +1254,9 @@ impl TryFrom<RawMixerStripTomlDto> for MixerStripTomlDto {
             raw.solo,
             raw.hpf_hz,
             raw.sidechain_source,
-        )
+        )?
+        .with_sends(raw.sends)?
+        .with_automation_lanes(raw.automation_lanes)
     }
 }
 
@@ -1157,7 +1280,10 @@ pub struct MixerTomlDto {
 }
 
 impl MixerTomlDto {
-    pub fn new(master: MasterBusTomlDto, strips: Vec<MixerStripTomlDto>) -> Result<Self, FormatError> {
+    pub fn new(
+        master: MasterBusTomlDto,
+        strips: Vec<MixerStripTomlDto>,
+    ) -> Result<Self, FormatError> {
         let mut dto = Self {
             schema_version: ISOR_SCHEMA_VERSION,
             master,
@@ -1183,15 +1309,19 @@ impl MixerTomlDto {
                     id: s.track_id.to_string(),
                 });
             }
-            normalized.push(MixerStripTomlDto::new(
-                s.track_id.clone(),
-                s.gain_db,
-                s.pan,
-                s.mute,
-                s.solo,
-                s.hpf_hz,
-                s.sidechain_source.clone(),
-            )?);
+            normalized.push(
+                MixerStripTomlDto::new(
+                    s.track_id.clone(),
+                    s.gain_db,
+                    s.pan,
+                    s.mute,
+                    s.solo,
+                    s.hpf_hz,
+                    s.sidechain_source.clone(),
+                )?
+                .with_sends(s.sends.clone())?
+                .with_automation_lanes(s.automation_lanes.clone())?,
+            );
         }
         self.strips = normalized;
         Ok(())
@@ -1528,8 +1658,12 @@ impl RackTomlDto {
         let mut fx_ids = BTreeSet::new();
         let mut normalized_fx = Vec::with_capacity(self.fx_chain.len());
         for fx in &self.fx_chain {
-            let clean_fx =
-                FxDeviceTomlDto::new(fx.id.clone(), fx.kind.clone(), fx.enabled, fx.params.clone())?;
+            let clean_fx = FxDeviceTomlDto::new(
+                fx.id.clone(),
+                fx.kind.clone(),
+                fx.enabled,
+                fx.params.clone(),
+            )?;
             if !fx_ids.insert(clean_fx.id.clone()) {
                 return Err(FormatError::DuplicateId {
                     kind: "DeviceId",
@@ -1546,12 +1680,8 @@ impl RackTomlDto {
             if mac.slot == 0 || mac.slot > MAX_MACRO_SLOTS || !slots.insert(mac.slot) {
                 return Err(FormatError::InvalidMacroSlot(mac.slot));
             }
-            let clean_mac = MacroSlotTomlDto::new(
-                mac.slot,
-                mac.label.clone(),
-                mac.value,
-                mac.targets.clone(),
-            )?;
+            let clean_mac =
+                MacroSlotTomlDto::new(mac.slot, mac.label.clone(), mac.value, mac.targets.clone())?;
             for target in &clean_mac.targets {
                 if let MacroTargetDevice::Fx(ref dev_id) = MacroTargetDevice::parse(&target.device)?
                     && !fx_ids.contains(dev_id)
@@ -1613,7 +1743,10 @@ impl RackTomlDto {
     }
 
     /// Projects a [`CoreRackSpec`] into a `0`-byte-drift deterministic `RackTomlDto`.
-    pub fn from_core_rack_spec(track_id: TrackId, spec: &CoreRackSpec) -> Result<Self, FormatError> {
+    pub fn from_core_rack_spec(
+        track_id: TrackId,
+        spec: &CoreRackSpec,
+    ) -> Result<Self, FormatError> {
         spec.validate()?;
         let instrument = InstrumentTomlDto::with_sfz(
             spec.instrument.kind.wire_id(),

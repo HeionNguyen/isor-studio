@@ -1,5 +1,6 @@
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -27,7 +28,18 @@ pub const MAX_BPM: f64 = 999.0;
 
 /// Symbolic musical pulse position (`960 PPQ` by default).
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct Tick(pub u64);
@@ -74,7 +86,18 @@ impl Tick {
 
 /// Audio frame position in interleaved/planar samples from session start (`0`).
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct SamplePos(pub u64);
@@ -126,16 +149,18 @@ impl SamplePos {
     }
 }
 
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema)]
 struct RawTimeSignature {
+    #[schemars(range(min = 1))]
     numerator: u8,
+    #[schemars(range(min = 1, max = 32))]
     denominator: u8,
 }
 
 /// Validated musical meter signature (`numerator / denominator`, e.g. `4/4`, `3/4`, `6/8`).
 ///
 /// Invariant: `numerator >= 1` and `denominator` is one of `1 | 2 | 4 | 8 | 16 | 32`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawTimeSignature", into = "RawTimeSignature")]
 pub struct TimeSignature {
     numerator: u8,
@@ -221,9 +246,13 @@ impl fmt::Display for TimeSignature {
 }
 
 /// 1-indexed musical position (`bar >= 1`, `beat >= 1`, `tick` sub-beat offset `0..ticks_per_beat`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 pub struct BarBeat {
+    #[schemars(range(min = 1))]
     pub bar: u32,
+    #[schemars(range(min = 1))]
     pub beat: u8,
     pub tick: u32,
 }
@@ -265,7 +294,7 @@ impl fmt::Display for BarBeat {
 }
 
 /// Piecewise-constant tempo and meter change anchored at a bar boundary.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TempoPoint {
     pub tick: Tick,
     pub bar: u32,
@@ -368,7 +397,10 @@ impl TempoMap {
 
         for pt in &points {
             Self::validate_bpm(pt.bpm)?;
-            TimeSignature::new(pt.time_signature.numerator(), pt.time_signature.denominator())?;
+            TimeSignature::new(
+                pt.time_signature.numerator(),
+                pt.time_signature.denominator(),
+            )?;
         }
 
         points.sort_by_key(|p| p.tick);
@@ -407,16 +439,15 @@ impl TempoMap {
                         ticks_per_beat: prev.time_signature.ticks_per_beat(ppq),
                     });
                 }
-                let bars_elapsed =
-                    (delta_ticks / prev_bar_ticks).min(u64::from(u32::MAX)) as u32;
-                let expected_bar = prev
-                    .bar
-                    .checked_add(bars_elapsed)
-                    .ok_or(CoreError::InvalidTempoPointBar {
-                        tick: pt.tick,
-                        expected_bar: u32::MAX,
-                        actual_bar: pt.bar,
-                    })?;
+                let bars_elapsed = (delta_ticks / prev_bar_ticks).min(u64::from(u32::MAX)) as u32;
+                let expected_bar =
+                    prev.bar
+                        .checked_add(bars_elapsed)
+                        .ok_or(CoreError::InvalidTempoPointBar {
+                            tick: pt.tick,
+                            expected_bar: u32::MAX,
+                            actual_bar: pt.bar,
+                        })?;
                 if pt.bar != expected_bar {
                     return Err(CoreError::InvalidTempoPointBar {
                         tick: pt.tick,

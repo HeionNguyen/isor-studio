@@ -1,12 +1,15 @@
 use std::fmt;
 use std::str::FromStr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
 /// Twelve-tone equal-temperament pitch class (`0..=11` semitones from `C`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 pub enum PitchClass {
     C = 0,
     Cs = 1,
@@ -106,7 +109,9 @@ impl FromStr for PitchClass {
 }
 
 /// 7-bit MIDI note pitch (`0..=127`, scientific pitch notation `C4 = 60`, `C1 = 24`, `A4 = 69`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "u8", into = "u8")]
 pub struct Pitch(u8);
 
@@ -232,7 +237,7 @@ impl FromStr for Pitch {
 }
 
 /// Canonical modal and tonal scale templates supported by Scale-Lock.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleMode {
     Ionian,
@@ -291,7 +296,7 @@ impl ScaleMode {
 }
 
 /// Musical key + mode + Scale-Lock configuration.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct Scale {
     pub root: PitchClass,
     pub mode: ScaleMode,

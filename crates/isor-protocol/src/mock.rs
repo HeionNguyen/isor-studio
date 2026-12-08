@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use crate::format::{
     MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
     validate_f32_range, validate_f64_range,
 };
+use crate::mcp::{ActionPill, QuickChoicePrompt};
 use crate::media::{
     AudioClipSnapshot, DecodedAudioBuffer, ExportFormat, ExportJob, ImportJob, ImportMediaKind,
     JobId, JobKind, JobProgress, JobStage, JobStatus, WaveformMipmap, format_stem_filename,
@@ -198,18 +199,29 @@ enum PendingMockJob {
     Export(ExportJob),
 }
 
+struct MockPreviewState {
+    doc: MockDocState,
+    summary: Arc<str>,
+    base_revision: RevisionId,
+    integrated_lufs: Option<f32>,
+    true_peak_dbtp: Option<f32>,
+    clipped_samples: u64,
+}
+
 struct MockInner {
     revision_id: RevisionId,
     is_playing: bool,
     loop_range: Option<LoopRange>,
     active_ab_slot: AbSlot,
     base_doc: MockDocState,
-    preview_doc: Option<(MockDocState, Arc<str>, RevisionId)>,
+    preview_doc: Option<MockPreviewState>,
     undo_stack: VecDeque<MockDocState>,
     redo_stack: Vec<MockDocState>,
     commands: Vec<ProjectCommand>,
     live_midi_records: Vec<LiveMidiRecord>,
     chat_requests: Vec<(TurnId, CrewChatRequest)>,
+    action_pills: Vec<ActionPill>,
+    quick_choices: Vec<QuickChoicePrompt>,
     manual_job_stepping: bool,
     import_jobs: Vec<ImportJob>,
     export_jobs: Vec<ExportJob>,
@@ -222,23 +234,23 @@ struct MockInner {
 impl MockInner {
     fn active_doc(&self) -> &MockDocState {
         if self.active_ab_slot == AbSlot::PreviewB
-            && let Some((ref preview, _, _)) = self.preview_doc
+            && let Some(ref preview) = self.preview_doc
         {
-            return preview;
+            return &preview.doc;
         }
         &self.base_doc
     }
 
     fn build_snapshot(&self) -> SessionViewSnapshot {
         let doc = self.active_doc();
-        let pending_diff = self.preview_doc.as_ref().map(|(_, summary, base_rev)| {
+        let pending_diff = self.preview_doc.as_ref().map(|preview| {
             Arc::new(MusicalDiffSummary {
-                base_revision: *base_rev,
+                base_revision: preview.base_revision,
                 preview_revision: self.revision_id,
-                summary: Arc::clone(summary),
-                integrated_lufs: None,
-                true_peak_dbtp: None,
-                clipped_samples: 0,
+                summary: Arc::clone(&preview.summary),
+                integrated_lufs: preview.integrated_lufs,
+                true_peak_dbtp: preview.true_peak_dbtp,
+                clipped_samples: preview.clipped_samples,
             })
         });
         let has_pending_preview = self.preview_doc.is_some();
@@ -278,11 +290,11 @@ impl MockInner {
         F: FnOnce(&mut MockDocState) -> Result<(), ProtocolError>,
     {
         if self.active_ab_slot == AbSlot::PreviewB
-            && let Some((ref mut preview, _, _)) = self.preview_doc
+            && let Some(ref mut preview) = self.preview_doc
         {
-            let mut next = preview.clone();
+            let mut next = preview.doc.clone();
             f(&mut next)?;
-            *preview = next;
+            preview.doc = next;
             return Ok(());
         }
         let mut next = self.base_doc.clone();
@@ -365,7 +377,10 @@ fn file_stem_or_default(path: &Path, fallback: &str) -> String {
     }
 }
 
-fn allocate_unique_track_id(tracks: &[Arc<TrackSnapshot>], base: &str) -> Result<TrackId, ProtocolError> {
+fn allocate_unique_track_id(
+    tracks: &[Arc<TrackSnapshot>],
+    base: &str,
+) -> Result<TrackId, ProtocolError> {
     let mut candidate = base.to_owned();
     let mut suffix = 2_u32;
     while tracks.iter().any(|t| t.id.as_str() == candidate) {
@@ -530,7 +545,11 @@ fn apply_mock_import_to_doc(
 
         let mut next_clips = track_list[target_idx].audio_clips.to_vec();
         next_clips.push(Arc::new(clip));
-        next_clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+        next_clips.sort_by(|a, b| {
+            a.start_tick
+                .cmp(&b.start_tick)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut updated_track = (*track_list[target_idx]).clone();
         updated_track.audio_clips = Arc::from(next_clips);
         updated_track.validate()?;
@@ -657,21 +676,26 @@ fn mock_rehumanize_note(
     let unit_v = ((h2 >> 40) as f64 / ((1_u64 << 24) - 1) as f64) * 2.0 - 1.0;
 
     let ticks_per_ms = (bpm.max(1.0) * f64::from(ppq.max(8))) / 60_000.0;
-    let delta_ticks =
-        (unit_t * f64::from(humanize.timing_ms) * f64::from(humanize.amount) * ticks_per_ms)
-            .round() as i64;
+    let delta_ticks = (unit_t
+        * f64::from(humanize.timing_ms)
+        * f64::from(humanize.amount)
+        * ticks_per_ms)
+        .round() as i64;
     let max_tick = clip_ticks.saturating_sub(1);
     let target_tick = if delta_ticks >= 0 {
         base_tick.as_u64().saturating_add(delta_ticks as u64)
     } else {
-        base_tick.as_u64().saturating_sub(delta_ticks.unsigned_abs())
+        base_tick
+            .as_u64()
+            .saturating_sub(delta_ticks.unsigned_abs())
     }
     .min(max_tick);
 
     let vel_span = 127.0 * (f64::from(humanize.velocity_pct) / 100.0) * f64::from(humanize.amount);
     let target_vel = (f64::from(base_vel) + unit_v * vel_span)
         .round()
-        .clamp(f64::from(MIN_MIDI_VELOCITY), f64::from(MAX_MIDI_VELOCITY)) as u8;
+        .clamp(f64::from(MIN_MIDI_VELOCITY), f64::from(MAX_MIDI_VELOCITY))
+        as u8;
 
     CompiledMidiNote {
         id: note.id,
@@ -691,7 +715,13 @@ fn mutate_mock_midi_clip<F>(
     f: F,
 ) -> Result<(), ProtocolError>
 where
-    F: FnOnce(&TrackSnapshot, &mut CompiledMidiClip, TimeSignature, isor_core::Scale, f64) -> Result<(), ProtocolError>,
+    F: FnOnce(
+        &TrackSnapshot,
+        &mut CompiledMidiClip,
+        TimeSignature,
+        isor_core::Scale,
+        f64,
+    ) -> Result<(), ProtocolError>,
 {
     let ts = doc.time_signature;
     let scale = doc.scale;
@@ -783,15 +813,31 @@ impl MockStudioBackend {
         let cap = event_capacity.max(1);
         let base_doc = MockDocState::from_snapshot(&initial_snapshot);
         let preview_doc = if initial_snapshot.has_pending_preview {
-            let summary = initial_snapshot
-                .pending_diff
-                .as_ref()
-                .map_or_else(|| Arc::from("Pending preview"), |d| Arc::clone(&d.summary));
-            Some((
-                base_doc.clone(),
+            let (summary, base_revision, integrated_lufs, true_peak_dbtp, clipped_samples) =
+                match initial_snapshot.pending_diff {
+                    Some(ref d) => (
+                        Arc::clone(&d.summary),
+                        d.base_revision,
+                        d.integrated_lufs,
+                        d.true_peak_dbtp,
+                        d.clipped_samples,
+                    ),
+                    None => (
+                        Arc::from("Pending preview"),
+                        initial_snapshot.revision_id,
+                        None,
+                        None,
+                        0,
+                    ),
+                };
+            Some(MockPreviewState {
+                doc: base_doc.clone(),
                 summary,
-                initial_snapshot.revision_id,
-            ))
+                base_revision,
+                integrated_lufs,
+                true_peak_dbtp,
+                clipped_samples,
+            })
         } else {
             None
         };
@@ -812,6 +858,8 @@ impl MockStudioBackend {
                 commands: Vec::new(),
                 live_midi_records: Vec::new(),
                 chat_requests: Vec::new(),
+                action_pills: Vec::new(),
+                quick_choices: Vec::new(),
                 manual_job_stepping: false,
                 import_jobs: Vec::new(),
                 export_jobs: Vec::new(),
@@ -874,7 +922,8 @@ impl MockStudioBackend {
             PendingMockJob::Import(job) => {
                 let media_kind = job.media_kind()?;
                 let sr = self.telemetry.sample_rate();
-                guard.mutate_target_doc(|doc| apply_mock_import_to_doc(doc, &job, media_kind, sr))?;
+                guard
+                    .mutate_target_doc(|doc| apply_mock_import_to_doc(doc, &job, media_kind, sr))?;
                 guard.revision_id = guard.revision_id.next();
                 let updated = guard.build_snapshot();
                 Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(updated));
@@ -886,7 +935,10 @@ impl MockStudioBackend {
                     100,
                     100,
                     1.0,
-                    format!("Imported {}", file_stem_or_default(&job.source_path, "media")),
+                    format!(
+                        "Imported {}",
+                        file_stem_or_default(&job.source_path, "media")
+                    ),
                     Vec::new(),
                 )?;
                 Self::broadcast(&mut guard, BackendEvent::JobProgressUpdated(done));
@@ -925,6 +977,64 @@ impl MockStudioBackend {
         lock_unpoisoned(&self.inner).cancelled_jobs.clone()
     }
 
+    pub fn emit_action_pill(&self, pill: ActionPill) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.action_pills.push(pill.clone());
+        Self::broadcast(&mut guard, BackendEvent::ActionPillAdded(pill));
+    }
+
+    pub fn emit_quick_choices(&self, prompt: QuickChoicePrompt) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.quick_choices.push(prompt.clone());
+        Self::broadcast(&mut guard, BackendEvent::QuickChoicesReported(prompt));
+    }
+
+    pub fn set_preview_acoustic_metrics(
+        &self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<(), ProtocolError> {
+        let normalized_lufs = match integrated_lufs {
+            Some(lufs) => {
+                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
+                Some(round_db_f32(lufs))
+            }
+            None => None,
+        };
+        let normalized_tp = match true_peak_dbtp {
+            Some(tp) => {
+                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
+                Some(round_db_f32(tp))
+            }
+            None => None,
+        };
+        let mut guard = lock_unpoisoned(&self.inner);
+        let Some(ref mut preview) = guard.preview_doc else {
+            return Err(ProtocolError::InvalidCommand(
+                "cannot update preview acoustic metrics when no preview branch is active"
+                    .to_owned(),
+            ));
+        };
+        preview.integrated_lufs = normalized_lufs;
+        preview.true_peak_dbtp = normalized_tp;
+        preview.clipped_samples = clipped_samples;
+        guard.revision_id = guard.revision_id.next();
+        let updated = guard.build_snapshot();
+        Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(updated));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn recorded_action_pills(&self) -> Vec<ActionPill> {
+        lock_unpoisoned(&self.inner).action_pills.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_quick_choices(&self) -> Vec<QuickChoicePrompt> {
+        lock_unpoisoned(&self.inner).quick_choices.clone()
+    }
+
     pub fn push_snapshot(&self, next: SessionViewSnapshot) {
         if topological_sidechain_order(&next.tracks).is_err() {
             return;
@@ -937,11 +1047,31 @@ impl MockStudioBackend {
         guard.active_ab_slot = next.active_ab_slot;
         guard.base_doc = MockDocState::from_snapshot(&next);
         guard.preview_doc = next.has_pending_preview.then(|| {
-            let summary = next
-                .pending_diff
-                .as_ref()
-                .map_or_else(|| Arc::from("Pending preview"), |d| Arc::clone(&d.summary));
-            (guard.base_doc.clone(), summary, next.revision_id)
+            let (summary, base_revision, integrated_lufs, true_peak_dbtp, clipped_samples) =
+                match next.pending_diff {
+                    Some(ref d) => (
+                        Arc::clone(&d.summary),
+                        d.base_revision,
+                        d.integrated_lufs,
+                        d.true_peak_dbtp,
+                        d.clipped_samples,
+                    ),
+                    None => (
+                        Arc::from("Pending preview"),
+                        next.revision_id,
+                        None,
+                        None,
+                        0,
+                    ),
+                };
+            MockPreviewState {
+                doc: guard.base_doc.clone(),
+                summary,
+                base_revision,
+                integrated_lufs,
+                true_peak_dbtp,
+                clipped_samples,
+            }
         });
         Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(next));
     }
@@ -1084,13 +1214,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 let next_name: Arc<str> = Arc::from(name.trim());
                 guard.mutate_target_doc(|doc| {
                     let mut list: Vec<Arc<TrackSnapshot>> = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.name = next_name;
                     *slot = Arc::new(updated);
@@ -1104,12 +1233,12 @@ impl StudioBackendHandle for MockStudioBackend {
             } => {
                 guard.mutate_target_doc(|doc| {
                     let mut list: Vec<Arc<TrackSnapshot>> = doc.tracks.to_vec();
-                    let from_idx = list
-                        .iter()
-                        .position(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
-                            kind: "TrackId",
-                            id: track_id.to_string(),
+                    let from_idx =
+                        list.iter().position(|t| t.id == *track_id).ok_or_else(|| {
+                            ProtocolError::NotFound {
+                                kind: "TrackId",
+                                id: track_id.to_string(),
+                            }
                         })?;
                     if *target_index >= list.len() {
                         return Err(ProtocolError::InvalidCommand(format!(
@@ -1136,12 +1265,25 @@ impl StudioBackendHandle for MockStudioBackend {
                         if t.id == *track_id {
                             continue;
                         }
-                        if t.sidechain
+                        let had_dangling_sc = t
+                            .sidechain
                             .as_ref()
-                            .is_some_and(|sc| sc.source_track_id == *track_id)
-                        {
+                            .is_some_and(|sc| sc.source_track_id == *track_id);
+                        let had_dangling_send = t.sends.iter().any(|s| s.bus_track_id == *track_id);
+                        if had_dangling_sc || had_dangling_send {
                             let mut cleaned = (**t).clone();
-                            cleaned.sidechain = None;
+                            if had_dangling_sc {
+                                cleaned.sidechain = None;
+                            }
+                            if had_dangling_send {
+                                let kept: Vec<_> = cleaned
+                                    .sends
+                                    .iter()
+                                    .filter(|s| s.bus_track_id != *track_id)
+                                    .cloned()
+                                    .collect();
+                                cleaned.sends = Arc::from(kept);
+                            }
                             list.push(Arc::new(cleaned));
                         } else {
                             list.push(Arc::clone(t));
@@ -1154,13 +1296,12 @@ impl StudioBackendHandle for MockStudioBackend {
             ProjectCommand::SetTrackMute { track_id, mute } => {
                 guard.mutate_target_doc(|doc| {
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.mute = *mute;
                     *slot = Arc::new(updated);
@@ -1171,13 +1312,12 @@ impl StudioBackendHandle for MockStudioBackend {
             ProjectCommand::SetTrackSolo { track_id, solo } => {
                 guard.mutate_target_doc(|doc| {
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.solo = *solo;
                     *slot = Arc::new(updated);
@@ -1190,13 +1330,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 let rounded = round_db_f32(*gain_db);
                 guard.mutate_target_doc(|doc| {
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.gain_db = rounded;
                     *slot = Arc::new(updated);
@@ -1209,13 +1348,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 let rounded = round_db_f32(*pan);
                 guard.mutate_target_doc(|doc| {
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.pan = rounded;
                     *slot = Arc::new(updated);
@@ -1233,13 +1371,12 @@ impl StudioBackendHandle for MockStudioBackend {
                 };
                 guard.mutate_target_doc(|doc| {
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.hpf_hz = normalized;
                     *slot = Arc::new(updated);
@@ -1269,17 +1406,110 @@ impl StudioBackendHandle for MockStudioBackend {
                         });
                     }
                     let mut list = doc.tracks.to_vec();
-                    let slot = list
-                        .iter_mut()
-                        .find(|t| t.id == *track_id)
-                        .ok_or_else(|| ProtocolError::NotFound {
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
                             kind: "TrackId",
                             id: track_id.to_string(),
-                        })?;
+                        }
+                    })?;
                     let mut updated = (**slot).clone();
                     updated.sidechain = sidechain.clone();
                     *slot = Arc::new(updated);
                     let _ = topological_sidechain_order(&list)?;
+                    doc.tracks = Arc::from(list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::SetTrackRegisterHint {
+                track_id,
+                register_hint,
+            } => {
+                let normalized_hint: Option<Arc<str>> = match register_hint {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err(ProtocolError::Format(FormatError::EmptyField {
+                                field: "track.register_hint",
+                            }));
+                        }
+                        Some(Arc::from(trimmed))
+                    }
+                    None => None,
+                };
+                guard.mutate_target_doc(|doc| {
+                    let mut list = doc.tracks.to_vec();
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        }
+                    })?;
+                    let mut updated = (**slot).clone();
+                    updated.register_hint = normalized_hint;
+                    updated.validate()?;
+                    *slot = Arc::new(updated);
+                    doc.tracks = Arc::from(list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::SetTrackSends { track_id, sends } => {
+                let mut seen_buses = BTreeSet::new();
+                for send in sends {
+                    send.validate_for_track(track_id)?;
+                    if !seen_buses.insert(send.bus_track_id.clone()) {
+                        return Err(ProtocolError::Format(FormatError::DuplicateId {
+                            kind: "SendRoute.bus_track_id",
+                            id: send.bus_track_id.to_string(),
+                        }));
+                    }
+                }
+                guard.mutate_target_doc(|doc| {
+                    for send in sends {
+                        if !doc.tracks.iter().any(|t| t.id == send.bus_track_id) {
+                            return Err(ProtocolError::NotFound {
+                                kind: "SendBusTrackId",
+                                id: send.bus_track_id.to_string(),
+                            });
+                        }
+                    }
+                    let mut list = doc.tracks.to_vec();
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        }
+                    })?;
+                    let mut updated = (**slot).clone();
+                    updated.sends = Arc::from(sends.clone());
+                    updated.validate()?;
+                    *slot = Arc::new(updated);
+                    doc.tracks = Arc::from(list);
+                    Ok(())
+                })?;
+            }
+            ProjectCommand::UpsertTrackAutomation { track_id, lane } => {
+                lane.validate()?;
+                guard.mutate_target_doc(|doc| {
+                    let mut list = doc.tracks.to_vec();
+                    let slot = list.iter_mut().find(|t| t.id == *track_id).ok_or_else(|| {
+                        ProtocolError::NotFound {
+                            kind: "TrackId",
+                            id: track_id.to_string(),
+                        }
+                    })?;
+                    let mut updated = (**slot).clone();
+                    let mut lanes = updated.automation_lanes.to_vec();
+                    if let Some(existing) = lanes
+                        .iter_mut()
+                        .find(|l| l.target_param == lane.target_param)
+                    {
+                        *existing = lane.clone();
+                    } else {
+                        lanes.push(lane.clone());
+                    }
+                    updated.automation_lanes = Arc::from(lanes);
+                    updated.validate()?;
+                    *slot = Arc::new(updated);
                     doc.tracks = Arc::from(list);
                     Ok(())
                 })?;
@@ -1364,8 +1594,7 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.mutate_target_doc(|doc| {
                     let ts = doc.time_signature;
                     let ticks_per_beat = ts.ticks_per_beat(doc.ppq);
-                    if chord.position.beat > ts.numerator()
-                        || chord.position.tick >= ticks_per_beat
+                    if chord.position.beat > ts.numerator() || chord.position.tick >= ticks_per_beat
                     {
                         return Err(ProtocolError::Core(isor_core::CoreError::InvalidBarBeat {
                             bar: chord.position.bar,
@@ -1409,18 +1638,16 @@ impl StudioBackendHandle for MockStudioBackend {
                 track_id,
                 score_dsl,
             } => {
-                let first_meaningful = score_dsl
-                    .lines()
-                    .enumerate()
-                    .find(|(_, line)| {
-                        let t = line.trim();
-                        !t.is_empty() && !t.starts_with('#')
-                    });
+                let first_meaningful = score_dsl.lines().enumerate().find(|(_, line)| {
+                    let t = line.trim();
+                    !t.is_empty() && !t.starts_with('#')
+                });
                 match first_meaningful {
                     Some((_, line)) if line.trim() == ISOR_SCORE_V1_HEADER => {}
                     Some((idx, line)) => {
                         let col = line.find(|c: char| !c.is_whitespace()).unwrap_or(0) as u32 + 1;
-                        let span = ScoreSpan::new(idx as u32 + 1, col, line.trim().len().max(1) as u32)?;
+                        let span =
+                            ScoreSpan::new(idx as u32 + 1, col, line.trim().len().max(1) as u32)?;
                         let diag = ScoreDiagnostic::new(
                             ScoreDiagnosticSeverity::Error,
                             ScoreDiagnosticKind::UnsupportedHeader,
@@ -1649,23 +1876,28 @@ impl StudioBackendHandle for MockStudioBackend {
                 note_id,
             } => {
                 guard.mutate_target_doc(|doc| {
-                    mutate_mock_midi_clip(doc, track_id, clip_id, |_track, clip, _ts, _scale, _bpm| {
-                        let prev_len = clip.notes.len();
-                        let filtered: Vec<CompiledMidiNote> = clip
-                            .notes
-                            .iter()
-                            .filter(|n| n.id != *note_id)
-                            .copied()
-                            .collect();
-                        if filtered.len() == prev_len {
-                            return Err(ProtocolError::NotFound {
-                                kind: "NoteId",
-                                id: note_id.to_string(),
-                            });
-                        }
-                        clip.notes = Arc::from(filtered);
-                        Ok(())
-                    })
+                    mutate_mock_midi_clip(
+                        doc,
+                        track_id,
+                        clip_id,
+                        |_track, clip, _ts, _scale, _bpm| {
+                            let prev_len = clip.notes.len();
+                            let filtered: Vec<CompiledMidiNote> = clip
+                                .notes
+                                .iter()
+                                .filter(|n| n.id != *note_id)
+                                .copied()
+                                .collect();
+                            if filtered.len() == prev_len {
+                                return Err(ProtocolError::NotFound {
+                                    kind: "NoteId",
+                                    id: note_id.to_string(),
+                                });
+                            }
+                            clip.notes = Arc::from(filtered);
+                            Ok(())
+                        },
+                    )
                 })?;
             }
             ProjectCommand::SetClipGrooveHumanize {
@@ -1688,19 +1920,26 @@ impl StudioBackendHandle for MockStudioBackend {
                     None => None,
                 };
                 guard.mutate_target_doc(|doc| {
-                    mutate_mock_midi_clip(doc, track_id, clip_id, |_track, clip, ts, _scale, bpm| {
-                        let clip_ticks = clip.clip_duration_ticks(ts);
-                        clip.groove = normalized_groove;
-                        clip.humanize = *humanize;
-                        let mut notes: Vec<CompiledMidiNote> = clip
-                            .notes
-                            .iter()
-                            .map(|n| mock_rehumanize_note(n, *humanize, bpm, clip.ppq, clip_ticks))
-                            .collect();
-                        notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
-                        clip.notes = Arc::from(notes);
-                        Ok(())
-                    })
+                    mutate_mock_midi_clip(
+                        doc,
+                        track_id,
+                        clip_id,
+                        |_track, clip, ts, _scale, bpm| {
+                            let clip_ticks = clip.clip_duration_ticks(ts);
+                            clip.groove = normalized_groove;
+                            clip.humanize = *humanize;
+                            let mut notes: Vec<CompiledMidiNote> = clip
+                                .notes
+                                .iter()
+                                .map(|n| {
+                                    mock_rehumanize_note(n, *humanize, bpm, clip.ppq, clip_ticks)
+                                })
+                                .collect();
+                            notes.sort_by_key(|n| (n.start_tick, n.pitch, n.id));
+                            clip.notes = Arc::from(notes);
+                            Ok(())
+                        },
+                    )
                 })?;
             }
             ProjectCommand::SetTrackRack { track_id, rack } => {
@@ -1825,8 +2064,11 @@ impl StudioBackendHandle for MockStudioBackend {
                             }
                             None => chain.push(fx.clone()),
                         }
-                        *rack =
-                            CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+                        *rack = CoreRackSpec::new(
+                            rack.instrument.clone(),
+                            chain,
+                            rack.macros.to_vec(),
+                        )?;
                         Ok(())
                     })
                 })?;
@@ -1861,7 +2103,8 @@ impl StudioBackendHandle for MockStudioBackend {
                                 .collect();
                             binding.targets = Arc::from(kept);
                         }
-                        *rack = CoreRackSpec::new(rack.instrument.clone(), next_chain, next_macros)?;
+                        *rack =
+                            CoreRackSpec::new(rack.instrument.clone(), next_chain, next_macros)?;
                         Ok(())
                     })
                 })?;
@@ -1874,13 +2117,14 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.mutate_target_doc(|doc| {
                     mutate_mock_track_rack(doc, track_id, |rack| {
                         let mut chain = rack.fx_chain.to_vec();
-                        let from_idx = chain
-                            .iter()
-                            .position(|f| f.id == *device_id)
-                            .ok_or_else(|| ProtocolError::NotFound {
-                                kind: "DeviceId",
-                                id: device_id.to_string(),
-                            })?;
+                        let from_idx =
+                            chain
+                                .iter()
+                                .position(|f| f.id == *device_id)
+                                .ok_or_else(|| ProtocolError::NotFound {
+                                    kind: "DeviceId",
+                                    id: device_id.to_string(),
+                                })?;
                         if *target_index >= chain.len() {
                             return Err(ProtocolError::InvalidCommand(format!(
                                 "FX reorder index {target_index} out of bounds ({})",
@@ -1889,8 +2133,11 @@ impl StudioBackendHandle for MockStudioBackend {
                         }
                         let item = chain.remove(from_idx);
                         chain.insert(*target_index, item);
-                        *rack =
-                            CoreRackSpec::new(rack.instrument.clone(), chain, rack.macros.to_vec())?;
+                        *rack = CoreRackSpec::new(
+                            rack.instrument.clone(),
+                            chain,
+                            rack.macros.to_vec(),
+                        )?;
                         Ok(())
                     })
                 })?;
@@ -1903,13 +2150,14 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.mutate_target_doc(|doc| {
                     mutate_mock_track_rack(doc, track_id, |rack| {
                         let mut chain = rack.fx_chain.to_vec();
-                        let fx_slot = chain
-                            .iter_mut()
-                            .find(|f| f.id == *device_id)
-                            .ok_or_else(|| ProtocolError::NotFound {
-                                kind: "DeviceId",
-                                id: device_id.to_string(),
-                            })?;
+                        let fx_slot =
+                            chain
+                                .iter_mut()
+                                .find(|f| f.id == *device_id)
+                                .ok_or_else(|| ProtocolError::NotFound {
+                                    kind: "DeviceId",
+                                    id: device_id.to_string(),
+                                })?;
                         fx_slot.enabled = *enabled;
                         rack.fx_chain = Arc::from(chain);
                         Ok(())
@@ -1939,13 +2187,14 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.mutate_target_doc(|doc| {
                     mutate_mock_track_rack(doc, track_id, |rack| {
                         let mut chain = rack.fx_chain.to_vec();
-                        let fx_slot = chain
-                            .iter_mut()
-                            .find(|f| f.id == *device_id)
-                            .ok_or_else(|| ProtocolError::NotFound {
-                                kind: "DeviceId",
-                                id: device_id.to_string(),
-                            })?;
+                        let fx_slot =
+                            chain
+                                .iter_mut()
+                                .find(|f| f.id == *device_id)
+                                .ok_or_else(|| ProtocolError::NotFound {
+                                    kind: "DeviceId",
+                                    id: device_id.to_string(),
+                                })?;
                         fx_slot.params.insert(key, rounded);
                         rack.fx_chain = Arc::from(chain);
                         Ok(())
@@ -2122,7 +2371,11 @@ impl StudioBackendHandle for MockStudioBackend {
                     } else {
                         clips.push(Arc::new(clip.clone()));
                     }
-                    clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+                    clips.sort_by(|a, b| {
+                        a.start_tick
+                            .cmp(&b.start_tick)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
                     let mut updated_track = (**track_slot).clone();
                     updated_track.audio_clips = Arc::from(clips);
                     updated_track.validate()?;
@@ -2263,9 +2516,16 @@ impl StudioBackendHandle for MockStudioBackend {
                 if guard.preview_doc.is_none() {
                     let fork = guard.base_doc.clone();
                     let base_rev = guard.revision_id;
-                    guard.preview_doc = Some((fork, label, base_rev));
-                } else if let Some((_, ref mut existing_label, _)) = guard.preview_doc {
-                    *existing_label = label;
+                    guard.preview_doc = Some(MockPreviewState {
+                        doc: fork,
+                        summary: label,
+                        base_revision: base_rev,
+                        integrated_lufs: None,
+                        true_peak_dbtp: None,
+                        clipped_samples: 0,
+                    });
+                } else if let Some(ref mut preview) = guard.preview_doc {
+                    preview.summary = label;
                 }
                 guard.active_ab_slot = AbSlot::PreviewB;
             }
@@ -2276,9 +2536,9 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.active_ab_slot = guard.active_ab_slot.toggle();
             }
             ProjectCommand::AcceptPreview => {
-                if let Some((preview, _, _)) = guard.preview_doc.take() {
+                if let Some(preview) = guard.preview_doc.take() {
                     guard.record_undo();
-                    guard.base_doc = preview;
+                    guard.base_doc = preview.doc;
                 }
                 guard.active_ab_slot = AbSlot::OriginalA;
             }
