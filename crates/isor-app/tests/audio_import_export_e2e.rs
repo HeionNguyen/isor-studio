@@ -11,28 +11,30 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
+    point, px, size, Bounds, Entity, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
 };
-use isor_core::{DEFAULT_SAMPLE_RATE, Tick, TrackId};
+use isor_core::{SamplePos, Tick, TrackId, DEFAULT_SAMPLE_RATE};
 use isor_engine::{AudioEngine, AudioHostMode, OfflineBounce};
 use isor_protocol::{
-    ASSETS_DIR, ASSETS_MANIFEST_FILE, AbSlot, BackendEvent, CANONICAL_MIPMAP_FACTORS, EngineBridge,
-    ExportBarRange, ExportFormat, ExportJob, ImportJob, JobId, JobStatus, OfflineRenderBuffer,
-    ProjectCommand, RealtimeTelemetryReader, ScoreClipMode, StereoPeakRms, StudioBackendHandle,
-    TrackKind, WavBitDepth, format_stem_filename,
+    format_stem_filename, AbSlot, BackendEvent, EngineBridge, ExportBarRange, ExportFormat,
+    ExportJob, ImportJob, JobId, JobStage, JobStatus, LiveMidiMessage, LiveMidiSource,
+    OfflineRenderBuffer, ProjectCommand, ProtocolError, RealtimeTelemetryReader, ScoreClipMode,
+    SessionViewSnapshot, StereoPeakRms, StudioBackendHandle, TrackKind, TransportMeta, WavBitDepth,
+    ASSETS_DIR, ASSETS_MANIFEST_FILE, CANONICAL_MIPMAP_FACTORS,
 };
 use isor_session::{
-    SessionBackend, SessionStore, build_demo_core_rack_session, decode_audio_bytes_to_planar_f32,
-    encode_wav_stereo, load_isor_folder,
+    build_demo_core_rack_session, decode_audio_bytes_to_planar_f32, encode_wav_stereo,
+    load_isor_folder, SessionBackend, SessionStore,
 };
 use isor_workspace::{
-    DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX, DEFAULT_WORKSPACE_WINDOW_WIDTH_PX, EXPORT_DIALOG_SELECTOR,
-    EXPORT_FMT_FLAC_24_SELECTOR, EXPORT_START_BTN_SELECTOR, IsorWorkspace,
-    register_workspace_keybindings,
+    register_workspace_keybindings, IsorWorkspace, DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX,
+    DEFAULT_WORKSPACE_WINDOW_WIDTH_PX, EXPORT_CANCEL_BTN_SELECTOR, EXPORT_DIALOG_SELECTOR,
+    EXPORT_FMT_FLAC_24_SELECTOR, EXPORT_START_BTN_SELECTOR,
 };
 
 static E2E_MEDIA_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -474,6 +476,192 @@ fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
     vcx.run_until_parked();
 }
 
+fn wait_for_workspace_media_idle(view: &Entity<IsorWorkspace>, vcx: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view.read_with(vcx, |ws, _| ws.in_flight_media_dispatches() > 0) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for in-flight workspace media dispatches to finish"
+        );
+        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    vcx.run_until_parked();
+}
+
+struct RenderGateState {
+    arm_gate: bool,
+    entered: bool,
+    released: bool,
+    cancelled_in_callback: bool,
+}
+
+struct GatedOfflineEngineBridge {
+    inner: Arc<AudioEngine>,
+    gate: Arc<(Mutex<RenderGateState>, Condvar)>,
+}
+
+impl GatedOfflineEngineBridge {
+    fn new(inner: Arc<AudioEngine>) -> Self {
+        Self {
+            inner,
+            gate: Arc::new((
+                Mutex::new(RenderGateState {
+                    arm_gate: true,
+                    entered: false,
+                    released: false,
+                    cancelled_in_callback: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn wait_until_render_entered(&self) {
+        let (lock, cvar) = &*self.gate;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guard = lock.lock().expect("render gate lock");
+        while !guard.entered {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for render_offline_master to enter render loop");
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, remaining)
+                .expect("render gate condvar wait");
+            guard = next_guard;
+        }
+    }
+
+    fn release_gate(&self) {
+        let (lock, cvar) = &*self.gate;
+        let mut guard = lock.lock().expect("render gate lock");
+        guard.released = true;
+        cvar.notify_all();
+    }
+
+    fn disarm_gate(&self) {
+        let (lock, cvar) = &*self.gate;
+        let mut guard = lock.lock().expect("render gate lock");
+        guard.arm_gate = false;
+        guard.released = true;
+        cvar.notify_all();
+    }
+
+    fn cancelled_in_callback(&self) -> bool {
+        let (lock, _) = &*self.gate;
+        lock.lock().expect("render gate lock").cancelled_in_callback
+    }
+}
+
+impl EngineBridge for GatedOfflineEngineBridge {
+    fn telemetry(&self) -> Arc<dyn RealtimeTelemetryReader> {
+        self.inner.telemetry()
+    }
+
+    fn sync_session_graphs(
+        &self,
+        base_snapshot: &SessionViewSnapshot,
+        preview_snapshot: Option<&SessionViewSnapshot>,
+        active_slot: AbSlot,
+    ) -> Result<(), ProtocolError> {
+        self.inner
+            .sync_session_graphs(base_snapshot, preview_snapshot, active_slot)
+    }
+
+    fn apply_transport(
+        &self,
+        transport: &TransportMeta,
+        seek: Option<SamplePos>,
+    ) -> Result<(), ProtocolError> {
+        self.inner.apply_transport(transport, seek)
+    }
+
+    fn set_active_ab_slot(&self, slot: AbSlot) -> Result<(), ProtocolError> {
+        self.inner.set_active_ab_slot(slot)
+    }
+
+    fn send_live_midi(
+        &self,
+        target_track_id: Option<&TrackId>,
+        target_track_index: Option<u16>,
+        message: LiveMidiMessage,
+        source: LiveMidiSource,
+    ) -> Result<(), ProtocolError> {
+        self.inner
+            .send_live_midi(target_track_id, target_track_index, message, source)
+    }
+
+    fn render_offline_master(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<OfflineRenderBuffer, ProtocolError> {
+        if !on_progress(0, frame_count) {
+            let (lock, _) = &*self.gate;
+            lock.lock().expect("render gate lock").cancelled_in_callback = true;
+            return Err(ProtocolError::InvalidCommand("cancelled".to_owned()));
+        }
+
+        let gated = {
+            let (lock, cvar) = &*self.gate;
+            let mut guard = lock.lock().expect("render gate lock");
+            if guard.arm_gate {
+                guard.entered = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !guard.released {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("timed out waiting for render gate release");
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, remaining)
+                        .expect("render gate condvar wait");
+                    guard = next_guard;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if gated && !on_progress(frame_count / 2, frame_count) {
+            let (lock, _) = &*self.gate;
+            lock.lock().expect("render gate lock").cancelled_in_callback = true;
+            return Err(ProtocolError::InvalidCommand("cancelled".to_owned()));
+        }
+
+        self.inner.render_offline_master(
+            snapshot,
+            sample_rate,
+            start_sample,
+            frame_count,
+            on_progress,
+        )
+    }
+
+    fn render_offline_stems(
+        &self,
+        snapshot: &SessionViewSnapshot,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: u64,
+        include_master_bus: bool,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<Vec<(TrackId, OfflineRenderBuffer)>, ProtocolError> {
+        self.inner.render_offline_stems(
+            snapshot,
+            sample_rate,
+            start_sample,
+            frame_count,
+            include_master_bus,
+            on_progress,
+        )
+    }
+}
+
 #[gpui::test]
 fn headless_gpui_workspace_imports_media_renders_waveforms_and_exports_flac_via_real_backend(
     cx: &mut TestAppContext,
@@ -503,11 +691,11 @@ fn headless_gpui_workspace_imports_media_renders_waveforms_and_exports_flac_via_
     ));
     vcx.run_until_parked();
 
-    // 1. Dispatch real WAV import via IsorWorkspace -> cx.background_executor() -> SessionBackend.
+    // 1. Dispatch real WAV import via IsorWorkspace -> dedicated media worker -> SessionBackend.
     view.update(vcx, |ws, cx| {
         ws.import_media_paths(vec![source_wav.clone()], None, Tick::ZERO, cx);
     });
-    vcx.run_until_parked();
+    wait_for_workspace_media_idle(&view, vcx);
 
     let (probe_zoom_out, mipmap_bucket_out) = view.read_with(vcx, |ws, _| {
         assert_eq!(ws.snapshot().tracks.len(), 5);
@@ -554,6 +742,7 @@ fn headless_gpui_workspace_imports_media_renders_waveforms_and_exports_flac_via_
     vcx.run_until_parked();
 
     click_selector(vcx, EXPORT_START_BTN_SELECTOR);
+    wait_for_workspace_media_idle(&view, vcx);
 
     let export_progress = view.read_with(vcx, |ws, _| {
         ws.export_dialog_state()
@@ -576,4 +765,178 @@ fn headless_gpui_workspace_imports_media_renders_waveforms_and_exports_flac_via_
     assert_eq!(decoded_flac.sample_rate, sr);
     assert_eq!(decoded_flac.channels, 2);
     assert!(decoded_flac.planar[0].len() > sr as usize);
+}
+
+#[gpui::test]
+fn headless_gpui_workspace_cancels_in_flight_real_session_export_without_partial_output(
+    cx: &mut TestAppContext,
+) {
+    cx.update(register_workspace_keybindings);
+
+    let sr = DEFAULT_SAMPLE_RATE;
+    let tmp = TempMediaDir::new("gpui_cancel_e2e");
+
+    let demo = build_demo_core_rack_session(sr).expect("build demo session");
+    let engine = Arc::new(AudioEngine::start_headless(sr).expect("start headless AudioEngine"));
+    let gated_bridge = Arc::new(GatedOfflineEngineBridge::new(Arc::clone(&engine)));
+    let backend = SessionBackend::from_store_with_engine_bridge(
+        SessionStore::new(demo),
+        Arc::clone(&gated_bridge) as Arc<dyn EngineBridge>,
+    );
+    let initial_snapshot = backend.snapshot();
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::new(backend.clone(), initial_snapshot, window, cx)
+        });
+    vcx.simulate_resize(size(
+        px(DEFAULT_WORKSPACE_WINDOW_WIDTH_PX),
+        px(DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX),
+    ));
+    vcx.run_until_parked();
+
+    // 1. Open Export dialog, configure output path and bar range, and start export.
+    vcx.simulate_keystrokes("cmd-shift-e");
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.is_export_dialog_open()));
+
+    let cancelled_out_path = tmp.path("cancelled_master_24.wav");
+    view.update(vcx, |ws, cx| {
+        ws.set_export_format(
+            ExportFormat::MasterWav {
+                bit_depth: WavBitDepth::Pcm24,
+            },
+            cx,
+        );
+        ws.set_export_output_path(cancelled_out_path.clone(), cx);
+        ws.set_export_bar_range(Some(ExportBarRange::new(1, 2).expect("bar 1..2")), cx);
+    });
+    vcx.run_until_parked();
+
+    click_selector(vcx, EXPORT_START_BTN_SELECTOR);
+
+    // 2. Confirm the media worker thread entered `render_offline_master` while the dialog shows running.
+    gated_bridge.wait_until_render_entered();
+    let cancelled_job_id = view.read_with(vcx, |ws, _| {
+        assert!(
+            ws.export_dialog_state().is_job_running(),
+            "ExportDialogState must report running while offline render is blocked"
+        );
+        assert!(
+            ws.has_in_flight_media_dispatch(),
+            "workspace must track in-flight media dispatch"
+        );
+        ws.export_dialog_state()
+            .active_job_id
+            .expect("active_job_id while export is running")
+    });
+
+    // 3. While offline rendering is blocked on the media worker thread, dispatch a control-plane
+    //    command (`SetPlaying(true)`) AND click Cancel (`CancelJob`) before releasing the render gate.
+    view.update(vcx, |ws, cx| {
+        ws.dispatch_project_command(ProjectCommand::SetPlaying(true), cx);
+    });
+    click_selector(vcx, EXPORT_CANCEL_BTN_SELECTOR);
+
+    view.read_with(vcx, |ws, _| {
+        assert!(
+            ws.is_playing(),
+            "control-plane SetPlaying(true) must complete while ExportMedia is blocked"
+        );
+        assert!(
+            ws.has_in_flight_media_dispatch(),
+            "ExportMedia must still be blocked at the render gate before release"
+        );
+    });
+
+    // 4. Release the render gate, wait for the media thread to finish, and verify clean cancellation.
+    gated_bridge.release_gate();
+    wait_for_workspace_media_idle(&view, vcx);
+
+    assert!(
+        gated_bridge.cancelled_in_callback(),
+        "CancelJob must flip SessionBackend cancellation flag before render gate releases"
+    );
+    assert!(
+        !cancelled_out_path.exists(),
+        "cancelled export must abort before writing output file at {}",
+        cancelled_out_path.display()
+    );
+
+    view.read_with(vcx, |ws, _| {
+        assert!(ws.is_playing());
+        assert_eq!(ws.in_flight_media_dispatches(), 0);
+        assert!(ws.last_error().is_none());
+        let dialog = ws.export_dialog_state();
+        assert_eq!(dialog.active_job_id, None);
+        assert!(!dialog.is_job_running());
+        let prog = dialog
+            .job_progress
+            .as_ref()
+            .expect("cancelled export must report terminal JobProgressUpdated");
+        assert_eq!(prog.job_id, cancelled_job_id);
+        assert_eq!(prog.status, JobStatus::Cancelled);
+        assert_eq!(prog.stage, JobStage::Cancelled);
+        assert!(prog.output_paths.is_empty());
+    });
+
+    // 5. Run a real completed export, then dispatch a late CancelJob for that completed job ID
+    //    and confirm the completed progress is never clobbered by a fabricated Cancelled event.
+    gated_bridge.disarm_gate();
+    let completed_out_path = tmp.path("completed_master_24.wav");
+    view.update(vcx, |ws, cx| {
+        ws.set_export_output_path(completed_out_path.clone(), cx);
+    });
+    vcx.run_until_parked();
+
+    let completed_job_id = view
+        .update(vcx, |ws, cx| ws.start_export(cx))
+        .expect("start second real export after cancellation");
+    wait_for_workspace_media_idle(&view, vcx);
+
+    assert!(
+        completed_out_path.is_file(),
+        "expected completed export file at {}",
+        completed_out_path.display()
+    );
+    view.read_with(vcx, |ws, _| {
+        let dialog = ws.export_dialog_state();
+        assert_eq!(dialog.active_job_id, None);
+        let prog = dialog
+            .job_progress
+            .as_ref()
+            .expect("completed export progress");
+        assert_eq!(prog.job_id, completed_job_id);
+        assert_eq!(prog.status, JobStatus::Completed);
+        assert_eq!(
+            prog.output_paths.as_ref(),
+            std::slice::from_ref(&completed_out_path)
+        );
+    });
+
+    view.update(vcx, |ws, cx| {
+        ws.dispatch_project_command(
+            ProjectCommand::CancelJob {
+                job_id: completed_job_id,
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |ws, _| {
+        assert!(ws.last_error().is_none());
+        let prog = ws
+            .export_dialog_state()
+            .job_progress
+            .as_ref()
+            .expect("completed export progress preserved after late CancelJob");
+        assert_eq!(prog.job_id, completed_job_id);
+        assert_eq!(prog.status, JobStatus::Completed);
+        assert_eq!(prog.stage, JobStage::Completed);
+        assert_eq!(
+            prog.output_paths.as_ref(),
+            std::slice::from_ref(&completed_out_path)
+        );
+    });
 }
