@@ -100,9 +100,10 @@ impl From<SessionError> for ProtocolError {
                 "TOML serialize error for {}: {source}",
                 path.display()
             )),
-            SessionError::MediaDecode { path, reason } => {
-                Self::Persistence(format!("media decode error in {}: {reason}", path.display()))
-            }
+            SessionError::MediaDecode { path, reason } => Self::Persistence(format!(
+                "media decode error in {}: {reason}",
+                path.display()
+            )),
             SessionError::MediaEncode { reason } => {
                 Self::Persistence(format!("media encode error: {reason}"))
             }
