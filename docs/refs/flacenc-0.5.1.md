@@ -95,7 +95,13 @@ pub fn encode_flac_24bit_interleaved_f32(
         .into_verified()
         .map_err(|(_, e)| e.to_string())?;
     let source = MemSource::from_samples(&samples_i32, channels, 24, sample_rate);
-    let flac_stream = flacenc::encode_with_fixed_block_size(&cfg, source, cfg.block_size)
+    let mut flac_stream = flacenc::encode_with_fixed_block_size(&cfg, source, cfg.block_size)
+        .map_err(|e| e.to_string())?;
+    // RFC 9639 §8.2: fixed-blocksize streams must advertise `min_block_size == max_block_size == block_size`
+    // even when the trailing partial frame is shorter.
+    flac_stream
+        .stream_info_mut()
+        .set_block_sizes(cfg.block_size, cfg.block_size)
         .map_err(|e| e.to_string())?;
 
     let mut sink = ByteSink::new();
@@ -117,3 +123,4 @@ pub fn encode_flac_24bit_interleaved_f32(
 3. **Config verification error tuple:** `config::Encoder::into_verified()` returns `Result<Verified<Encoder>, (Encoder, VerifyError)>` — destructure `(_, err)` in `.map_err(...)`.
 4. **Thread control:** Default `config::Encoder::default()` uses `multithread = true` (via `rayon`). Set `cfg.multithread = false` before `into_verified()` if deterministic single-threaded export is desired.
 5. **Offline export only:** `flacenc` allocates frames and runs LPC/Rice encoding; invoke exclusively on background export threads, never on the CoreAudio real-time callback.
+6. **RFC 9639 §8.2 fixed-blocksize `StreamInfo` normalization (`Slice 05`):** When `num_frames % cfg.block_size != 0`, `encode_with_fixed_block_size` shrinks `stream_info.min_block_size` to the trailing partial frame's sample count. That violates RFC 9639 §8.2 for fixed-blocksize FLAC streams and causes strict decoders (`symphonia 0.6.1`) to reject the stream. Always restore `flac_stream.stream_info_mut().set_block_sizes(cfg.block_size, cfg.block_size)?` before calling `flac_stream.write(&mut sink)`.
