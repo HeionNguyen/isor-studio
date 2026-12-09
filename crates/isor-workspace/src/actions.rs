@@ -43,7 +43,7 @@ pub const KEY_CONTEXT_WORKSPACE: &str = "IsorWorkspace";
 pub const KEY_CONTEXT_PENDING_PREVIEW: &str = "HasPendingPreview";
 
 /// Key context tag attached to the Zone 4 Studio Crew chat input field.
-pub const KEY_CONTEXT_CHAT_INPUT: &str = "ChatInput";
+pub use isor_chat_ui::KEY_CONTEXT_CHAT_INPUT;
 
 /// Key context flag added when `Cmd+K` Mac musical typing is armed.
 pub const KEY_CONTEXT_COMPUTER_KEYBOARD: &str = "ComputerKeyboard";

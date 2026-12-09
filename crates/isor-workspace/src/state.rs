@@ -1,9 +1,14 @@
 use isor_core::{
     BarBeat, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, SamplePos, ScaleMode, TempoMap, TimeSignature,
 };
-use isor_protocol::{CrewChatRequest, CrewRole, SessionViewSnapshot, TurnId};
+use isor_protocol::SessionViewSnapshot;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use isor_chat_ui::{
+    ChatEntry, ChatFeedState, QuickChoiceSelection, crew_role_tag, match_mention_candidates,
+    parse_crew_chat_request,
+};
 
 /// Zone 1 fixed height in logical pixels (`44px`).
 pub const TOP_BAR_HEIGHT_PX: f32 = 44.0;
@@ -12,7 +17,7 @@ pub const TRACK_HEADER_WIDTH_PX: f32 = 200.0;
 /// Zone 3 default collapsible bottom inspector drawer height in logical pixels (`280px`).
 pub const BOTTOM_DRAWER_HEIGHT_PX: f32 = 280.0;
 /// Zone 4 default collapsible right Studio Crew dock width in logical pixels (`360px`).
-pub const CREW_DOCK_WIDTH_PX: f32 = 360.0;
+pub const CREW_DOCK_WIDTH_PX: f32 = isor_chat_ui::DEFAULT_CREW_DOCK_WIDTH_PX;
 /// Default horizontal zoom scale in pixels per bar.
 pub const DEFAULT_PIXELS_PER_BAR: f32 = 48.0;
 /// Minimum horizontal zoom scale in pixels per bar.
@@ -178,64 +183,6 @@ fn validate_metric(
     Ok(())
 }
 
-/// Entry rendered in the Zone 4 Studio Crew conversation feed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChatEntry {
-    UserPrompt {
-        prompt: String,
-        target: Option<CrewRole>,
-    },
-    CrewTurn {
-        turn_id: TurnId,
-        role: CrewRole,
-        completed: bool,
-    },
-    Diagnostic {
-        message: String,
-    },
-}
-
-/// Parses optional leading `@producer` / `@composer` / `@sound` / `@mixer` role tag from user input.
-#[must_use]
-pub fn parse_crew_chat_request(
-    raw_input: &str,
-    fallback_target: Option<CrewRole>,
-) -> Option<CrewChatRequest> {
-    let trimmed = raw_input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let prefixes = [
-        ("@producer", CrewRole::Producer),
-        ("@composer", CrewRole::Composer),
-        ("@sound", CrewRole::Sound),
-        ("@mixer", CrewRole::Mixer),
-    ];
-
-    for (tag, role) in prefixes {
-        if let Some(rest) = trimmed.strip_prefix(tag)
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            let body = rest.trim();
-            let prompt = if body.is_empty() {
-                trimmed.to_owned()
-            } else {
-                body.to_owned()
-            };
-            return Some(CrewChatRequest {
-                prompt,
-                explicit_target: Some(role),
-            });
-        }
-    }
-
-    Some(CrewChatRequest {
-        prompt: trimmed.to_owned(),
-        explicit_target: fallback_target,
-    })
-}
-
 /// Computes total visible arrangement bars using widened `u64`/`i64` arithmetic (never overflows `u32`).
 #[must_use]
 pub fn compute_timeline_bar_span(snapshot: &SessionViewSnapshot) -> u64 {
@@ -326,17 +273,6 @@ pub fn format_playhead_clocks(
     let wall_text = format!("{mins:02}:{secs:02}.{tenths}");
 
     (bar_beat, bbt_text, wall_text)
-}
-
-/// Formats CrewRole tag for UI pills.
-#[must_use]
-pub const fn crew_role_tag(role: CrewRole) -> &'static str {
-    match role {
-        CrewRole::Producer => "@producer",
-        CrewRole::Composer => "@composer",
-        CrewRole::Sound => "@sound",
-        CrewRole::Mixer => "@mixer",
-    }
 }
 
 /// Formats [`ScaleMode`] display label for Zone 1 Key/Scale-Lock badge.
