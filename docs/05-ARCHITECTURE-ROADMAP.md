@@ -53,11 +53,11 @@ Tài liệu này chia nhỏ quá trình xây dựng `isor-studio` (từ nền m�
 
 ## Giai đoạn M2 — Đột phá Tầng Agentic (`Studio Crew` + `ACP` + `Musical Diff`)
 
-### `Slice 06` (`feat/musical-sieve-and-mcp-tools`) — Bộ lọc `Musical Context Sieve` & Máy chủ `isor-mcp` / `isor-cli`
-- **Shared Contracts (`isor-protocol`):** Khóa toàn bộ 18 schema công cụ MCP/CLI phân quyền theo 4 vai trò.
-- **Backend & Audio Runtime (`isor-harness`, `isor-cli`):** Cài đặt bộ lọc tất định `Musical Context Sieve` (`<20ms`, `<= 400 tokens`), máy chủ nhúng `rmcp` cưỡng chế quyền ghi file độc quyền trên nhánh `preview_state`, và nhị phân `isor-cli` giao tiếp qua Unix Domain Socket.
-- **GPUI Desktop UI (`isor-chat-ui`):** Khung hiển thị các thẻ **Action Pills** tương tác (bấm vào thẻ dời vùng chọn tới đúng ô nhịp) và thanh **Sticky Musical Diff A/B Bar** (`A <-> B`, `Accept`, `Revert`).
-- **Cổng nghiệm thu:** Kiểm thử bảo mật phân quyền xác nhận `@composer` bị từ chối tức thì nếu cố gọi tool của `@sound` hoặc ghi vào `mixer.toml`; thời gian chạy Sieve trên dự án 32 rãnh `< 5ms`.
+### `Slice 06` (`feat/musical-sieve-and-mcp-tools`) — Bộ lọc `Musical Context Sieve` & Máy chủ `isor-mcp` / `isor-cli` *(Đã hoàn thành)*
+- **Shared Contracts (`isor-protocol`):** Khóa toàn bộ 18 schema công cụ MCP/CLI phân quyền theo 4 vai trò (`McpToolId`, JSON Schema Draft 2020-12 qua `schemars`), DTO `MusicalContextSieve`, `ActionPill`, `QuickChoicePrompt` và `MusicalDiffSummary`.
+- **Backend & Audio Runtime (`isor-harness`, `isor-cli`, `isor-session`, `isor-engine`):** Cài đặt bộ lọc tất định `Musical Context Sieve` (`<20ms`, `<= 400 tokens`), cụm 4 Unix Domain Socket `McpSocketCluster` (`RoleScopedMcpServer` trên `rmcp`) gắn cứng `authoritative_role` cùng `PreviewFileGuard` ghi nháp vào `.isor-cache/preview/`, cách ly biên dịch lại `bpm`/nhịp theo đúng `active_slot` trên `AudioEngine`, và nhị phân `isor-cli` (`list-tools`, `call`) giao tiếp qua Unix Domain Socket.
+- **GPUI Desktop UI (`isor-chat-ui`, `isor-workspace`):** Khung **Zone 4 Studio Crew Chat Dock** (`CrewChatDockView`) tích hợp gợi ý `@bot`, các thẻ **Action Pills** tương tác (bấm vào thẻ dời vùng chọn/vòng lặp và con trỏ phát tới đúng ô nhịp), thẻ **Quick-Choice** không chặn và thanh **Sticky Musical Diff A/B Bar** (`A <-> B`, `Accept`, `Revert`).
+- **Cổng nghiệm thu:** Đã vượt qua trọn bộ kiểm thử đơn vị, headless GPUI và E2E thực tế (`sieve_and_mcp_server`, `cli_and_mcp_socket_e2e`, `chat_dock_headless`, `musical_sieve_mcp_e2e`): xác nhận `@composer` bị từ chối tức thì nếu cố gọi tool của vai trò khác hoặc vượt rào `PreviewFileGuard`, đồng thời kiểm chứng chạy Sieve dự án 32 rãnh `< 5ms` và chuyển nhánh A/B mượt khi khác `bpm`/nhịp.
 
 ### `Slice 07` (`feat/acp-pool-and-studio-crew`) — Hồ Tiến trình `ACP` & Điều phối 4 Bot `Studio Crew`
 - **Shared Contracts (`isor-protocol`):** Khóa máy trạng thái `CrewTurnEvent`, cấu hình chọn CLI Harness (`agy acp`, `codex`, `claude-code`) và thẻ `QuickChoice` không chặn.
