@@ -1389,11 +1389,11 @@ impl SessionBackend {
         if let Some((base_snap, preview_snap, active_slot)) = plan.graphs {
             bridge.sync_session_graphs(&base_snap, preview_snap.as_ref(), active_slot)?;
         }
-        if let Some((transport, seek)) = plan.transport {
-            bridge.apply_transport(&transport, seek)?;
-        }
         if let Some(slot) = plan.ab_slot {
             bridge.set_active_ab_slot(slot)?;
+        }
+        if let Some((transport, seek)) = plan.transport {
+            bridge.apply_transport(&transport, seek)?;
         }
         Ok(())
     }
@@ -1600,7 +1600,9 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         },
         ProjectCommand::SetBpm(_)
         | ProjectCommand::SetTimeSignature(_)
-        | ProjectCommand::SetLoopRange(_) => CommandSyncFlags {
+        | ProjectCommand::SetLoopRange(_)
+        | ProjectCommand::Undo
+        | ProjectCommand::Redo => CommandSyncFlags {
             updates_graphs: true,
             updates_transport: true,
             updates_ab_slot: false,
@@ -1608,7 +1610,7 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         },
         ProjectCommand::SetAbSlot(_) | ProjectCommand::ToggleAbSlot => CommandSyncFlags {
             updates_graphs: false,
-            updates_transport: false,
+            updates_transport: true,
             updates_ab_slot: true,
             seek_pos: None,
         },
@@ -1616,7 +1618,7 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         | ProjectCommand::AcceptPreview
         | ProjectCommand::RevertPreview => CommandSyncFlags {
             updates_graphs: true,
-            updates_transport: false,
+            updates_transport: true,
             updates_ab_slot: true,
             seek_pos: None,
         },
