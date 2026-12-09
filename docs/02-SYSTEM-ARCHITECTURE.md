@@ -101,7 +101,7 @@ pub trait StudioBackendHandle: Clone + Send + Sync + 'static {
 2. **Cơ chế Nhánh Xem trước Tức thì cho AI (`Atomic A/B Preview`):**
    - Khi một lượt hội thoại trong `Studio Crew` bắt đầu sửa bài nhạc, `isor-session` nhân bản con trỏ `base_state: SessionState` thành `preview_state: SessionState`.
    - Toàn bộ các lệnh MCP/CLI từ `@producer`, `@composer`, `@sound`, `@mixer` chỉ tác động lên `preview_state` (ghi nháp vào `.isor-cache/preview/`).
-   - Bộ biên dịch đồ thị biên dịch song song cả `Graph_A` (bản gốc) và `Graph_B` (bản AI sửa). Khi người dùng bấm gạt `A <-> B` (`Option + Tab`), luồng Audio thực hiện **vi chuyển mượt đẳng năng lượng (`64-sample equal-power crossfade`, `~1.3ms` ở `48kHz`)** giữa 2 đồ thị mà không dừng nhạc hay phát sinh tiếng *click*!
+   - Bộ biên dịch đồ thị biên dịch song song cả `Graph_A` (bản gốc) và `Graph_B` (bản AI sửa). Khi `PreviewB` thay đổi `bpm` hoặc số chỉ nhịp độc lập với `OriginalA`, `SessionBackend::execute_engine_sync` tuần tự hóa nghiêm ngặt theo thứ tự `sync_session_graphs` -> `set_active_ab_slot` -> `apply_transport`, và `AudioEngine::apply_transport` chỉ biên dịch lại bộ nhớ đệm của đúng `active_slot` (giữ nguyên `Graph_A` khi đang ở `PreviewB` và đồng bộ lại dải `LoopRange` mỗi khi chuyển nhánh). Khi người dùng bấm gạt `A <-> B` (`Option + Tab`), luồng Audio thực hiện **vi chuyển mượt đẳng năng lượng (`64-sample equal-power crossfade`, `~1.3ms` ở `48kHz`)** giữa 2 đồ thị mà không dừng nhạc hay phát sinh tiếng *click*!
    - Khi bấm `Accept`: đẩy `base_state` vào `undo_stack`, thăng cấp `preview_state` thành trạng thái chính và tuần tự hóa nguyên tử (atomic write-temp-then-rename) ra các file `.toml`/`.score` trong `<name>.isor/`.
 
 ---

@@ -75,7 +75,7 @@ Trước mỗi lượt gọi Agent, `isor-harness` chạy hàm Rust tất địn
 
 ## 4. Danh mục Công cụ Chuẩn hóa (`isor-mcp` & `isor-cli`)
 
-Mỗi vai trò trong `Studio Crew` **chỉ nhìn thấy nhóm công cụ được cấp quyền của mình** (cưỡng chế cả ở danh sách `tools/list` của `rmcp` lẫn kiểm tra quyền `ISOR_CREW_ROLE` tại thời điểm thực thi):
+Mỗi vai trò trong `Studio Crew` **chỉ nhìn thấy nhóm công cụ được cấp quyền của mình**. Cụm máy chủ nhúng `McpSocketCluster` mở 4 Unix Domain Socket riêng biệt theo từng vai trò (`p.sock`, `c.sock`, `s.sock`, `m.sock`, giới hạn đường dẫn `<= 80` bytes để tương thích `sockaddr_un` trên macOS) gắn với `RoleScopedMcpServer` có `authoritative_role` bất biến (cưỡng chế cả ở danh sách `tools/list` của `rmcp`, quyền thực thi `call_tool`, lẫn chốt chặn ghi nháp `.isor-cache/preview/` qua `PreviewFileGuard`). Trình khách phi trạng thái `isor-cli` kết nối qua `--socket` / `ISOR_SESSION_SOCKET` (kèm `--role` / `ISOR_CREW_ROLE` và `--json`) với hai lệnh con `isor-cli list-tools` và `isor-cli call <tool_name> --args '<json>'`:
 
 ### 4.1. Công cụ Đọc Dùng chung (`Read-Only` — Cấp cho cả 4 Bot, `3` tools)
 1. `session.inspect_range(bar_start, bar_end, track_ids?)` -> Trả về chi tiết hợp âm, cấu trúc `IsorScore` và thông số Rack/Mixer của vùng cần xem.
