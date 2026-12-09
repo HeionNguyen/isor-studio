@@ -464,11 +464,100 @@ fn serde_try_from_enforces_domain_bounds_across_tool_args_sieve_pills_and_routin
         Some("medium")
     );
 
-    // 6. ChordSetProgressionArgs & 7. TrackManageRosterArgs
+    // 6. ChordSetProgressionArgs (meter-independent Deserialize + meter-aware parse_events) & 7. TrackManageRosterArgs
+    let triple_args: ChordSetProgressionArgs = serde_json::from_value(serde_json::json!({
+        "bar_start": 5,
+        "chords_dsl": "Fm9 Bb7 EbMaj7 | Cm7"
+    }))
+    .expect("3-chords/bar progression must deserialize without assuming 4/4 meter");
+    let roundtripped_triple: ChordSetProgressionArgs = serde_json::from_value(
+        serde_json::to_value(&triple_args).expect("serialize ChordSetProgressionArgs"),
+    )
+    .expect("roundtrip ChordSetProgressionArgs");
+    assert_eq!(roundtripped_triple, triple_args);
+
+    let (end_bar_3_4, events_3_4) = roundtripped_triple
+        .parse_events(3)
+        .expect("3-chords/bar valid in 3/4");
+    assert_eq!(end_bar_3_4, 7);
+    assert_eq!(events_3_4.len(), 4);
+    assert_eq!(events_3_4[0].position, BarBeat::new(5, 1, 0));
+    assert_eq!(events_3_4[0].symbol.as_ref(), "Fm9");
+    assert_eq!(events_3_4[1].position, BarBeat::new(5, 2, 0));
+    assert_eq!(events_3_4[1].symbol.as_ref(), "Bb7");
+    assert_eq!(events_3_4[2].position, BarBeat::new(5, 3, 0));
+    assert_eq!(events_3_4[2].symbol.as_ref(), "EbMaj7");
+    assert_eq!(events_3_4[3].position, BarBeat::new(6, 1, 0));
+    assert_eq!(events_3_4[3].symbol.as_ref(), "Cm7");
+
+    let (end_bar_6_8, events_6_8) = roundtripped_triple
+        .parse_events(6)
+        .expect("3-chords/bar valid in 6/8");
+    assert_eq!(end_bar_6_8, 7);
+    assert_eq!(events_6_8.len(), 4);
+    assert_eq!(events_6_8[0].position, BarBeat::new(5, 1, 0));
+    assert_eq!(events_6_8[1].position, BarBeat::new(5, 3, 0));
+    assert_eq!(events_6_8[2].position, BarBeat::new(5, 5, 0));
+    assert_eq!(events_6_8[3].position, BarBeat::new(6, 1, 0));
+
+    assert!(
+        matches!(
+            roundtripped_triple.parse_events(4),
+            Err(FormatError::InvalidChordEvent {
+                reason: "sub-bar chord count must evenly divide beats_per_bar",
+                ..
+            })
+        ),
+        "3-chords/bar must fail parse_events(4) in 4/4 meter"
+    );
+
     assert!(
         serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
             "bar_start": 1,
             "chords_dsl": ""
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": 0,
+            "chords_dsl": "Fm9 Bb7 EbMaj7 | Cm7"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": 1,
+            "chords_dsl": "Fm9 123bad EbMaj7 | Cm7"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": 1,
+            "chords_dsl": "Fm9 | | Cm7"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": 1,
+            "chords_dsl": "Fm9:0 | Cm7"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": u32::MAX,
+            "chords_dsl": "Fm9"
+        }))
+        .is_err()
+    );
+    let thirty_three_chords = vec!["Cm7"; 33].join(" ");
+    assert!(
+        serde_json::from_value::<ChordSetProgressionArgs>(serde_json::json!({
+            "bar_start": 1,
+            "chords_dsl": thirty_three_chords
         }))
         .is_err()
     );

@@ -2055,29 +2055,13 @@ fn validate_chord_symbol_token(symbol: &str, raw_dsl: &str) -> Result<(), Format
     Ok(())
 }
 
-/// Deterministic parser for `chord.set_progression` DSL strings such as
-/// `"Fm9:2 | Cm7:2 | DbMaj7:2 | C7alt:2"` (where `:<bars>` defaults to `1` bar).
-///
-/// Returns `(end_bar_exclusive, events)`.
-pub fn parse_chord_progression_dsl(
-    bar_start: u32,
-    dsl: &str,
-    beats_per_bar: u8,
-) -> Result<(u32, Vec<ChordEvent>), FormatError> {
+fn validate_chord_progression_dsl_syntax(bar_start: u32, dsl: &str) -> Result<u32, FormatError> {
     if bar_start == 0 {
         return Err(FormatError::OutOfRange {
             field: "chord.bar_start",
             value: 0.0,
             min: 1.0,
             max: f64::from(u32::MAX),
-        });
-    }
-    if beats_per_bar == 0 || beats_per_bar > 32 {
-        return Err(FormatError::OutOfRange {
-            field: "chord.beats_per_bar",
-            value: f64::from(beats_per_bar),
-            min: 1.0,
-            max: 32.0,
         });
     }
     let trimmed = dsl.trim();
@@ -2088,7 +2072,6 @@ pub fn parse_chord_progression_dsl(
     }
 
     let mut cur_bar = bar_start;
-    let mut events = Vec::new();
 
     for raw_seg in trimmed.split('|') {
         let seg = raw_seg.trim();
@@ -2116,6 +2099,78 @@ pub fn parse_chord_progression_dsl(
                     reason: "chord bar duration after ':' must be >= 1",
                 });
             }
+            cur_bar = cur_bar.checked_add(bars).ok_or(FormatError::OutOfRange {
+                field: "chord.end_bar",
+                value: f64::from(u32::MAX),
+                min: 1.0,
+                max: f64::from(u32::MAX),
+            })?;
+        } else {
+            let tokens: Vec<&str> = seg.split_whitespace().collect();
+            if !(1..=32).contains(&tokens.len()) {
+                return Err(FormatError::InvalidChordEvent {
+                    raw: dsl.to_owned(),
+                    reason: "sub-bar chord count must be in 1..=32",
+                });
+            }
+            for tok in &tokens {
+                validate_chord_symbol_token(tok, dsl)?;
+            }
+            cur_bar = cur_bar.checked_add(1).ok_or(FormatError::OutOfRange {
+                field: "chord.end_bar",
+                value: f64::from(u32::MAX),
+                min: 1.0,
+                max: f64::from(u32::MAX),
+            })?;
+        }
+    }
+
+    Ok(cur_bar)
+}
+
+/// Deterministic parser for `chord.set_progression` DSL strings such as
+/// `"Fm9:2 | Cm7:2 | DbMaj7:2 | C7alt:2"` (where `:<bars>` defaults to `1` bar).
+///
+/// Returns `(end_bar_exclusive, events)`.
+pub fn parse_chord_progression_dsl(
+    bar_start: u32,
+    dsl: &str,
+    beats_per_bar: u8,
+) -> Result<(u32, Vec<ChordEvent>), FormatError> {
+    if bar_start == 0 {
+        return Err(FormatError::OutOfRange {
+            field: "chord.bar_start",
+            value: 0.0,
+            min: 1.0,
+            max: f64::from(u32::MAX),
+        });
+    }
+    if beats_per_bar == 0 || beats_per_bar > 32 {
+        return Err(FormatError::OutOfRange {
+            field: "chord.beats_per_bar",
+            value: f64::from(beats_per_bar),
+            min: 1.0,
+            max: 32.0,
+        });
+    }
+    let _ = validate_chord_progression_dsl_syntax(bar_start, dsl)?;
+    let trimmed = dsl.trim();
+
+    let mut cur_bar = bar_start;
+    let mut events = Vec::new();
+
+    for raw_seg in trimmed.split('|') {
+        let seg = raw_seg.trim();
+        if let Some((sym_part, bars_part)) = seg.split_once(':') {
+            let symbol = sym_part.trim();
+            let bars: u32 =
+                bars_part
+                    .trim()
+                    .parse()
+                    .map_err(|_| FormatError::InvalidChordEvent {
+                        raw: dsl.to_owned(),
+                        reason: "invalid integer bar duration after ':'",
+                    })?;
             events.push(ChordEvent::new(BarBeat::new(cur_bar, 1, 0), symbol)?);
             cur_bar = cur_bar.checked_add(bars).ok_or(FormatError::OutOfRange {
                 field: "chord.end_bar",
@@ -2126,7 +2181,6 @@ pub fn parse_chord_progression_dsl(
         } else {
             let tokens: Vec<&str> = seg.split_whitespace().collect();
             if tokens.len() == 1 {
-                validate_chord_symbol_token(tokens[0], dsl)?;
                 events.push(ChordEvent::new(BarBeat::new(cur_bar, 1, 0), tokens[0])?);
                 cur_bar = cur_bar.checked_add(1).ok_or(FormatError::OutOfRange {
                     field: "chord.end_bar",
@@ -2144,7 +2198,6 @@ pub fn parse_chord_progression_dsl(
                 }
                 let step = (bpb / tokens.len()) as u8;
                 for (idx, tok) in tokens.iter().enumerate() {
-                    validate_chord_symbol_token(tok, dsl)?;
                     let beat = 1_u8.saturating_add((idx as u8).saturating_mul(step));
                     events.push(ChordEvent::new(BarBeat::new(cur_bar, beat, 0), *tok)?);
                 }
@@ -2181,7 +2234,7 @@ pub struct ChordSetProgressionArgs {
 impl ChordSetProgressionArgs {
     pub fn new(bar_start: u32, chords_dsl: impl Into<String>) -> Result<Self, FormatError> {
         let chords_dsl = normalize_non_empty_string(chords_dsl.into(), "chord.chords_dsl")?;
-        let _ = parse_chord_progression_dsl(bar_start, &chords_dsl, 4)?;
+        let _ = validate_chord_progression_dsl_syntax(bar_start, &chords_dsl)?;
         Ok(Self {
             bar_start,
             chords_dsl,
