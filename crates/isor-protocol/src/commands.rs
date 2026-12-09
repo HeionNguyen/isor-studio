@@ -1,20 +1,28 @@
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use isor_core::{
     BarBeat, ClipId, CoreError, DeviceId, NoteId, SamplePos, Scale, SectionId, TimeSignature,
     TrackId,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::format::FormatError;
+use crate::format::{
+    FormatError, MIXER_TOML_FILE, RACKS_DIR, SCORES_DIR, SESSION_TOML_FILE,
+    validate_relative_isor_path,
+};
+use crate::mcp::{ActionPill, QuickChoicePrompt};
 use crate::media::{AudioClipSnapshot, ExportJob, ImportJob, JobId, JobProgress};
 use crate::midi::{LiveMidiMessage, LiveMidiSource};
 use crate::rack::{CoreRackSpec, MacroBinding, RackFxSpec, RackInstrumentSpec};
 use crate::score::{CompiledMidiClip, HumanizeSpec, MidiNotePatch, MidiNoteSpec, ScoreDiagnostic};
 use crate::snapshot::{
-    AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
+    AbSlot, AutomationLaneSnapshot, ChordEvent, LoopRange, SendRoute, SessionViewSnapshot,
+    SidechainRoute, SongSection, TrackKind,
 };
 
 /// Default bounded capacity for `BackendEvent` subscriber channels.
@@ -51,8 +59,13 @@ pub enum ProtocolError {
     BackendUnavailable(String),
 
     #[error("score compilation failed with {} diagnostic(s): {}", diagnostics.len(), first_diagnostic_summary(diagnostics))]
-    ScoreCompilation {
-        diagnostics: Arc<[ScoreDiagnostic]>,
+    ScoreCompilation { diagnostics: Arc<[ScoreDiagnostic]> },
+
+    #[error("permission denied for {role} on '{target}': {reason}")]
+    PermissionDenied {
+        role: CrewRole,
+        target: String,
+        reason: String,
     },
 }
 
@@ -65,19 +78,160 @@ fn first_diagnostic_summary(diagnostics: &[ScoreDiagnostic]) -> String {
 
 /// Monotonic identifier for a Studio Crew chat orchestration turn.
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct TurnId(pub u64);
 
+impl TurnId {
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for TurnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "turn-{}", self.0)
+    }
+}
+
 /// 4-bot Studio Crew role identifiers.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CrewRole {
     Producer,
     Composer,
     Sound,
     Mixer,
+}
+
+impl CrewRole {
+    pub const ALL: [Self; 4] = [Self::Producer, Self::Composer, Self::Sound, Self::Mixer];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Producer => "producer",
+            Self::Composer => "composer",
+            Self::Sound => "sound",
+            Self::Mixer => "mixer",
+        }
+    }
+
+    #[must_use]
+    pub const fn mention_tag(self) -> &'static str {
+        match self {
+            Self::Producer => "@producer",
+            Self::Composer => "@composer",
+            Self::Sound => "@sound",
+            Self::Mixer => "@mixer",
+        }
+    }
+
+    pub fn parse_role(raw: &str) -> Result<Self, FormatError> {
+        let trimmed = raw.trim();
+        let unprefixed = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        match unprefixed.to_ascii_lowercase().as_str() {
+            "producer" => Ok(Self::Producer),
+            "composer" => Ok(Self::Composer),
+            "sound" => Ok(Self::Sound),
+            "mixer" => Ok(Self::Mixer),
+            _ => Err(FormatError::UnknownCrewRole(raw.to_owned())),
+        }
+    }
+
+    #[must_use]
+    pub const fn owned_isor_glob(self) -> &'static str {
+        match self {
+            Self::Producer => "session.toml",
+            Self::Composer => "scores/*.score",
+            Self::Sound => "racks/*.rack.toml",
+            Self::Mixer => "mixer.toml",
+        }
+    }
+
+    #[must_use]
+    pub fn can_write_isor_path(self, rel_path: &str) -> bool {
+        validate_role_isor_write_path(self, rel_path).is_ok()
+    }
+}
+
+impl fmt::Display for CrewRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CrewRole {
+    type Err = FormatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_role(s)
+    }
+}
+
+/// Validates disjoint runtime `.isor/` file ownership across the 4 Studio Crew roles (`AGENTS.md` §4.4).
+///
+/// 1. Enforces [`validate_relative_isor_path`] first (rejecting `..`, leading `/`, `\`, NUL, and empty segments).
+/// 2. Enforces exact role file boundaries:
+///    - `@producer`: `"session.toml"`
+///    - `@composer`: `"scores/<stem>.score"` (non-empty `<stem>`, no nested subdirectories)
+///    - `@sound`: `"racks/<stem>.rack.toml"` (non-empty `<stem>`, no nested subdirectories)
+///    - `@mixer`: `"mixer.toml"`
+pub fn validate_role_isor_write_path(role: CrewRole, rel_path: &str) -> Result<(), ProtocolError> {
+    validate_relative_isor_path(rel_path, "isor_write_path")?;
+
+    let allowed = match role {
+        CrewRole::Producer => rel_path == SESSION_TOML_FILE,
+        CrewRole::Composer => rel_path
+            .strip_prefix(SCORES_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|file| file.strip_suffix(".score"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/')),
+        CrewRole::Sound => rel_path
+            .strip_prefix(RACKS_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|file| file.strip_suffix(".rack.toml"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/')),
+        CrewRole::Mixer => rel_path == MIXER_TOML_FILE,
+    };
+
+    if !allowed {
+        return Err(ProtocolError::PermissionDenied {
+            role,
+            target: rel_path.to_owned(),
+            reason: format!(
+                "role {} may only write '{}'",
+                role.mention_tag(),
+                role.owned_isor_glob()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Request submitted from Zone 4 Studio Crew Dock to `isor-harness`.
@@ -145,6 +299,18 @@ pub enum ProjectCommand {
     SetTrackSidechain {
         track_id: TrackId,
         sidechain: Option<SidechainRoute>,
+    },
+    SetTrackRegisterHint {
+        track_id: TrackId,
+        register_hint: Option<String>,
+    },
+    SetTrackSends {
+        track_id: TrackId,
+        sends: Vec<SendRoute>,
+    },
+    UpsertTrackAutomation {
+        track_id: TrackId,
+        lane: AutomationLaneSnapshot,
     },
     SetMasterGainDb(f32),
     SetMasterLimiterCeilingDbtp(f32),
@@ -294,4 +460,6 @@ pub enum BackendEvent {
     TurnStarted { turn_id: TurnId, role: CrewRole },
     TurnCompleted { turn_id: TurnId },
     Diagnostic { message: String },
+    ActionPillAdded(ActionPill),
+    QuickChoicesReported(QuickChoicePrompt),
 }

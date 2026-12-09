@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod format;
+pub mod mcp;
 pub mod media;
 pub mod midi;
 pub mod mock;
@@ -14,10 +15,9 @@ pub mod telemetry;
 use std::sync::Arc;
 
 pub use async_channel;
-pub use isor_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 pub use commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
+    DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId, validate_role_isor_write_path,
 };
 pub use format::{
     ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipTomlDto,
@@ -29,6 +29,27 @@ pub use format::{
     SCORES_DIR, SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto,
     TrackTomlDto, round_bpm, round_db_f32, round_norm_f32, round_norm_f64,
     validate_relative_isor_path,
+};
+pub use isor_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+pub use mcp::{
+    AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget, AnalysisBounceMetricsArgs,
+    CatalogSearchPluginsArgs, CatalogSearchPluginsResult, CatalogSearchSamplesArgs,
+    CatalogSearchSamplesResult, ChordSetProgressionArgs, DEFAULT_SAMPLE_SEARCH_LIMIT,
+    DEFAULT_SIDECHAIN_RELEASE_MS, InspectRangeArgs, InspectRangeResult, ListStarterPresetsArgs,
+    ListStarterPresetsResult, LowEndMaskingAlert, MAX_QUICK_CHOICE_OPTIONS,
+    MAX_SAMPLE_SEARCH_LIMIT, McpMutationResult, McpToolId, MixerConfigureRoutingArgs,
+    MixerSendSpec, MixerSetStripsArgs, MixerStripPatch, MixerWriteAutomationArgs,
+    MusicalContextSieve, MusicalDiffBarState, MusicalSieveQuery, PluginFormatFilter,
+    PluginSearchKind, PluginSearchMatch, QuickChoiceOption, QuickChoicePrompt,
+    RackConfigureChainArgs, RackParamUpdate, RackSetParamsAndMacrosArgs, ReportQuickChoicesArgs,
+    ReportQuickChoicesResult, SIEVE_HEADER_V1, SIEVE_MAX_TOKENS_CAP, SIEVE_MIN_TOKENS_CAP,
+    SIEVE_SCHEMA_VERSION, SampleSearchMatch, ScoreClipTransform, ScoreCompileFailureDto,
+    ScoreDeleteClipArgs, ScoreToolDiagnostic, ScoreTransformClipArgs, ScoreWriteClipArgs,
+    ScoreWriteClipResult, SectionUpsertMapArgs, SectionUpsertSpec, SessionSetGlobalsArgs,
+    SidechainLinkSpec, SieveAcousticAlert, StarterPresetCategory, StarterPresetDescriptor,
+    TrackManageRosterArgs, TrackPeakMetric, TrackRangeInspection, TrackRosterOp,
+    draft2020_12_object_schema, estimate_sieve_tokens, parse_chord_progression_dsl,
+    parse_time_signature_str,
 };
 pub use media::{
     AudioClipSnapshot, CANONICAL_MIPMAP_FACTORS, DecodedAudioBuffer, ExportBarRange, ExportFormat,
@@ -47,15 +68,18 @@ pub use rack::{
     RESERVED_INSTRUMENT_DEVICE_ID, RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
     RackParamDescriptor,
 };
+pub use schemars;
 pub use score::{
     CompiledMidiClip, CompiledMidiNote, DEFAULT_MIDI_VELOCITY, GridResolution, HumanizeSpec,
     ISOR_SCORE_V1_HEADER, MAX_MIDI_VELOCITY, MAX_STRUM_MS, MAX_TIMING_JITTER_MS,
     MAX_VELOCITY_JITTER_PCT, MIN_MIDI_VELOCITY, MidiNotePatch, MidiNoteSpec, ScoreClipMode,
     ScoreDiagnostic, ScoreDiagnosticKind, ScoreDiagnosticSeverity, ScoreSpan,
 };
+pub use serde_json;
 pub use snapshot::{
-    AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
-    SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
+    AbSlot, AutomationCurveShape, AutomationLaneSnapshot, AutomationPointSpec, ChordEvent,
+    IntoOptionalText, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SendRoute,
+    SessionViewSnapshot, SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
     topological_sidechain_order, valid_sidechain_sources,
 };
 pub use telemetry::{

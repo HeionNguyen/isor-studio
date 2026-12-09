@@ -3,11 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use isor_core::DeviceId;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::format::{
-    FormatError, MAX_MACRO_SLOTS, round_norm_f64, validate_f64_range,
-};
+use crate::format::{FormatError, MAX_MACRO_SLOTS, round_norm_f64, validate_f64_range};
 use crate::snapshot::TrackKind;
 
 /// Canonical 8-Knob Smart Macro labels for slots `1..=8` (`docs/01` & `docs/04` §2.2).
@@ -1156,7 +1155,9 @@ fn validate_external_plugin_wire_id(trimmed: &str) -> bool {
 }
 
 /// Validated rack instrument kind (`"core.inst.*"` or `"clap:<id>"` / `"vst3:<id>"`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub enum RackInstrumentKind {
     Core(CoreInstrumentKind),
@@ -1261,7 +1262,9 @@ impl fmt::Display for RackInstrumentKind {
 }
 
 /// Validated rack FX kind (`"core.fx.*"` or `"clap:<id>"` / `"vst3:<id>"`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub enum RackFxKind {
     Core(CoreFxKind),
@@ -1394,7 +1397,7 @@ fn validate_and_normalize_params(
     Ok(normalized)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawRackInstrumentSpec {
     kind: RackInstrumentKind,
     #[serde(default)]
@@ -1408,7 +1411,7 @@ struct RawRackInstrumentSpec {
 /// Validated primary instrument configuration for a track's [`CoreRackSpec`].
 ///
 /// Scalar fields (`kind`, `preset`, `sfz`) precede `params` so TOML output never triggers `ValueAfterTable`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawRackInstrumentSpec")]
 pub struct RackInstrumentSpec {
     pub kind: RackInstrumentKind,
@@ -1494,7 +1497,7 @@ impl TryFrom<RawRackInstrumentSpec> for RackInstrumentSpec {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawRackFxSpec {
     id: DeviceId,
     kind: RackFxKind,
@@ -1504,7 +1507,7 @@ struct RawRackFxSpec {
 }
 
 /// Validated FX processor slot inside [`CoreRackSpec::fx_chain`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawRackFxSpec")]
 pub struct RackFxSpec {
     pub id: DeviceId,
@@ -1559,7 +1562,9 @@ impl TryFrom<RawRackFxSpec> for RackFxSpec {
 }
 
 /// Target device addressed by a [`MacroTargetRef`] (`"instrument"` or an FX [`DeviceId`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub enum MacroTargetDevice {
     Instrument,
@@ -1633,7 +1638,7 @@ impl fmt::Display for MacroTargetDevice {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawMacroTargetRef {
     device: MacroTargetDevice,
     param: Arc<str>,
@@ -1644,7 +1649,7 @@ struct RawMacroTargetRef {
 /// Parameter range mapping driven by one of the 8 Smart Macro knobs.
 ///
 /// Inverted ranges (`min > max`) are explicitly supported (`docs/04` §2.2).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawMacroTargetRef")]
 pub struct MacroTargetRef {
     pub device: MacroTargetDevice,
@@ -1723,17 +1728,19 @@ impl TryFrom<RawMacroTargetRef> for MacroTargetRef {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawMacroBinding {
+    #[schemars(range(min = 1, max = 8))]
     slot: u8,
     label: Arc<str>,
+    #[schemars(range(min = 0.0, max = 1.0))]
     value: f64,
     #[serde(default)]
     targets: Vec<MacroTargetRef>,
 }
 
 /// Validated 8-Knob Smart Macro slot (`slot` in `1..=8`, `value` in `0.0..=1.0`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawMacroBinding")]
 pub struct MacroBinding {
     pub slot: u8,
@@ -1796,7 +1803,7 @@ impl TryFrom<RawMacroBinding> for MacroBinding {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawCoreRackSpec {
     instrument: RackInstrumentSpec,
     #[serde(default)]
@@ -1806,7 +1813,7 @@ struct RawCoreRackSpec {
 }
 
 /// Complete validated instrument, FX chain, and 8-Knob Smart Macro rack for a track.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawCoreRackSpec")]
 pub struct CoreRackSpec {
     pub instrument: RackInstrumentSpec,
@@ -1994,7 +2001,12 @@ fn fallback_empty_macros_rack(instrument: RackInstrumentSpec) -> CoreRackSpec {
     }
 }
 
-fn target_ref(device: MacroTargetDevice, param: &'static str, min: f64, max: f64) -> MacroTargetRef {
+fn target_ref(
+    device: MacroTargetDevice,
+    param: &'static str,
+    min: f64,
+    max: f64,
+) -> MacroTargetRef {
     MacroTargetRef {
         device,
         param: Arc::from(param),
@@ -2003,11 +2015,7 @@ fn target_ref(device: MacroTargetDevice, param: &'static str, min: f64, max: f64
     }
 }
 
-fn macro_slot(
-    slot: u8,
-    value: f64,
-    targets: Vec<MacroTargetRef>,
-) -> MacroBinding {
+fn macro_slot(slot: u8, value: f64, targets: Vec<MacroTargetRef>) -> MacroBinding {
     let label = DEFAULT_CORE_MACRO_LABELS
         .get(usize::from(slot.saturating_sub(1)))
         .copied()
@@ -2069,7 +2077,12 @@ fn build_default_drum_rack(instrument: RackInstrumentSpec) -> CoreRackSpec {
             0.45,
             vec![
                 target_ref(MacroTargetDevice::Fx(fx_sat.clone()), "tone", 0.2, -0.35),
-                target_ref(MacroTargetDevice::Fx(fx_eq.clone()), "low_gain_db", -1.5, 3.5),
+                target_ref(
+                    MacroTargetDevice::Fx(fx_eq.clone()),
+                    "low_gain_db",
+                    -1.5,
+                    3.5,
+                ),
             ],
         ),
         macro_slot(
@@ -2103,7 +2116,12 @@ fn build_default_drum_rack(instrument: RackInstrumentSpec) -> CoreRackSpec {
         macro_slot(
             5,
             0.3,
-            vec![target_ref(MacroTargetDevice::Fx(fx_sat), "drive", 0.05, 0.7)],
+            vec![target_ref(
+                MacroTargetDevice::Fx(fx_sat),
+                "drive",
+                0.05,
+                0.7,
+            )],
         ),
         macro_slot(
             6,
@@ -2201,7 +2219,12 @@ fn build_default_keys_rack(instrument: RackInstrumentSpec) -> CoreRackSpec {
         macro_slot(
             3,
             0.45,
-            vec![target_ref(MacroTargetDevice::Instrument, "vel_sens", 0.25, 1.0)],
+            vec![target_ref(
+                MacroTargetDevice::Instrument,
+                "vel_sens",
+                0.25,
+                1.0,
+            )],
         ),
         macro_slot(
             4,
@@ -2299,7 +2322,12 @@ fn build_default_loop_rack(instrument: RackInstrumentSpec) -> CoreRackSpec {
             0.45,
             vec![
                 target_ref(MacroTargetDevice::Fx(fx_sat.clone()), "tone", 0.2, -0.35),
-                target_ref(MacroTargetDevice::Fx(fx_eq.clone()), "low_gain_db", -2.0, 3.0),
+                target_ref(
+                    MacroTargetDevice::Fx(fx_eq.clone()),
+                    "low_gain_db",
+                    -2.0,
+                    3.0,
+                ),
             ],
         ),
         macro_slot(

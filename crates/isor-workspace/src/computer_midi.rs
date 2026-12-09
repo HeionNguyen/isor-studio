@@ -167,10 +167,8 @@ impl ComputerMidiController {
 
     /// Steps Note-On velocity by `delta`, clamping strictly to `1..=127`.
     pub fn step_velocity(&mut self, delta: i16) -> ComputerMidiKeyOutcome {
-        let clamped = (i16::from(self.velocity) + delta).clamp(
-            i16::from(MIN_MIDI_VELOCITY),
-            i16::from(MAX_MIDI_VELOCITY),
-        );
+        let clamped = (i16::from(self.velocity) + delta)
+            .clamp(i16::from(MIN_MIDI_VELOCITY), i16::from(MAX_MIDI_VELOCITY));
         self.velocity = u8::try_from(clamped).unwrap_or(DEFAULT_COMPUTER_MIDI_VELOCITY);
         ComputerMidiKeyOutcome::StateChanged { midi: None }
     }

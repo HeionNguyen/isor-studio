@@ -8,7 +8,8 @@ pub mod persistence;
 pub mod state;
 
 pub use backend::{
-    SESSION_MAX_TRACK_METERS, SessionBackend, SessionBackendHandle, SessionTelemetry,
+    PreviewMutationPlan, SESSION_MAX_TRACK_METERS, SessionBackend, SessionBackendHandle,
+    SessionTelemetry,
 };
 pub use demo::build_demo_core_rack_session;
 pub use error::SessionError;
@@ -19,7 +20,8 @@ pub use media::{
     load_stored_audio_asset, resample_planar_f32, sha256_hex_bytes,
 };
 pub use persistence::{
-    atomic_write_file, ensure_isor_layout, load_isor_folder, persist_audio_asset_to_project,
-    save_isor_folder,
+    PREVIEW_CACHE_SUBDIR, atomic_write_file, clean_preview_staging_dir, ensure_isor_layout,
+    load_isor_folder, persist_audio_asset_to_project, preview_staging_dir,
+    remove_role_preview_file, save_isor_folder, stage_role_preview_file, stage_role_preview_state,
 };
 pub use state::{PreviewBranch, SessionState, SessionStore, TrackState};

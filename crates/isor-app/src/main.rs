@@ -3,10 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use {isor_harness as _, tokio as _};
-
 use isor_core::DEFAULT_SAMPLE_RATE;
 use isor_engine::{AudioEngine, EngineConfig, EngineError};
+use isor_harness::{HarnessError, McpSocketCluster};
 use isor_protocol::{
     EngineBridge, FormatError, ProjectCommand, ProtocolError, StudioBackendHandle,
     topological_sidechain_order,
@@ -27,6 +26,10 @@ enum AppBootError {
     Protocol(#[from] ProtocolError),
     #[error("snapshot validation failed: {0}")]
     Snapshot(#[from] FormatError),
+    #[error("tokio runtime startup failed: {0}")]
+    Runtime(#[from] std::io::Error),
+    #[error("MCP socket cluster failed: {0}")]
+    Harness(#[from] HarnessError),
     #[error("workspace window failed to open: {0}")]
     Window(String),
 }
@@ -107,9 +110,17 @@ fn main() -> Result<(), AppBootError> {
     initial_snapshot.transport.validate()?;
     let _ = topological_sidechain_order(&initial_snapshot.tracks)?;
 
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mcp_cluster = tokio_rt.block_on(McpSocketCluster::bind_temp(Arc::new(backend.clone())))?;
+
     if opts.verify_boot {
         let slot = initial_snapshot.active_ab_slot;
-        engine_bridge.sync_session_graphs(&initial_snapshot, None, slot)?;
+        let sync_res = engine_bridge.sync_session_graphs(&initial_snapshot, None, slot);
+        tokio_rt.block_on(mcp_cluster.shutdown())?;
+        sync_res?;
         return Ok(());
     }
 
@@ -124,6 +135,7 @@ fn main() -> Result<(), AppBootError> {
             }
         }
     });
+    tokio_rt.block_on(mcp_cluster.shutdown())?;
     match win_err.get() {
         Some(msg) => Err(AppBootError::Window(msg.clone())),
         None => Ok(()),

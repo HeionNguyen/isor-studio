@@ -9,16 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use isor_core::AssetId;
 use isor_protocol::{
     ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipSnapshot,
-    CACHE_DIR, DecodedAudioBuffer, MIXER_TOML_FILE, MixerTomlDto, ProtocolError, RACKS_DIR,
-    RackTomlDto, SCORES_DIR, SESSION_TOML_FILE, SessionTomlDto, TrackKind, WaveformMipmap,
-    validate_relative_isor_path, validate_sha256_asset_id,
+    CACHE_DIR, CrewRole, DecodedAudioBuffer, MIXER_TOML_FILE, MixerTomlDto, ProtocolError,
+    RACKS_DIR, RackTomlDto, SCORES_DIR, SESSION_TOML_FILE, SessionTomlDto, TrackKind,
+    WaveformMipmap, validate_relative_isor_path, validate_role_isor_write_path,
+    validate_sha256_asset_id,
 };
 use isor_score::{ScoreCompileContext, compile_score, format_score_arcs};
 
 use crate::error::SessionError;
-use crate::media::{
-    DecodedAssetPayload, encode_decoded_buffer_wav_f32, load_stored_audio_asset,
-};
+use crate::media::{DecodedAssetPayload, encode_decoded_buffer_wav_f32, load_stored_audio_asset};
 use crate::state::{SessionState, TrackState};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -51,7 +50,10 @@ pub fn ensure_isor_layout(project_dir: &Path) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn open_unique_temp_file(parent_dir: &Path, base_name: &str) -> Result<(PathBuf, File), SessionError> {
+fn open_unique_temp_file(
+    parent_dir: &Path,
+    base_name: &str,
+) -> Result<(PathBuf, File), SessionError> {
     let pid = std::process::id();
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -214,11 +216,12 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
                 validate_relative_isor_path(&rel_path, "track.rack_file")?;
                 let full_rack_path = project_dir.join(rel_path.as_ref());
                 let rack_dto = RackTomlDto::from_core_rack_spec(trk.id.clone(), spec)?;
-                let rendered =
-                    toml::to_string_pretty(&rack_dto).map_err(|source| SessionError::TomlSerialize {
+                let rendered = toml::to_string_pretty(&rack_dto).map_err(|source| {
+                    SessionError::TomlSerialize {
                         path: full_rack_path.clone(),
                         source,
-                    })?;
+                    }
+                })?;
                 validated_racks.push((full_rack_path, Some(rendered)));
             }
             None => {
@@ -298,7 +301,10 @@ pub fn save_isor_folder(project_dir: &Path, state: &SessionState) -> Result<(), 
 
 /// Loads and validates a [`SessionState`] from `<name>.isor/session.toml`, `<name>.isor/mixer.toml`,
 /// and any existing `<name>.isor/scores/*.score` and `<name>.isor/racks/*.rack.toml` files.
-pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionState, SessionError> {
+pub fn load_isor_folder(
+    project_dir: &Path,
+    sample_rate: u32,
+) -> Result<SessionState, SessionError> {
     ensure_non_empty_dir_path(project_dir)?;
 
     let session_path = project_dir.join(SESSION_TOML_FILE);
@@ -385,7 +391,10 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
                 let full_asset_path = project_dir.join(rel_path.as_ref());
                 if full_asset_path.exists() {
                     let (buf, wf) = load_stored_audio_asset(&clip_arc.asset_id, &full_asset_path)?;
-                    asset_cache.insert(clip_arc.asset_id.clone(), (Arc::clone(&buf), Arc::clone(&wf)));
+                    asset_cache.insert(
+                        clip_arc.asset_id.clone(),
+                        (Arc::clone(&buf), Arc::clone(&wf)),
+                    );
                     let updated = (**clip_arc)
                         .clone()
                         .with_audio_buffer(buf)
@@ -430,13 +439,8 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
                     }
 
                     let trk = next_trk.get_or_insert_with(|| (**slot).clone());
-                    trk.clips = Arc::from(
-                        compiled
-                            .clips
-                            .into_iter()
-                            .map(Arc::new)
-                            .collect::<Vec<_>>(),
-                    );
+                    trk.clips =
+                        Arc::from(compiled.clips.into_iter().map(Arc::new).collect::<Vec<_>>());
                     trk.score_diagnostics = Arc::from(compiled.diagnostics);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -454,11 +458,12 @@ pub fn load_isor_folder(project_dir: &Path, sample_rate: u32) -> Result<SessionS
             let rack_path = project_dir.join(rel_path.as_ref());
             match fs::read_to_string(&rack_path) {
                 Ok(raw_rack) => {
-                    let rack_dto: RackTomlDto =
-                        toml::from_str(&raw_rack).map_err(|source| SessionError::TomlDeserialize {
+                    let rack_dto: RackTomlDto = toml::from_str(&raw_rack).map_err(|source| {
+                        SessionError::TomlDeserialize {
                             path: rack_path.clone(),
                             source,
-                        })?;
+                        }
+                    })?;
                     if rack_dto.track_id != slot.id {
                         return Err(SessionError::MismatchedRackTrackId {
                             path: rack_path,
@@ -562,4 +567,132 @@ pub fn persist_audio_asset_to_project(
         })?;
     atomic_write_file(&manifest_path, rendered.as_bytes())?;
     Ok(())
+}
+
+/// Subdirectory inside `.isor-cache/` where role-scoped `PreviewB` drafts are staged before `AcceptPreview`.
+pub const PREVIEW_CACHE_SUBDIR: &str = "preview";
+
+/// Returns `<project_dir>/.isor-cache/preview`.
+#[must_use]
+pub fn preview_staging_dir(project_dir: &Path) -> PathBuf {
+    project_dir.join(CACHE_DIR).join(PREVIEW_CACHE_SUBDIR)
+}
+
+/// Atomically stages raw bytes to `<project_dir>/.isor-cache/preview/<rel_path>` after enforcing
+/// disjoint Studio Crew `.isor/` file ownership via [`validate_role_isor_write_path`].
+pub fn stage_role_preview_file(
+    project_dir: &Path,
+    role: CrewRole,
+    rel_path: &str,
+    contents: &[u8],
+) -> Result<PathBuf, SessionError> {
+    ensure_non_empty_dir_path(project_dir)?;
+    validate_role_isor_write_path(role, rel_path)?;
+    let target_path = preview_staging_dir(project_dir).join(rel_path);
+    atomic_write_file(&target_path, contents)?;
+    Ok(target_path)
+}
+
+/// Removes `<project_dir>/.isor-cache/preview/<rel_path>` if present after validating role write ownership.
+pub fn remove_role_preview_file(
+    project_dir: &Path,
+    role: CrewRole,
+    rel_path: &str,
+) -> Result<(), SessionError> {
+    ensure_non_empty_dir_path(project_dir)?;
+    validate_role_isor_write_path(role, rel_path)?;
+    let target_path = preview_staging_dir(project_dir).join(rel_path);
+    match fs::remove_file(&target_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(SessionError::Io {
+            path: target_path,
+            source,
+        }),
+    }
+}
+
+/// Serializes the owned `.isor/` artifact (`session.toml`, `scores/<stem>.score`,
+/// `racks/<stem>.rack.toml`, or `mixer.toml`) from `state` and stages it atomically inside
+/// `<project_dir>/.isor-cache/preview/<rel_path>` without mutating live project root files.
+pub fn stage_role_preview_state(
+    project_dir: &Path,
+    role: CrewRole,
+    rel_path: &str,
+    state: &SessionState,
+) -> Result<PathBuf, SessionError> {
+    ensure_non_empty_dir_path(project_dir)?;
+    validate_role_isor_write_path(role, rel_path)?;
+
+    match role {
+        CrewRole::Producer => {
+            let (session_dto, _) = state.to_toml_dtos()?;
+            let target_path = preview_staging_dir(project_dir).join(rel_path);
+            let rendered = toml::to_string_pretty(&session_dto).map_err(|source| {
+                SessionError::TomlSerialize {
+                    path: target_path,
+                    source,
+                }
+            })?;
+            stage_role_preview_file(project_dir, role, rel_path, rendered.as_bytes())
+        }
+        CrewRole::Mixer => {
+            let (_, mixer_dto) = state.to_toml_dtos()?;
+            let target_path = preview_staging_dir(project_dir).join(rel_path);
+            let rendered = toml::to_string_pretty(&mixer_dto).map_err(|source| {
+                SessionError::TomlSerialize {
+                    path: target_path,
+                    source,
+                }
+            })?;
+            stage_role_preview_file(project_dir, role, rel_path, rendered.as_bytes())
+        }
+        CrewRole::Composer => {
+            let matching_track = state.tracks().iter().find(|trk| {
+                trk.score_file.as_deref() == Some(rel_path)
+                    || format!("{SCORES_DIR}/{}.score", trk.id) == rel_path
+            });
+            let rendered = match matching_track {
+                Some(trk) => format_score_arcs(&trk.clips, state.time_signature()),
+                None => format_score_arcs(&[], state.time_signature()),
+            };
+            stage_role_preview_file(project_dir, role, rel_path, rendered.as_bytes())
+        }
+        CrewRole::Sound => {
+            let matching_track = state
+                .tracks()
+                .iter()
+                .find(|trk| {
+                    trk.rack_file.as_deref() == Some(rel_path)
+                        || format!("{RACKS_DIR}/{}.rack.toml", trk.id) == rel_path
+                })
+                .ok_or_else(|| {
+                    SessionError::Protocol(ProtocolError::NotFound {
+                        kind: "TrackRackPath",
+                        id: rel_path.to_owned(),
+                    })
+                })?;
+            let target_path = preview_staging_dir(project_dir).join(rel_path);
+            let rack_spec = matching_track.resolved_rack();
+            let rack_dto = RackTomlDto::from_core_rack_spec(matching_track.id.clone(), &rack_spec)?;
+            let rendered = toml::to_string_pretty(&rack_dto).map_err(|source| {
+                SessionError::TomlSerialize {
+                    path: target_path,
+                    source,
+                }
+            })?;
+            stage_role_preview_file(project_dir, role, rel_path, rendered.as_bytes())
+        }
+    }
+}
+
+/// Removes `<project_dir>/.isor-cache/preview/` recursively when `AcceptPreview` or `RevertPreview` settles.
+pub fn clean_preview_staging_dir(project_dir: &Path) -> Result<(), SessionError> {
+    ensure_non_empty_dir_path(project_dir)?;
+    let dir = preview_staging_dir(project_dir);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(SessionError::Io { path: dir, source }),
+    }
 }

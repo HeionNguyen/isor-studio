@@ -2,14 +2,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use isor_core::{
-    ClipId, CoreError, DEFAULT_PPQ, MAX_PPQ, NoteId, Pitch, Tick, TimeSignature,
-};
+use isor_core::{ClipId, CoreError, DEFAULT_PPQ, MAX_PPQ, NoteId, Pitch, Tick, TimeSignature};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::format::{
-    FormatError, round_db_f32, round_norm_f32, validate_f32_range,
-};
+use crate::format::{FormatError, round_db_f32, round_norm_f32, validate_f32_range};
 
 /// Minimum valid Note-On MIDI velocity (`0` is reserved for MIDI Note-Off).
 pub const MIN_MIDI_VELOCITY: u8 = 1;
@@ -225,7 +222,7 @@ pub enum ScoreClipMode {
 }
 
 /// Step-grid resolution for `grid` percussion clips and Piano Roll snap quantization.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GridResolution {
     Eighth,
@@ -278,15 +275,19 @@ fn default_humanize_amount() -> f32 {
     1.0
 }
 
-#[derive(Copy, Clone, Debug, Deserialize)]
+#[derive(Copy, Clone, Debug, Deserialize, JsonSchema)]
 struct RawHumanizeSpec {
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
     timing_ms: f32,
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
     velocity_pct: f32,
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 250.0))]
     strum_ms: f32,
     #[serde(default = "default_humanize_amount")]
+    #[schemars(range(min = 0.0, max = 1.0))]
     amount: f32,
     #[serde(default)]
     seed: u64,
@@ -296,7 +297,7 @@ struct RawHumanizeSpec {
 ///
 /// `amount` (`0.0..=1.0`) scales Groove pocket, Strum roll, and ChaCha8 timing/velocity jitter
 /// directly from the Piano Roll `Groove / Humanize %` slider without mutating authored note ticks.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawHumanizeSpec")]
 pub struct HumanizeSpec {
     pub timing_ms: f32,

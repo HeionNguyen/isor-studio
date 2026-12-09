@@ -8,7 +8,9 @@ repository.workspace = true
 [dependencies]
 isor-core = { workspace = true }
 async-channel = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

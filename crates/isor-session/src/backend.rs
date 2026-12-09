@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use isor_core::{DEFAULT_SAMPLE_RATE, SamplePos};
+use isor_core::{DEFAULT_SAMPLE_RATE, RevisionId, SamplePos};
 use isor_protocol::{
-    AbSlot, AtomicTelemetryBank, AudioClipSnapshot, BackendEvent, CrewChatRequest, CrewRole,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge, EngineTelemetrySnapshot, ExportFormat, ExportJob,
-    FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage, JobStatus, LiveMidiMessage,
-    MAX_TELEMETRY_TRACKS, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
+    AbSlot, ActionPill, ActionPillId, ActionPillTarget, AtomicTelemetryBank, AudioClipSnapshot,
+    BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge,
+    EngineTelemetrySnapshot, ExportFormat, ExportJob, FormatError, ImportJob, JobId, JobKind,
+    JobProgress, JobStage, JobStatus, LiveMidiMessage, MAX_TELEMETRY_TRACKS, McpMutationResult,
+    McpToolId, ProjectCommand, ProtocolError, QuickChoicePrompt, RealtimeTelemetryReader,
     SessionViewSnapshot, StereoPeakRms, StudioBackendHandle, TransportMeta, TurnId, async_channel,
-    format_stem_filename,
+    format_stem_filename, validate_role_isor_write_path,
 };
 
 use crate::error::SessionError;
@@ -21,6 +22,7 @@ use crate::media::{
 };
 use crate::persistence::{
     atomic_write_file, load_isor_folder, persist_audio_asset_to_project, save_isor_folder,
+    stage_role_preview_state,
 };
 use crate::state::{SessionState, SessionStore};
 
@@ -241,6 +243,19 @@ struct BackendInner {
     event_capacity: usize,
     open_epoch: u64,
     active_jobs: BTreeMap<JobId, ActiveJobEntry>,
+    action_pills: Vec<ActionPill>,
+    quick_choices: Vec<QuickChoicePrompt>,
+}
+
+/// Atomic state, Action Pill metadata, and optional role-scoped staging path returned by a
+/// preview mutation closure inside [`SessionBackend::apply_preview_mutation`].
+#[derive(Clone, Debug)]
+pub struct PreviewMutationPlan<T> {
+    pub next_state: SessionState,
+    pub summary: String,
+    pub target: ActionPillTarget,
+    pub staged_rel_path: Option<String>,
+    pub output: T,
 }
 
 struct JobProgressThrottler {
@@ -369,6 +384,7 @@ pub struct SessionBackend {
     engine_bridge: Option<Arc<dyn EngineBridge>>,
     engine_sync_gate: Arc<Mutex<()>>,
     next_turn_id: Arc<AtomicU64>,
+    next_action_pill_id: Arc<AtomicU64>,
     inner: Arc<Mutex<BackendInner>>,
 }
 
@@ -461,12 +477,15 @@ impl SessionBackend {
             engine_bridge,
             engine_sync_gate,
             next_turn_id: Arc::new(AtomicU64::new(1)),
+            next_action_pill_id: Arc::new(AtomicU64::new(1)),
             inner: Arc::new(Mutex::new(BackendInner {
                 store,
                 subscribers: Vec::new(),
                 event_capacity: event_capacity.max(1),
                 open_epoch: 0,
                 active_jobs: BTreeMap::new(),
+                action_pills: Vec::new(),
+                quick_choices: Vec::new(),
             })),
         }
     }
@@ -520,6 +539,217 @@ impl SessionBackend {
     #[must_use]
     pub fn active_state(&self) -> SessionState {
         lock_unpoisoned(&self.inner).store.active_state().clone()
+    }
+
+    #[must_use]
+    pub fn preview_state(&self) -> Option<SessionState> {
+        lock_unpoisoned(&self.inner)
+            .store
+            .preview_branch()
+            .map(|branch| branch.state().clone())
+    }
+
+    /// Atomically reads `(preview_or_base_state, revision_id, has_pending_preview)`.
+    #[must_use]
+    pub fn preview_or_base_state(&self) -> (SessionState, RevisionId, bool) {
+        let guard = lock_unpoisoned(&self.inner);
+        (
+            guard.store.preview_or_base_state().clone(),
+            guard.store.revision_id(),
+            guard.store.has_pending_preview(),
+        )
+    }
+
+    #[must_use]
+    pub fn project_path(&self) -> Option<PathBuf> {
+        lock_unpoisoned(&self.inner)
+            .store
+            .project_path()
+            .map(Path::to_path_buf)
+    }
+
+    /// Allocates the next monotonic [`ActionPillId`] (`>= 1`).
+    #[must_use]
+    pub fn next_action_pill_id(&self) -> ActionPillId {
+        let raw = self
+            .next_action_pill_id
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
+        ActionPillId::new(raw).unwrap_or(ActionPillId::FIRST)
+    }
+
+    /// Records `pill` and broadcasts [`BackendEvent::ActionPillAdded`] via `force_send` inside the state lock.
+    pub fn emit_action_pill(&self, pill: ActionPill) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.action_pills.push(pill.clone());
+        Self::broadcast(&mut guard, BackendEvent::ActionPillAdded(pill));
+    }
+
+    /// Records `prompt` and broadcasts [`BackendEvent::QuickChoicesReported`] via `force_send` inside the state lock.
+    pub fn emit_quick_choices(&self, prompt: QuickChoicePrompt) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.quick_choices.push(prompt.clone());
+        Self::broadcast(&mut guard, BackendEvent::QuickChoicesReported(prompt));
+    }
+
+    #[must_use]
+    pub fn recorded_action_pills(&self) -> Vec<ActionPill> {
+        lock_unpoisoned(&self.inner).action_pills.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_quick_choices(&self) -> Vec<QuickChoicePrompt> {
+        lock_unpoisoned(&self.inner).quick_choices.clone()
+    }
+
+    /// Updates acoustic metrics on the active [`PreviewBranch`] and broadcasts `BackendEvent::SnapshotUpdated`.
+    pub fn set_preview_acoustic_metrics(
+        &self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<(), ProtocolError> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let snap = guard.store.set_preview_acoustic_metrics(
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+        )?;
+        Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+        Ok(())
+    }
+
+    /// Updates acoustic metrics on the active [`PreviewBranch`] if one is pending, returning `Ok(false)` otherwise.
+    pub fn update_preview_acoustic_metrics_if_active(
+        &self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<bool, ProtocolError> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if let Some(snap) = guard.store.update_preview_acoustic_metrics_if_active(
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+        )? {
+            Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Executes a Studio Crew preview mutation inside a single synchronous critical section:
+    ///
+    /// - Enforces tool-to-role permissions and disjoint `.isor/` write-path ownership.
+    /// - Forks `PreviewBranch` from `base_state` if none exists and mutates ONLY `preview.state`
+    ///   (never mutating `base_state` or pushing `undo_stack`, switching `active_ab_slot` to `PreviewB`).
+    /// - Stages role-owned drafts exclusively under `<project_path>/.isor-cache/preview/<rel_path>` when open.
+    /// - Broadcasts `BackendEvent::SnapshotUpdated` and `BackendEvent::ActionPillAdded` via `force_send`
+    ///   inside `self.inner`, acquires `self.engine_sync_gate`, drops `self.inner`, and syncs `EngineBridge`.
+    pub fn apply_preview_mutation<M, T>(
+        &self,
+        role: CrewRole,
+        tool: McpToolId,
+        turn_id: Option<TurnId>,
+        mutator: M,
+    ) -> Result<(McpMutationResult, T), ProtocolError>
+    where
+        M: FnOnce(&SessionState) -> Result<PreviewMutationPlan<T>, ProtocolError>,
+    {
+        if !tool.is_allowed_for(role) {
+            return Err(ProtocolError::PermissionDenied {
+                role,
+                target: tool.as_str().to_owned(),
+                reason: format!(
+                    "role {} is not permitted to invoke '{}'",
+                    role.mention_tag(),
+                    tool.as_str()
+                ),
+            });
+        }
+
+        let ((mutation_result, output), plan, sync_guard) = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            let project_dir = guard.store.project_path().map(Path::to_path_buf);
+
+            // Inspect preview/base state and run domain mutator + path validation before committing to store.
+            let plan_out = mutator(guard.store.preview_or_base_state())?;
+            if let Some(ref rel_path) = plan_out.staged_rel_path {
+                validate_role_isor_write_path(role, rel_path)?;
+            }
+
+            let PreviewMutationPlan {
+                next_state,
+                summary,
+                target,
+                staged_rel_path,
+                output,
+            } = plan_out;
+
+            let pill_id = self.next_action_pill_id();
+            let summary_for_store: Arc<str> = Arc::from(summary.trim());
+            let (snap, preview_rev, staged_file_recorded) =
+                guard
+                    .store
+                    .mutate_preview_state(summary_for_store, |_, next_rev| {
+                        let staged = match (project_dir.as_deref(), staged_rel_path.as_deref()) {
+                            (Some(dir), Some(rel)) => {
+                                let _ = stage_role_preview_state(dir, role, rel, &next_state)?;
+                                Some(rel.to_owned())
+                            }
+                            _ => None,
+                        };
+                        let _ = next_rev;
+                        Ok((next_state, staged))
+                    })?;
+
+            let pill = ActionPill::new(
+                pill_id,
+                turn_id,
+                role,
+                tool,
+                summary.as_str(),
+                target,
+                Some(preview_rev),
+            )?;
+            let mutation_res = McpMutationResult::new(
+                tool,
+                role,
+                preview_rev,
+                summary,
+                pill.clone(),
+                staged_file_recorded,
+            )?;
+
+            guard.action_pills.push(pill.clone());
+            let sync_plan = if self.engine_bridge.is_some() {
+                EngineSyncPlan {
+                    graphs: Some((
+                        guard.store.base_snapshot(),
+                        guard.store.preview_snapshot(),
+                        guard.store.active_ab_slot(),
+                    )),
+                    transport: Some((snap.transport.clone(), None)),
+                    ab_slot: Some(snap.active_ab_slot),
+                }
+            } else {
+                EngineSyncPlan::default()
+            };
+
+            Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+            Self::broadcast(&mut guard, BackendEvent::ActionPillAdded(pill));
+            let sync_guard = self
+                .engine_bridge
+                .as_ref()
+                .map(|_| lock_unpoisoned(&self.engine_sync_gate));
+            ((mutation_res, output), sync_plan, sync_guard)
+        };
+
+        let sync_res = self.execute_engine_sync(plan);
+        drop(sync_guard);
+        sync_res?;
+        Ok((mutation_result, output))
     }
 
     #[must_use]
@@ -1159,11 +1389,11 @@ impl SessionBackend {
         if let Some((base_snap, preview_snap, active_slot)) = plan.graphs {
             bridge.sync_session_graphs(&base_snap, preview_snap.as_ref(), active_slot)?;
         }
-        if let Some((transport, seek)) = plan.transport {
-            bridge.apply_transport(&transport, seek)?;
-        }
         if let Some(slot) = plan.ab_slot {
             bridge.set_active_ab_slot(slot)?;
+        }
+        if let Some((transport, seek)) = plan.transport {
+            bridge.apply_transport(&transport, seek)?;
         }
         Ok(())
     }
@@ -1370,7 +1600,9 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         },
         ProjectCommand::SetBpm(_)
         | ProjectCommand::SetTimeSignature(_)
-        | ProjectCommand::SetLoopRange(_) => CommandSyncFlags {
+        | ProjectCommand::SetLoopRange(_)
+        | ProjectCommand::Undo
+        | ProjectCommand::Redo => CommandSyncFlags {
             updates_graphs: true,
             updates_transport: true,
             updates_ab_slot: false,
@@ -1378,7 +1610,7 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         },
         ProjectCommand::SetAbSlot(_) | ProjectCommand::ToggleAbSlot => CommandSyncFlags {
             updates_graphs: false,
-            updates_transport: false,
+            updates_transport: true,
             updates_ab_slot: true,
             seek_pos: None,
         },
@@ -1386,7 +1618,7 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         | ProjectCommand::AcceptPreview
         | ProjectCommand::RevertPreview => CommandSyncFlags {
             updates_graphs: true,
-            updates_transport: false,
+            updates_transport: true,
             updates_ab_slot: true,
             seek_pos: None,
         },

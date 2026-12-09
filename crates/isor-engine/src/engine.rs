@@ -1,22 +1,25 @@
 //! Control-plane `AudioEngine` coordinator implementing `isor_protocol::EngineBridge`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use crate::bounce::OfflineBounce;
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
 use crate::gc::GarbageCollector;
-use crate::graph::GraphUpdate;
-use crate::host::{AudioHost, AudioHostMode};
-use crate::midi_host::MidiHost;
-use crate::rt::processor::RtCommand;
+use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
+use crate::host::{
+    AudioHost, AudioHostMode, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_GARBAGE_QUEUE_CAPACITY,
+    DEFAULT_GRAPH_QUEUE_CAPACITY,
+};
+use crate::midi_host::{DEFAULT_MIDI_QUEUE_CAPACITY, MidiHost};
+use crate::rt::processor::{RtCommand, RtProcessor};
 use isor_core::{DEFAULT_SAMPLE_RATE, SamplePos, TrackId};
 use isor_protocol::{
     AbSlot, AtomicTelemetryBank, EngineBridge, LiveMidiMessage, LiveMidiSource,
     OfflineRenderBuffer, ProtocolError, RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot,
     TransportMeta,
 };
-use rtrb::Producer;
+use rtrb::{Producer, RingBuffer};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Default low-latency CoreAudio buffer request (`256` frames, `~5.33 ms` at `48 kHz`).
 pub const DEFAULT_BUFFER_FRAMES: u32 = 256;
@@ -134,6 +137,62 @@ impl AudioEngine {
         Self::start(EngineConfig::headless(sample_rate))
     }
 
+    /// Constructs a deterministic, hardware-free `(AudioEngine, RtProcessor)` pair wired over
+    /// bounded SPSC queues so callers can step real-time blocks synchronously offline.
+    pub fn start_offline_pair(sample_rate: u32) -> Result<(Self, RtProcessor), EngineError> {
+        let sr = sample_rate.max(1);
+        let telemetry = Arc::new(AtomicTelemetryBank::new(sr));
+        let transport_epoch = Arc::new(AtomicU64::new(0));
+        let rt_publish_seq = Arc::new(AtomicU64::new(0));
+
+        let (cmd_tx, cmd_rx) = RingBuffer::<RtCommand>::new(DEFAULT_CMD_QUEUE_CAPACITY);
+        let (graph_tx, graph_rx) = RingBuffer::<GraphUpdate>::new(DEFAULT_GRAPH_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) =
+            RingBuffer::<Box<CompiledGraph>>::new(DEFAULT_GARBAGE_QUEUE_CAPACITY);
+        let (ui_midi_tx, ui_midi_rx) = RingBuffer::<RtMidiEvent>::new(DEFAULT_MIDI_QUEUE_CAPACITY);
+
+        let processor = RtProcessor::new(
+            sr,
+            cmd_rx,
+            graph_rx,
+            garbage_tx,
+            ui_midi_rx,
+            Box::new([]),
+            vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+            vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+            vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+            vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
+            Arc::clone(&telemetry),
+            Arc::clone(&transport_epoch),
+            Arc::clone(&rt_publish_seq),
+        );
+
+        let gc = GarbageCollector::spawn(garbage_rx)?;
+        let mode = AudioHostMode::Headless { sample_rate: sr };
+        let control = ControlState {
+            cmd_tx,
+            graph_tx,
+            ui_midi_tx,
+            cached_base: None,
+            cached_preview: None,
+            active_slot: AbSlot::OriginalA,
+        };
+
+        let engine = Self {
+            audio_host: None,
+            midi_host: None,
+            control: Mutex::new(control),
+            gc: Some(gc),
+            telemetry,
+            transport_epoch,
+            rt_publish_seq,
+            mode,
+            midi_port_names: Vec::new(),
+        };
+
+        Ok((engine, processor))
+    }
+
     /// Operational host mode (`CoreAudio` or `Headless`).
     #[must_use]
     pub const fn host_mode(&self) -> &AudioHostMode {
@@ -161,7 +220,9 @@ impl AudioEngine {
     /// Number of retired `Box<CompiledGraph>` instances reclaimed off-RT by `isor-rt-gc`.
     #[must_use]
     pub fn reclaimed_graph_count(&self) -> u64 {
-        self.gc.as_ref().map_or(0, GarbageCollector::reclaimed_count)
+        self.gc
+            .as_ref()
+            .map_or(0, GarbageCollector::reclaimed_count)
     }
 
     /// Wakes `isor-rt-gc` to collect any pending retired graphs promptly.
@@ -172,9 +233,9 @@ impl AudioEngine {
     }
 
     fn lock_control(&self) -> Result<std::sync::MutexGuard<'_, ControlState>, ProtocolError> {
-        self.control
-            .lock()
-            .map_err(|_| ProtocolError::BackendUnavailable("audio engine control lock poisoned".to_owned()))
+        self.control.lock().map_err(|_| {
+            ProtocolError::BackendUnavailable("audio engine control lock poisoned".to_owned())
+        })
     }
 }
 
@@ -227,40 +288,63 @@ impl EngineBridge for AudioEngine {
 
         let mut guard = self.lock_control()?;
 
-        // If `apply_transport` changed BPM or TimeSignature relative to the cached graph snapshot,
-        // recompile timeline note sample positions automatically so standalone callers stay in sync.
-        let needs_recompile = guard.cached_base.as_ref().is_some_and(|base| {
-            (base.transport.bpm - transport.bpm).abs() > f64::EPSILON
-                || base.transport.time_signature != transport.time_signature
-                || base.transport.ppq != transport.ppq
+        // If `apply_transport` changed BPM, TimeSignature, or PPQ relative to the active slot's
+        // cached graph snapshot, recompile timeline note sample positions only for that active
+        // slot so standalone callers stay in sync without clobbering the inactive A/B branch.
+        let active_cached = match guard.active_slot {
+            AbSlot::PreviewB => guard.cached_preview.as_ref().or(guard.cached_base.as_ref()),
+            AbSlot::OriginalA => guard.cached_base.as_ref(),
+        };
+        let needs_recompile = active_cached.is_some_and(|snap| {
+            (snap.transport.bpm - transport.bpm).abs() > f64::EPSILON
+                || snap.transport.time_signature != transport.time_signature
+                || snap.transport.ppq != transport.ppq
         });
 
-        if needs_recompile
-            && let Some(mut updated_base) = guard.cached_base.clone()
-        {
-            updated_base.transport = transport.clone();
-            let updated_prev = guard.cached_preview.clone().map(|mut p| {
-                p.transport = transport.clone();
-                p
-            });
-            let slot_a = GraphCompiler::compile(&updated_base, sr).map_err(ProtocolError::from)?;
-            let slot_b = match updated_prev.as_ref() {
-                Some(prev) => Some(GraphCompiler::compile(prev, sr).map_err(ProtocolError::from)?),
-                None => None,
-            };
+        if needs_recompile {
             let active_slot = guard.active_slot;
-            if guard
-                .graph_tx
-                .push(GraphUpdate {
-                    slot_a,
-                    slot_b,
-                    active_slot,
-                })
-                .is_ok()
+            if active_slot == AbSlot::PreviewB
+                && let (Some(base), Some(mut updated_prev)) =
+                    (guard.cached_base.as_ref(), guard.cached_preview.clone())
             {
-                guard.cached_base = Some(updated_base);
-                guard.cached_preview = updated_prev;
-                self.wake_gc();
+                updated_prev.transport = transport.clone();
+                let slot_a = GraphCompiler::compile(base, sr).map_err(ProtocolError::from)?;
+                let slot_b =
+                    GraphCompiler::compile(&updated_prev, sr).map_err(ProtocolError::from)?;
+                if guard
+                    .graph_tx
+                    .push(GraphUpdate {
+                        slot_a,
+                        slot_b: Some(slot_b),
+                        active_slot,
+                    })
+                    .is_ok()
+                {
+                    guard.cached_preview = Some(updated_prev);
+                    self.wake_gc();
+                }
+            } else if let Some(mut updated_base) = guard.cached_base.clone() {
+                updated_base.transport = transport.clone();
+                let slot_a =
+                    GraphCompiler::compile(&updated_base, sr).map_err(ProtocolError::from)?;
+                let slot_b = match guard.cached_preview.as_ref() {
+                    Some(prev) => {
+                        Some(GraphCompiler::compile(prev, sr).map_err(ProtocolError::from)?)
+                    }
+                    None => None,
+                };
+                if guard
+                    .graph_tx
+                    .push(GraphUpdate {
+                        slot_a,
+                        slot_b,
+                        active_slot,
+                    })
+                    .is_ok()
+                {
+                    guard.cached_base = Some(updated_base);
+                    self.wake_gc();
+                }
             }
         }
 
@@ -329,7 +413,9 @@ impl EngineBridge for AudioEngine {
             (Some(idx), _) => Some(idx),
             (None, Some(track_id)) => {
                 let active_snap = match guard.active_slot {
-                    AbSlot::PreviewB => guard.cached_preview.as_ref().or(guard.cached_base.as_ref()),
+                    AbSlot::PreviewB => {
+                        guard.cached_preview.as_ref().or(guard.cached_base.as_ref())
+                    }
                     AbSlot::OriginalA => guard.cached_base.as_ref(),
                 };
                 if let Some(snap) = active_snap {

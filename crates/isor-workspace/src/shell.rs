@@ -8,22 +8,21 @@ use gpui::{
     Focusable, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, SharedString, Subscription,
     Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
 };
-use isor_core::{ClipId, SamplePos, Scale, TempoMap, Tick, TrackId};
+use isor_chat_ui::{ChatFeedState, ChatInputKeyOutcome, CrewChatDock, QuickChoiceSelection};
+use isor_core::{BarBeat, ClipId, SamplePos, Scale, TempoMap, Tick, TrackId};
 use isor_mixer_ui::{MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames};
 use isor_protocol::{
-    AbSlot, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange, ExportFormat, ImportJob,
-    ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage, LiveMidiSource, LoopRange,
-    ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StudioBackendHandle, TrackKind,
-    TrackSnapshot, async_channel,
+    AbSlot, ActionPill, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange, ExportFormat,
+    ImportJob, ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage, LiveMidiSource,
+    LoopRange, MusicalDiffBarState, ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot,
+    StudioBackendHandle, TrackKind, TrackSnapshot, async_channel,
 };
 use isor_timeline_ui::{
     ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, PlayheadPaintProbe, SongBlockRuler,
     TimelineDropEvent, WaveformPaintProbe, build_transport_tempo_map, filter_supported_media_paths,
     format_dual_playhead_clock, toggle_or_init_loop_range,
 };
-use isor_ui_kit::{
-    PeakMeter, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme, format_gain_db,
-};
+use isor_ui_kit::{PeakMeter, StudioButton, StudioButtonSize, StudioTheme, format_gain_db};
 
 use crate::actions::{
     AcceptPreviewAction, BlurChat, CloseExportDialog, FocusChat, KEY_CONTEXT_CHAT_INPUT,
@@ -39,8 +38,7 @@ use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
 use crate::export_dialog::{ExportDialogState, render_export_dialog_overlay};
 use crate::state::{
     ChatEntry, InspectorTab, MAX_PIXELS_PER_BAR, MIN_PIXELS_PER_BAR, TRACK_HEADER_WIDTH_PX,
-    WorkspaceLayoutConfig, compute_timeline_bar_span, crew_role_tag, format_playhead_clocks,
-    parse_crew_chat_request,
+    WorkspaceLayoutConfig, compute_timeline_bar_span, format_playhead_clocks,
 };
 use crate::transport_bar::{
     DEFAULT_MIDI_WAKE_FRAMES, Zone1TelemetryPaintState, clamp_transport_bpm, cycle_scale_mode,
@@ -131,10 +129,9 @@ pub struct IsorWorkspace {
     render_count: usize,
     selected_track_id: Option<TrackId>,
     selected_clip_id: Option<ClipId>,
+    pending_audition_seek_bar: Option<u32>,
     piano_roll: Entity<PianoRollState>,
-    explicit_crew_target: Option<CrewRole>,
-    chat_draft: String,
-    chat_log: Vec<ChatEntry>,
+    chat_feed: ChatFeedState,
     last_error: Option<String>,
     workspace_focus: FocusHandle,
     chat_input_focus: FocusHandle,
@@ -337,10 +334,9 @@ impl IsorWorkspace {
             render_count: 0,
             selected_track_id,
             selected_clip_id,
+            pending_audition_seek_bar: None,
             piano_roll,
-            explicit_crew_target: None,
-            chat_draft: String::new(),
-            chat_log: Vec::new(),
+            chat_feed: ChatFeedState::new(),
             last_error: initial_last_error,
             workspace_focus,
             chat_input_focus,
@@ -488,18 +484,38 @@ impl IsorWorkspace {
     }
 
     #[must_use]
+    pub fn diff_bar_state(&self) -> MusicalDiffBarState {
+        MusicalDiffBarState::from_snapshot(&self.snapshot)
+    }
+
+    #[must_use]
+    pub fn chat_feed(&self) -> &ChatFeedState {
+        &self.chat_feed
+    }
+
+    #[must_use]
+    pub const fn explicit_crew_target(&self) -> Option<CrewRole> {
+        self.chat_feed.explicit_target()
+    }
+
+    pub fn set_explicit_crew_target(&mut self, target: Option<CrewRole>, cx: &mut Context<Self>) {
+        self.chat_feed.set_explicit_target(target);
+        cx.notify();
+    }
+
+    #[must_use]
     pub fn chat_draft(&self) -> &str {
-        &self.chat_draft
+        self.chat_feed.draft()
     }
 
     pub fn set_chat_draft(&mut self, draft: impl Into<String>, cx: &mut Context<Self>) {
-        self.chat_draft = draft.into();
+        self.chat_feed.set_draft(draft);
         cx.notify();
     }
 
     #[must_use]
     pub fn chat_log(&self) -> &[ChatEntry] {
-        &self.chat_log
+        self.chat_feed.entries()
     }
 
     #[must_use]
@@ -899,22 +915,84 @@ impl IsorWorkspace {
 
     /// Submits a [`CrewChatRequest`] asynchronously via `cx.background_executor()`.
     pub fn submit_chat_request(&mut self, req: CrewChatRequest, cx: &mut Context<Self>) {
-        self.chat_log.push(ChatEntry::UserPrompt {
-            prompt: req.prompt.clone(),
-            target: req.explicit_target,
-        });
+        self.chat_feed.record_user_prompt(&req);
         if let Err(err) = self.dispatch_tx.try_send(BackendDispatchJob::ChatTurn(req)) {
             self.last_error = Some(format!("chat queue unavailable: {err}"));
         }
         cx.notify();
     }
 
-    /// Parses and submits `self.chat_draft` if non-empty, clearing the draft buffer.
+    /// Parses and submits the current chat draft if non-empty, clearing the draft buffer.
     pub fn submit_current_chat(&mut self, cx: &mut Context<Self>) {
-        if let Some(req) = parse_crew_chat_request(&self.chat_draft, self.explicit_crew_target) {
-            self.chat_draft.clear();
+        if let Some(req) = self.chat_feed.take_draft_request() {
             self.submit_chat_request(req, cx);
         }
+    }
+
+    /// Auditions an [`ActionPill`]: switches to `AbSlot::PreviewB` when a preview branch is active,
+    /// selects the target track/clip, enables looping across `target.bar_range`, and seeks the playhead.
+    pub fn audition_action_pill(&mut self, pill: &ActionPill, cx: &mut Context<Self>) {
+        self.audition_action_pill_with_window(pill, None, cx);
+    }
+
+    fn audition_action_pill_with_window(
+        &mut self,
+        pill: &ActionPill,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_feed.set_active_audition_pill_id(Some(pill.id));
+
+        let switching_to_preview_b =
+            self.snapshot.has_pending_preview && self.snapshot.active_ab_slot != AbSlot::PreviewB;
+        if switching_to_preview_b {
+            self.dispatch_project_command(ProjectCommand::SetAbSlot(AbSlot::PreviewB), cx);
+        } else {
+            self.pending_audition_seek_bar = None;
+        }
+
+        let mut flushed = false;
+        if let Some(ref track_id) = pill.target.track_id {
+            if let Some(ref clip_id) = pill.target.clip_id {
+                flushed = self.select_clip_with_flush(track_id.clone(), clip_id.clone(), false, cx);
+            } else {
+                flushed = self.select_track_with_flush(Some(track_id.clone()), cx);
+            }
+        }
+        if flushed && let Some(win) = window {
+            self.zone1_paint_state.schedule_next_frame_wake(win);
+        }
+
+        if let Some(range) = pill.target.bar_range {
+            let enabled_range =
+                LoopRange::new(range.start_bar, range.end_bar, true).unwrap_or(range);
+            self.dispatch_project_command(ProjectCommand::SetLoopRange(Some(enabled_range)), cx);
+            if switching_to_preview_b {
+                self.pending_audition_seek_bar = Some(range.start_bar);
+            } else if let Ok(seek_pos) =
+                self.tempo_map
+                    .bar_beat_to_sample(BarBeat::new(range.start_bar, 1, 0))
+            {
+                self.dispatch_project_command(ProjectCommand::Seek(seek_pos), cx);
+            }
+        } else if switching_to_preview_b {
+            self.pending_audition_seek_bar = None;
+        }
+
+        cx.notify();
+    }
+
+    /// Marks the clicked [`QuickChoiceSelection`] active in the chat feed and submits a non-blocking
+    /// [`CrewChatRequest`] back to the prompting [`CrewRole`].
+    pub fn submit_quick_choice_selection(
+        &mut self,
+        selection: &QuickChoiceSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .chat_feed
+            .mark_quick_choice_selected(selection.card_index, selection.option.id.as_ref());
+        self.submit_chat_request(selection.to_chat_request(), cx);
     }
 
     fn apply_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
@@ -963,6 +1041,16 @@ impl IsorWorkspace {
                     ));
                 }
                 self.snapshot = next;
+                if !self.snapshot.has_pending_preview {
+                    self.pending_audition_seek_bar = None;
+                } else if self.snapshot.active_ab_slot == AbSlot::PreviewB
+                    && let Some(start_bar) = self.pending_audition_seek_bar.take()
+                    && let Ok(seek_pos) = self
+                        .tempo_map
+                        .bar_beat_to_sample(BarBeat::new(start_bar, 1, 0))
+                {
+                    self.dispatch_project_command(ProjectCommand::Seek(seek_pos), cx);
+                }
             }
             BackendEvent::JobProgressUpdated(progress) => match progress.kind {
                 JobKind::Export => {
@@ -973,24 +1061,19 @@ impl IsorWorkspace {
                 }
             },
             BackendEvent::TurnStarted { turn_id, role } => {
-                self.chat_log.push(ChatEntry::CrewTurn {
-                    turn_id,
-                    role,
-                    completed: false,
-                });
+                self.chat_feed.record_turn_started(turn_id, role);
             }
             BackendEvent::TurnCompleted { turn_id } => {
-                if let Some(ChatEntry::CrewTurn { completed, .. }) = self
-                    .chat_log
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| matches!(entry, ChatEntry::CrewTurn { turn_id: id, .. } if *id == turn_id))
-                {
-                    *completed = true;
-                }
+                self.chat_feed.record_turn_completed(turn_id);
             }
             BackendEvent::Diagnostic { message } => {
-                self.chat_log.push(ChatEntry::Diagnostic { message });
+                self.chat_feed.record_diagnostic(message);
+            }
+            BackendEvent::ActionPillAdded(pill) => {
+                self.chat_feed.record_action_pill(pill);
+            }
+            BackendEvent::QuickChoicesReported(prompt) => {
+                self.chat_feed.record_quick_choices(prompt);
             }
         }
         cx.notify();
@@ -1250,40 +1333,99 @@ impl IsorWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mods = event.keystroke.modifiers;
-        if mods.platform || mods.control || mods.alt {
-            return;
-        }
-
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            let _ = self.chat_draft.pop();
-            cx.notify();
-            return;
-        }
-        if key == "enter" {
-            self.submit_current_chat(cx);
-            return;
-        }
-        if key == "space" {
-            self.chat_draft.push(' ');
-            cx.notify();
-            return;
-        }
-        if let Some(ref ch) = event.keystroke.key_char {
-            if !ch.chars().any(char::is_control) {
-                self.chat_draft.push_str(ch);
+        match self.chat_feed.handle_key_down(event) {
+            ChatInputKeyOutcome::Ignored => {}
+            ChatInputKeyOutcome::DraftChanged
+            | ChatInputKeyOutcome::AutocompleteMoved(_)
+            | ChatInputKeyOutcome::AutocompleteAccepted(_) => {
                 cx.notify();
             }
-        } else if key.len() == 1 {
-            let ch = if mods.shift {
-                key.to_ascii_uppercase()
-            } else {
-                key.to_owned()
-            };
-            self.chat_draft.push_str(&ch);
-            cx.notify();
+            ChatInputKeyOutcome::Submitted(req) => {
+                self.submit_chat_request(req, cx);
+            }
         }
+    }
+
+    fn on_select_crew_role_target(
+        &mut self,
+        target: &Option<CrewRole>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_explicit_crew_target(*target, cx);
+    }
+
+    fn on_audition_pill_click(
+        &mut self,
+        pill: &ActionPill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.audition_action_pill_with_window(pill, Some(window), cx);
+    }
+
+    fn on_select_quick_choice_click(
+        &mut self,
+        selection: &QuickChoiceSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_quick_choice_selection(selection, cx);
+    }
+
+    fn on_select_ab_slot_click(
+        &mut self,
+        slot: &AbSlot,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_project_command(ProjectCommand::SetAbSlot(*slot), cx);
+    }
+
+    fn on_accept_preview_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_project_command(ProjectCommand::AcceptPreview, cx);
+    }
+
+    fn on_revert_preview_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_project_command(ProjectCommand::RevertPreview, cx);
+    }
+
+    fn on_select_mention_autocomplete(
+        &mut self,
+        role: &CrewRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_feed.apply_mention_role(*role);
+        self.chat_input_focus.focus(window);
+        cx.notify();
+    }
+
+    fn on_chat_input_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+        self.chat_input_focus.focus(window);
+        cx.notify();
+    }
+
+    fn on_chat_send_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_current_chat(cx);
     }
 
     fn on_workspace_key_down(
@@ -1765,347 +1907,32 @@ impl IsorWorkspace {
         .into_any_element()
     }
 
-    #[allow(clippy::too_many_lines)]
     fn render_zone4_crew_dock(
         &self,
-        theme: &StudioTheme,
+        _theme: &StudioTheme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chat_focused = self.chat_input_focus.is_focused(window);
-        let role_options: [(Option<CrewRole>, &str); 5] = [
-            (None, "Auto"),
-            (Some(CrewRole::Producer), "@producer"),
-            (Some(CrewRole::Composer), "@composer"),
-            (Some(CrewRole::Sound), "@sound"),
-            (Some(CrewRole::Mixer), "@mixer"),
-        ];
+        let diff_state = MusicalDiffBarState::from_snapshot(&self.snapshot);
 
-        let role_buttons: Vec<_> = role_options
-            .into_iter()
-            .map(|(target, label)| {
-                StudioButton::new(SharedString::from(format!("crew-role-{label}")), label)
-                    .size(StudioButtonSize::Compact)
-                    .active(self.explicit_crew_target == target)
-                    .on_click(cx.listener(move |ws, _: &ClickEvent, _, cx| {
-                        ws.explicit_crew_target = target;
-                        cx.notify();
-                    }))
-            })
-            .collect();
-
-        let feed_items: Vec<_> = if self.chat_log.is_empty() {
-            vec![
-                div()
-                    .p(px(10.0))
-                    .rounded(px(4.0))
-                    .bg(theme.panel_secondary)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary)
-                    .child(
-                        "Studio Crew ready. Describe a musical idea or address @producer, @composer, @sound, or @mixer.",
-                    )
-                    .into_any_element(),
-            ]
-        } else {
-            self.chat_log
-                .iter()
-                .map(|entry| match entry {
-                    ChatEntry::UserPrompt { prompt, target } => {
-                        let prefix = target.map_or("You", crew_role_tag);
-                        div()
-                            .p(px(8.0))
-                            .rounded(px(4.0))
-                            .bg(theme.panel_secondary)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_size(px(11.0))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(format!("[{prefix}] {prompt}")))
-                            .into_any_element()
-                    }
-                    ChatEntry::CrewTurn {
-                        turn_id,
-                        role,
-                        completed,
-                    } => div()
-                        .p(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.accent_primary)
-                        .text_size(px(11.0))
-                        .text_color(theme.accent_primary)
-                        .child(SharedString::from(format!(
-                            "[{} · Turn #{}] {}",
-                            crew_role_tag(*role),
-                            turn_id.0,
-                            if *completed {
-                                "Completed"
-                            } else {
-                                "Working..."
-                            }
-                        )))
-                        .into_any_element(),
-                    ChatEntry::Diagnostic { message } => div()
-                        .p(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(theme.surface_input)
-                        .border_1()
-                        .border_color(theme.accent_danger)
-                        .text_size(px(11.0))
-                        .text_color(theme.accent_danger)
-                        .child(SharedString::from(message.clone()))
-                        .into_any_element(),
-                })
-                .collect()
-        };
-
-        let mut dock = div()
-            .id("zone-4-crew-dock")
-            .debug_selector(|| "zone-4-crew-dock".to_owned())
-            .w(px(self.layout.crew_dock_width_px))
-            .h_full()
-            .flex_shrink_0()
-            .bg(theme.panel_primary)
-            .border_l_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            // Crew Header
-            .child(
-                div()
-                    .p(px(10.0))
-                    .bg(theme.surface_chrome)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child("Studio Crew (1 Room · 2 Modes)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(4.0))
-                            .children(role_buttons),
-                    ),
-            )
-            // Conversation Feed
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .children(feed_items),
-            );
-
-        // Conditional Sticky Musical Diff A/B Bar
-        if self.snapshot.has_pending_preview {
-            dock = dock.child(self.render_sticky_ab_bar(theme, cx));
-        }
-
-        // Chat Input Bar
-        let input_border = if chat_focused {
-            theme.border_focus
-        } else {
-            theme.border_strong
-        };
-        let input_display = if self.chat_draft.is_empty() {
-            (
-                SharedString::from("Describe idea or @bot..."),
-                theme.text_muted,
-            )
-        } else {
-            (
-                SharedString::from(self.chat_draft.clone()),
-                theme.text_primary,
-            )
-        };
-
-        dock.child(
-            div()
-                .p(px(10.0))
-                .bg(theme.surface_chrome)
-                .border_t_1()
-                .border_color(theme.border_subtle)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id("crew-chat-input")
-                        .debug_selector(|| "crew-chat-input".to_owned())
-                        .key_context(KEY_CONTEXT_CHAT_INPUT)
-                        .track_focus(&self.chat_input_focus)
-                        .flex_1()
-                        .h(px(32.0))
-                        .px(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(theme.surface_input)
-                        .border_1()
-                        .border_color(input_border)
-                        .cursor(CursorStyle::IBeam)
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|ws, _: &MouseDownEvent, window, cx| {
-                                if ws.flush_computer_midi_notes(cx) {
-                                    ws.zone1_paint_state.schedule_next_frame_wake(window);
-                                }
-                                ws.chat_input_focus.focus(window);
-                                cx.notify();
-                            }),
-                        )
-                        .on_key_down(cx.listener(Self::on_chat_key_down))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(input_display.1)
-                                .child(input_display.0),
-                        ),
-                )
-                .child(
-                    StudioButton::new("crew-chat-send", "Send")
-                        .variant(StudioButtonVariant::Primary)
-                        .disabled(self.chat_draft.trim().is_empty())
-                        .debug_selector("crew-chat-send")
-                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                            ws.submit_current_chat(cx);
-                        })),
-                ),
+        CrewChatDock::new(
+            self.layout.crew_dock_width_px,
+            self.chat_feed.clone(),
+            diff_state,
+            self.chat_input_focus.clone(),
+            chat_focused,
         )
-        .into_any_element()
-    }
-
-    fn render_sticky_ab_bar(&self, theme: &StudioTheme, cx: &mut Context<Self>) -> AnyElement {
-        let active_slot = self.snapshot.active_ab_slot;
-        let diff_summary = self.snapshot.pending_diff.as_ref().map_or_else(
-            || "Pending Studio Crew Preview".to_owned(),
-            |d| d.summary.to_string(),
-        );
-
-        let metrics_text = self.snapshot.pending_diff.as_ref().map(|diff| {
-            let lufs = diff
-                .integrated_lufs
-                .map_or_else(|| "-- LUFS".to_owned(), |v| format!("{v:.1} LUFS"));
-            let peak = diff
-                .true_peak_dbtp
-                .map_or_else(|| "-- dBTP".to_owned(), |v| format!("{v:.1} dBTP"));
-            format!("{lufs} · Peak {peak} · {} Clips", diff.clipped_samples)
-        });
-
-        let mut card = div()
-            .id("sticky-ab-bar")
-            .debug_selector(|| "sticky-ab-bar".to_owned())
-            .mx(px(10.0))
-            .mb(px(8.0))
-            .p(px(10.0))
-            .rounded(px(6.0))
-            .bg(theme.surface_elevated)
-            .border_1()
-            .border_color(theme.accent_preview_b)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(format!("Musical Diff: {diff_summary}"))),
-            );
-
-        if let Some(metrics) = metrics_text {
-            card = card.child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(metrics)),
-            );
-        }
-
-        card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            StudioButton::new("ab-slot-a-btn", "A: Original")
-                                .size(StudioButtonSize::Compact)
-                                .active(active_slot == AbSlot::OriginalA)
-                                .debug_selector("ab-slot-a-btn")
-                                .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(
-                                        ProjectCommand::SetAbSlot(AbSlot::OriginalA),
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            StudioButton::new("ab-slot-b-btn", "B: Preview *")
-                                .size(StudioButtonSize::Compact)
-                                .variant(StudioButtonVariant::PreviewB)
-                                .active(active_slot == AbSlot::PreviewB)
-                                .debug_selector("ab-slot-b-btn")
-                                .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(
-                                        ProjectCommand::SetAbSlot(AbSlot::PreviewB),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            StudioButton::new("ab-revert-btn", "Revert")
-                                .size(StudioButtonSize::Compact)
-                                .variant(StudioButtonVariant::Danger)
-                                .debug_selector("ab-revert-btn")
-                                .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(ProjectCommand::RevertPreview, cx);
-                                })),
-                        )
-                        .child(
-                            StudioButton::new("ab-accept-btn", "Accept")
-                                .size(StudioButtonSize::Compact)
-                                .variant(StudioButtonVariant::Play)
-                                .active(true)
-                                .debug_selector("ab-accept-btn")
-                                .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                                    ws.dispatch_project_command(ProjectCommand::AcceptPreview, cx);
-                                })),
-                        ),
-                ),
-        )
+        .on_select_role_target(cx.listener(Self::on_select_crew_role_target))
+        .on_audition_pill(cx.listener(Self::on_audition_pill_click))
+        .on_select_quick_choice(cx.listener(Self::on_select_quick_choice_click))
+        .on_select_ab_slot(cx.listener(Self::on_select_ab_slot_click))
+        .on_accept_preview(cx.listener(Self::on_accept_preview_click))
+        .on_revert_preview(cx.listener(Self::on_revert_preview_click))
+        .on_select_autocomplete(cx.listener(Self::on_select_mention_autocomplete))
+        .on_input_mouse_down(cx.listener(Self::on_chat_input_mouse_down))
+        .on_input_key_down(cx.listener(Self::on_chat_key_down))
+        .on_send_click(cx.listener(Self::on_chat_send_click))
         .into_any_element()
     }
 }

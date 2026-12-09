@@ -1,23 +1,91 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use isor_core::{
     BarBeat, CoreError, DEFAULT_BPM, DEFAULT_PPQ, MAX_BPM, MAX_PPQ, MIN_BPM, RevisionId, Scale,
     SectionId, TimeSignature, TrackId,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_RELEASE_MS, MAX_SIDECHAIN_DB,
     MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
-    round_db_f32, validate_f32_range, validate_f64_range, validate_relative_isor_path,
+    round_db_f32, round_norm_f64, validate_f32_range, validate_f64_range,
+    validate_relative_isor_path,
 };
 use crate::media::AudioClipSnapshot;
-use crate::rack::CoreRackSpec;
+use crate::rack::{CoreRackSpec, MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE};
 use crate::score::{CompiledMidiClip, ScoreDiagnostic};
 
+/// Conversion trait allowing optional text builders (such as `.with_energy_hint(...)`)
+/// to accept either bare strings (`"high"`) or `Option<String>` / `Option<&str>` / `Option<Arc<str>>`.
+pub trait IntoOptionalText {
+    fn into_optional_text(self) -> Option<String>;
+}
+
+impl IntoOptionalText for &str {
+    fn into_optional_text(self) -> Option<String> {
+        Some(self.to_owned())
+    }
+}
+
+impl IntoOptionalText for String {
+    fn into_optional_text(self) -> Option<String> {
+        Some(self)
+    }
+}
+
+impl IntoOptionalText for &String {
+    fn into_optional_text(self) -> Option<String> {
+        Some(self.clone())
+    }
+}
+
+impl IntoOptionalText for Arc<str> {
+    fn into_optional_text(self) -> Option<String> {
+        Some(self.to_string())
+    }
+}
+
+impl IntoOptionalText for &Arc<str> {
+    fn into_optional_text(self) -> Option<String> {
+        Some(self.to_string())
+    }
+}
+
+impl IntoOptionalText for Option<&str> {
+    fn into_optional_text(self) -> Option<String> {
+        self.map(str::to_owned)
+    }
+}
+
+impl IntoOptionalText for Option<String> {
+    fn into_optional_text(self) -> Option<String> {
+        self
+    }
+}
+
+impl IntoOptionalText for Option<&String> {
+    fn into_optional_text(self) -> Option<String> {
+        self.cloned()
+    }
+}
+
+impl IntoOptionalText for Option<Arc<str>> {
+    fn into_optional_text(self) -> Option<String> {
+        self.map(|s| s.to_string())
+    }
+}
+
+impl IntoOptionalText for Option<&Arc<str>> {
+    fn into_optional_text(self) -> Option<String> {
+        self.map(|s| s.to_string())
+    }
+}
+
 /// Active playback/view slot during non-destructive Musical Diff comparison.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AbSlot {
     #[default]
@@ -35,15 +103,17 @@ impl AbSlot {
     }
 }
 
-#[derive(Copy, Clone, Debug, Deserialize)]
+#[derive(Copy, Clone, Debug, Deserialize, JsonSchema)]
 struct RawLoopRange {
+    #[schemars(range(min = 1))]
     start_bar: u32,
+    #[schemars(range(min = 2))]
     end_bar: u32,
     enabled: bool,
 }
 
 /// Inclusive-start / exclusive-end bar loop region (`start_bar >= 1`, `start_bar < end_bar`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawLoopRange")]
 pub struct LoopRange {
     pub start_bar: u32,
@@ -233,15 +303,17 @@ impl TryFrom<RawMasterBusSnapshot> for MasterBusSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawSidechainRoute {
     source_track_id: TrackId,
+    #[schemars(range(min = -60.0, max = 24.0))]
     amount_db: f32,
+    #[schemars(range(min = 1.0, max = 5000.0))]
     release_ms: f32,
 }
 
 /// Mixer strip external sidechain ducking route.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawSidechainRoute")]
 pub struct SidechainRoute {
     pub source_track_id: TrackId,
@@ -292,17 +364,253 @@ impl TryFrom<RawSidechainRoute> for SidechainRoute {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct RawSendRoute {
+    bus_track_id: TrackId,
+    #[schemars(range(min = -96.0, max = 24.0))]
+    level_db: f32,
+    #[serde(default)]
+    pre_fader: bool,
+}
+
+/// Mixer auxiliary/bus send route on a track strip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawSendRoute")]
+pub struct SendRoute {
+    pub bus_track_id: TrackId,
+    pub level_db: f32,
+    pub pre_fader: bool,
+}
+
+impl SendRoute {
+    pub fn new(bus_track_id: TrackId, level_db: f32, pre_fader: bool) -> Result<Self, FormatError> {
+        validate_f32_range("send.level_db", level_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
+        Ok(Self {
+            bus_track_id,
+            level_db: round_db_f32(level_db),
+            pre_fader,
+        })
+    }
+
+    pub fn new_for_source(
+        source_track_id: &TrackId,
+        bus_track_id: TrackId,
+        level_db: f32,
+        pre_fader: bool,
+    ) -> Result<Self, FormatError> {
+        let route = Self::new(bus_track_id, level_db, pre_fader)?;
+        route.validate_for_track(source_track_id)?;
+        Ok(route)
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let _ = Self::new(self.bus_track_id.clone(), self.level_db, self.pre_fader)?;
+        Ok(())
+    }
+
+    pub fn validate_for_track(&self, source_track_id: &TrackId) -> Result<(), FormatError> {
+        self.validate()?;
+        if self.bus_track_id == *source_track_id {
+            return Err(FormatError::SelfSend(source_track_id.to_string()));
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<RawSendRoute> for SendRoute {
+    type Error = FormatError;
+
+    fn try_from(raw: RawSendRoute) -> Result<Self, Self::Error> {
+        Self::new(raw.bus_track_id, raw.level_db, raw.pre_fader)
+    }
+}
+
+/// Interpolation shape between consecutive mixer/parameter automation points.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationCurveShape {
+    Step,
+    #[default]
+    Linear,
+    Smooth,
+}
+
+#[derive(Copy, Clone, Debug, Deserialize, JsonSchema)]
+struct RawAutomationPointSpec {
+    #[schemars(range(min = 1))]
+    bar: u32,
+    #[schemars(range(min = 1, max = 32))]
+    beat: u8,
+    #[serde(default)]
+    tick: u32,
+    value: f64,
+    #[serde(default)]
+    shape: AutomationCurveShape,
+}
+
+/// Validated 1-indexed musical automation breakpoint (`bar >= 1`, `beat >= 1`, finite `value`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawAutomationPointSpec")]
+pub struct AutomationPointSpec {
+    pub bar: u32,
+    pub beat: u8,
+    pub tick: u32,
+    pub value: f64,
+    pub shape: AutomationCurveShape,
+}
+
+impl AutomationPointSpec {
+    pub fn new(
+        bar: u32,
+        beat: u8,
+        tick: u32,
+        value: f64,
+        shape: AutomationCurveShape,
+    ) -> Result<Self, FormatError> {
+        if bar == 0 {
+            return Err(FormatError::OutOfRange {
+                field: "automation.point.bar",
+                value: 0.0,
+                min: 1.0,
+                max: f64::from(u32::MAX),
+            });
+        }
+        if beat == 0 || beat > 32 {
+            return Err(FormatError::OutOfRange {
+                field: "automation.point.beat",
+                value: f64::from(beat),
+                min: 1.0,
+                max: 32.0,
+            });
+        }
+        let max_tick = MAX_PPQ.saturating_mul(4);
+        if tick >= max_tick {
+            return Err(FormatError::OutOfRange {
+                field: "automation.point.tick",
+                value: f64::from(tick),
+                min: 0.0,
+                max: f64::from(max_tick.saturating_sub(1)),
+            });
+        }
+        validate_f64_range(
+            "automation.point.value",
+            value,
+            MIN_RACK_PARAM_VALUE,
+            MAX_RACK_PARAM_VALUE,
+        )?;
+        Ok(Self {
+            bar,
+            beat,
+            tick,
+            value: round_norm_f64(value),
+            shape,
+        })
+    }
+
+    #[must_use]
+    pub const fn position(&self) -> BarBeat {
+        BarBeat::new(self.bar, self.beat, self.tick)
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let _ = Self::new(self.bar, self.beat, self.tick, self.value, self.shape)?;
+        Ok(())
+    }
+}
+
+impl TryFrom<RawAutomationPointSpec> for AutomationPointSpec {
+    type Error = FormatError;
+
+    fn try_from(raw: RawAutomationPointSpec) -> Result<Self, Self::Error> {
+        Self::new(raw.bar, raw.beat, raw.tick, raw.value, raw.shape)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct RawAutomationLaneSnapshot {
+    target_param: Arc<str>,
+    points: Vec<AutomationPointSpec>,
+}
+
+/// Validated parameter automation lane attached to a track strip.
+///
+/// `target_param` (scalar) precedes `points` (array of tables) so TOML output never fails with `ValueAfterTable`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawAutomationLaneSnapshot")]
+pub struct AutomationLaneSnapshot {
+    pub target_param: Arc<str>,
+    pub points: Arc<[AutomationPointSpec]>,
+}
+
+impl AutomationLaneSnapshot {
+    pub fn new(
+        target_param: impl Into<Arc<str>>,
+        mut points: Vec<AutomationPointSpec>,
+    ) -> Result<Self, FormatError> {
+        let raw_param = target_param.into();
+        let trimmed = raw_param.trim();
+        if trimmed.is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "automation.target_param",
+            });
+        }
+        if points.is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "automation.points",
+            });
+        }
+        let mut seen_positions = BTreeSet::new();
+        for pt in &points {
+            pt.validate()?;
+            let pos = pt.position();
+            if !seen_positions.insert(pos) {
+                return Err(FormatError::DuplicateId {
+                    kind: "AutomationPointPosition",
+                    id: pos.to_string(),
+                });
+            }
+        }
+        points.sort_by_key(AutomationPointSpec::position);
+        let normalized_param = if trimmed.len() == raw_param.len() {
+            raw_param
+        } else {
+            Arc::from(trimmed)
+        };
+        Ok(Self {
+            target_param: normalized_param,
+            points: Arc::from(points),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let _ = Self::new(Arc::clone(&self.target_param), self.points.to_vec())?;
+        Ok(())
+    }
+}
+
+impl TryFrom<RawAutomationLaneSnapshot> for AutomationLaneSnapshot {
+    type Error = FormatError;
+
+    fn try_from(raw: RawAutomationLaneSnapshot) -> Result<Self, Self::Error> {
+        Self::new(raw.target_param, raw.points)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawSongSection {
     id: SectionId,
     name: Arc<str>,
+    #[schemars(range(min = 1))]
     bar_start: u32,
+    #[schemars(range(min = 1))]
     length_bars: u32,
     color: Arc<str>,
+    #[serde(default)]
+    energy_hint: Option<Arc<str>>,
 }
 
 /// Song-Block arrangement section (`Intro`, `Verse`, `Chorus`, etc.).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawSongSection")]
 pub struct SongSection {
     pub id: SectionId,
@@ -310,6 +618,8 @@ pub struct SongSection {
     pub bar_start: u32,
     pub length_bars: u32,
     pub color: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_hint: Option<Arc<str>>,
 }
 
 impl SongSection {
@@ -348,17 +658,43 @@ impl SongSection {
             bar_start,
             length_bars,
             color,
+            energy_hint: None,
         })
     }
 
+    pub fn with_energy_hint(
+        mut self,
+        energy_hint: impl IntoOptionalText,
+    ) -> Result<Self, FormatError> {
+        match energy_hint.into_optional_text() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(FormatError::EmptyField {
+                        field: "section.energy_hint",
+                    });
+                }
+                self.energy_hint = Some(Arc::from(trimmed));
+            }
+            None => {
+                self.energy_hint = None;
+            }
+        }
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<(), FormatError> {
-        let _ = Self::new(
+        let mut checked = Self::new(
             self.id.clone(),
             Arc::clone(&self.name),
             self.bar_start,
             self.length_bars,
             Arc::clone(&self.color),
         )?;
+        if let Some(ref hint) = self.energy_hint {
+            checked = checked.with_energy_hint(Arc::clone(hint))?;
+        }
+        let _ = checked;
         Ok(())
     }
 
@@ -372,18 +708,19 @@ impl TryFrom<RawSongSection> for SongSection {
     type Error = FormatError;
 
     fn try_from(raw: RawSongSection) -> Result<Self, Self::Error> {
-        Self::new(raw.id, raw.name, raw.bar_start, raw.length_bars, raw.color)
+        let sec = Self::new(raw.id, raw.name, raw.bar_start, raw.length_bars, raw.color)?;
+        sec.with_energy_hint(raw.energy_hint)
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawChordEvent {
     position: BarBeat,
     symbol: Arc<str>,
 }
 
 /// Global chord track event (`<bar>.<beat>: <ChordSymbol>`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawChordEvent")]
 pub struct ChordEvent {
     pub position: BarBeat,
@@ -443,11 +780,10 @@ impl ChordEvent {
         let (bar_str, beat_str, tick_val) = match parts.as_slice() {
             [b, bt] => (*b, *bt, 0_u32),
             [b, bt, tk] => {
-                let tick_parsed: u32 =
-                    tk.parse().map_err(|_| FormatError::InvalidChordEvent {
-                        raw: raw.to_owned(),
-                        reason: "invalid tick integer",
-                    })?;
+                let tick_parsed: u32 = tk.parse().map_err(|_| FormatError::InvalidChordEvent {
+                    raw: raw.to_owned(),
+                    reason: "invalid tick integer",
+                })?;
                 (*b, *bt, tick_parsed)
             }
             _ => {
@@ -482,7 +818,10 @@ impl ChordEvent {
     #[must_use]
     pub fn to_wire_string(&self) -> String {
         if self.position.tick == 0 {
-            format!("{}.{}: {}", self.position.bar, self.position.beat, self.symbol)
+            format!(
+                "{}.{}: {}",
+                self.position.bar, self.position.beat, self.symbol
+            )
         } else {
             format!(
                 "{}.{}.{}: {}",
@@ -501,7 +840,7 @@ impl TryFrom<RawChordEvent> for ChordEvent {
 }
 
 /// Track signal domain classification.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackKind {
     Midi,
@@ -529,6 +868,10 @@ struct RawTrackSnapshot {
     #[serde(default)]
     sidechain: Option<SidechainRoute>,
     #[serde(default)]
+    sends: Vec<SendRoute>,
+    #[serde(default)]
+    automation_lanes: Vec<AutomationLaneSnapshot>,
+    #[serde(default)]
     rack: Option<CoreRackSpec>,
     #[serde(default)]
     clips: Vec<CompiledMidiClip>,
@@ -544,8 +887,8 @@ fn is_empty_arc_slice<T>(slice: &Arc<[T]>) -> bool {
 
 /// Structural-sharing immutable snapshot of a single track strip and arrangement lane.
 ///
-/// Scalar fields precede nested tables (`sidechain`, `rack`, `clips`, `score_diagnostics`)
-/// so `toml::to_string_pretty` always serializes without `ValueAfterTable`.
+/// Scalar fields precede nested tables (`sidechain`, `sends`, `automation_lanes`, `rack`, `clips`,
+/// `audio_clips`, `score_diagnostics`) so `toml::to_string_pretty` always serializes without `ValueAfterTable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawTrackSnapshot")]
 pub struct TrackSnapshot {
@@ -566,6 +909,10 @@ pub struct TrackSnapshot {
     pub rack_file: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain: Option<SidechainRoute>,
+    #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
+    pub sends: Arc<[SendRoute]>,
+    #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
+    pub automation_lanes: Arc<[AutomationLaneSnapshot]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rack: Option<Arc<CoreRackSpec>>,
     #[serde(default, skip_serializing_if = "is_empty_arc_slice")]
@@ -588,8 +935,8 @@ impl TrackSnapshot {
                 field: "track.name",
             });
         }
-        let default_score = (kind == TrackKind::Midi)
-            .then(|| Arc::<str>::from(format!("scores/{id}.score")));
+        let default_score =
+            (kind == TrackKind::Midi).then(|| Arc::<str>::from(format!("scores/{id}.score")));
         let default_rack = Some(Arc::<str>::from(format!("racks/{id}.rack.toml")));
         Ok(Self {
             id,
@@ -604,6 +951,8 @@ impl TrackSnapshot {
             score_file: default_score,
             rack_file: default_rack,
             sidechain: None,
+            sends: Arc::from([]),
+            automation_lanes: Arc::from([]),
             rack: None,
             clips: Arc::from([]),
             audio_clips: Arc::from([]),
@@ -646,6 +995,26 @@ impl TrackSnapshot {
             sc.validate()?;
             if sc.source_track_id == self.id {
                 return Err(FormatError::SelfSidechain(self.id.to_string()));
+            }
+        }
+        let mut seen_send_buses = BTreeSet::new();
+        for send in self.sends.iter() {
+            send.validate_for_track(&self.id)?;
+            if !seen_send_buses.insert(send.bus_track_id.clone()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "SendRoute.bus_track_id",
+                    id: send.bus_track_id.to_string(),
+                });
+            }
+        }
+        let mut seen_auto_params = BTreeSet::new();
+        for lane in self.automation_lanes.iter() {
+            lane.validate()?;
+            if !seen_auto_params.insert(lane.target_param.to_string()) {
+                return Err(FormatError::DuplicateId {
+                    kind: "AutomationLane.target_param",
+                    id: lane.target_param.to_string(),
+                });
             }
         }
         if let Some(ref rack) = self.rack {
@@ -719,9 +1088,13 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
     type Error = FormatError;
 
     fn try_from(mut raw: RawTrackSnapshot) -> Result<Self, Self::Error> {
-        raw.clips.sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
-        raw.audio_clips
-            .sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+        raw.clips
+            .sort_by(|a, b| a.bar_start.cmp(&b.bar_start).then_with(|| a.id.cmp(&b.id)));
+        raw.audio_clips.sort_by(|a, b| {
+            a.start_tick
+                .cmp(&b.start_tick)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let arc_clips: Vec<Arc<CompiledMidiClip>> = raw.clips.into_iter().map(Arc::new).collect();
         let arc_audio_clips: Vec<Arc<AudioClipSnapshot>> =
             raw.audio_clips.into_iter().map(Arc::new).collect();
@@ -738,6 +1111,8 @@ impl TryFrom<RawTrackSnapshot> for TrackSnapshot {
             score_file: raw.score_file,
             rack_file: raw.rack_file,
             sidechain: raw.sidechain,
+            sends: Arc::from(raw.sends),
+            automation_lanes: Arc::from(raw.automation_lanes),
             rack: raw.rack.map(Arc::new),
             clips: Arc::from(arc_clips),
             audio_clips: Arc::from(arc_audio_clips),
