@@ -129,6 +129,7 @@ pub struct IsorWorkspace {
     render_count: usize,
     selected_track_id: Option<TrackId>,
     selected_clip_id: Option<ClipId>,
+    pending_audition_seek_bar: Option<u32>,
     piano_roll: Entity<PianoRollState>,
     chat_feed: ChatFeedState,
     last_error: Option<String>,
@@ -333,6 +334,7 @@ impl IsorWorkspace {
             render_count: 0,
             selected_track_id,
             selected_clip_id,
+            pending_audition_seek_bar: None,
             piano_roll,
             chat_feed: ChatFeedState::new(),
             last_error: initial_last_error,
@@ -941,8 +943,12 @@ impl IsorWorkspace {
     ) {
         self.chat_feed.set_active_audition_pill_id(Some(pill.id));
 
-        if self.snapshot.has_pending_preview && self.snapshot.active_ab_slot != AbSlot::PreviewB {
+        let switching_to_preview_b =
+            self.snapshot.has_pending_preview && self.snapshot.active_ab_slot != AbSlot::PreviewB;
+        if switching_to_preview_b {
             self.dispatch_project_command(ProjectCommand::SetAbSlot(AbSlot::PreviewB), cx);
+        } else {
+            self.pending_audition_seek_bar = None;
         }
 
         let mut flushed = false;
@@ -961,12 +967,16 @@ impl IsorWorkspace {
             let enabled_range =
                 LoopRange::new(range.start_bar, range.end_bar, true).unwrap_or(range);
             self.dispatch_project_command(ProjectCommand::SetLoopRange(Some(enabled_range)), cx);
-            if let Ok(seek_pos) =
+            if switching_to_preview_b {
+                self.pending_audition_seek_bar = Some(range.start_bar);
+            } else if let Ok(seek_pos) =
                 self.tempo_map
                     .bar_beat_to_sample(BarBeat::new(range.start_bar, 1, 0))
             {
                 self.dispatch_project_command(ProjectCommand::Seek(seek_pos), cx);
             }
+        } else if switching_to_preview_b {
+            self.pending_audition_seek_bar = None;
         }
 
         cx.notify();
@@ -1031,6 +1041,16 @@ impl IsorWorkspace {
                     ));
                 }
                 self.snapshot = next;
+                if !self.snapshot.has_pending_preview {
+                    self.pending_audition_seek_bar = None;
+                } else if self.snapshot.active_ab_slot == AbSlot::PreviewB
+                    && let Some(start_bar) = self.pending_audition_seek_bar.take()
+                    && let Ok(seek_pos) = self
+                        .tempo_map
+                        .bar_beat_to_sample(BarBeat::new(start_bar, 1, 0))
+                {
+                    self.dispatch_project_command(ProjectCommand::Seek(seek_pos), cx);
+                }
             }
             BackendEvent::JobProgressUpdated(progress) => match progress.kind {
                 JobKind::Export => {

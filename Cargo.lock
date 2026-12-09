@@ -3296,6 +3296,7 @@ dependencies = [
  "isor-protocol",
  "isor-session",
  "isor-workspace",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
 ]
