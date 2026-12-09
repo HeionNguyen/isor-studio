@@ -8,17 +8,18 @@ use isor_core::{
     TimeSignature, TrackId,
 };
 use isor_protocol::{
-    AbSlot, AudioClipSnapshot, AudioClipTomlDto, ChordEvent, ChordTrackTomlDto, CompiledMidiClip,
-    CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec,
-    ISOR_SCHEMA_VERSION, ImportJob, ImportMediaKind, KeySignatureTomlDto, LiveMidiMessage,
-    LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB,
-    MIN_HPF_HZ, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef,
-    MasterBusSnapshot, MasterBusTomlDto, MidiNotePatch, MidiNoteSpec, MixerStripTomlDto,
-    MixerTomlDto, MusicalDiffSummary, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec,
-    RackInstrumentKind, RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic,
-    SectionTomlDto, SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto,
-    SongSection, TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32,
-    round_norm_f64, topological_sidechain_order,
+    AbSlot, AudioClipSnapshot, AudioClipTomlDto, AutomationLaneSnapshot, ChordEvent,
+    ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS,
+    DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec, ISOR_SCHEMA_VERSION, ImportJob,
+    ImportMediaKind, KeySignatureTomlDto, LiveMidiMessage, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ,
+    MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RACK_PARAM_VALUE,
+    MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusSnapshot, MasterBusTomlDto,
+    MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary,
+    ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
+    SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto, SectionUpsertSpec, SendRoute,
+    SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection,
+    TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32, round_norm_f64,
+    topological_sidechain_order,
 };
 use isor_score::{
     AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
 use crate::media::{import_audio_file, import_smf_bytes_to_clip};
-use crate::persistence::{load_isor_folder, save_isor_folder};
+use crate::persistence::{clean_preview_staging_dir, load_isor_folder, save_isor_folder};
 
 /// Structural-sharing per-track state stored in [`SessionState`] and shared `O(1)` with [`SessionViewSnapshot`].
 pub type TrackState = TrackSnapshot;
@@ -196,7 +197,9 @@ fn validate_f64_range(
     Ok(())
 }
 
-fn validate_and_sort_sections(mut sections: Vec<SongSection>) -> Result<Vec<SongSection>, FormatError> {
+fn validate_and_sort_sections(
+    mut sections: Vec<SongSection>,
+) -> Result<Vec<SongSection>, FormatError> {
     let mut seen_ids = BTreeSet::new();
     for sec in &sections {
         sec.validate()?;
@@ -230,8 +233,7 @@ fn validate_and_sort_chords(
     let mut seen_positions = BTreeSet::new();
     for chord in &mut chords {
         *chord = ChordEvent::new(chord.position, Arc::clone(&chord.symbol))?;
-        if chord.position.beat > time_signature.numerator()
-            || chord.position.tick >= ticks_per_beat
+        if chord.position.beat > time_signature.numerator() || chord.position.tick >= ticks_per_beat
         {
             return Err(FormatError::Core(CoreError::InvalidBarBeat {
                 bar: chord.position.bar,
@@ -256,7 +258,9 @@ fn validate_tracks(
 ) -> Result<(), SessionError> {
     let mut seen_ids = BTreeSet::new();
     for trk_arc in tracks.iter_mut() {
-        if trk_arc.kind == TrackKind::Midi && !trk_arc.clips.is_empty() && trk_arc.score_file.is_none()
+        if trk_arc.kind == TrackKind::Midi
+            && !trk_arc.clips.is_empty()
+            && trk_arc.score_file.is_none()
         {
             let mut with_sf = (**trk_arc).clone();
             with_sf.score_file = Some(Arc::from(format!("{SCORES_DIR}/{}.score", with_sf.id)));
@@ -312,6 +316,14 @@ fn validate_tracks(
                 });
             }
         }
+        for send in trk.sends.iter() {
+            if !seen_ids.contains(&send.bus_track_id) {
+                return Err(SessionError::Protocol(ProtocolError::NotFound {
+                    kind: "SendBusTrackId",
+                    id: send.bus_track_id.to_string(),
+                }));
+            }
+        }
     }
     let _ = topological_sidechain_order(tracks)?;
     Ok(())
@@ -346,7 +358,8 @@ impl SessionState {
 
         validate_f64_range("bpm", bpm, MIN_BPM, MAX_BPM)?;
         let rounded_bpm = round_bpm(bpm);
-        let validated_ts = TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
+        let validated_ts =
+            TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
         if ppq == 0 || ppq > MAX_PPQ || !ppq.is_multiple_of(8) {
             return Err(SessionError::Core(CoreError::InvalidPpq(ppq)));
         }
@@ -416,16 +429,30 @@ impl SessionState {
         let mut tracks: Vec<Arc<TrackState>> = Vec::with_capacity(session.tracks.len());
         for trk_dto in session.tracks {
             let strip = strips_by_id.remove(&trk_dto.id);
-            let (gain_db, pan, mute, solo, hpf_hz, sidechain) = match strip {
+            let (gain_db, pan, mute, solo, hpf_hz, sidechain, sends, automation_lanes) = match strip
+            {
                 Some(s) => (
                     round_db_f32(s.gain_db),
                     round_db_f32(s.pan),
                     s.mute,
                     s.solo,
                     s.hpf_hz.map(round_db_f32),
-                    s.sidechain_source.as_ref().map(SidechainSourceTomlDto::to_route),
+                    s.sidechain_source
+                        .as_ref()
+                        .map(SidechainSourceTomlDto::to_route),
+                    Arc::from(s.sends),
+                    Arc::from(s.automation_lanes),
                 ),
-                None => (0.0, 0.0, false, false, None, None),
+                None => (
+                    0.0,
+                    0.0,
+                    false,
+                    false,
+                    None,
+                    None,
+                    Arc::from([]),
+                    Arc::from([]),
+                ),
             };
 
             let audio_clips: Vec<Arc<AudioClipSnapshot>> = trk_dto
@@ -444,6 +471,8 @@ impl SessionState {
                 solo,
                 hpf_hz,
                 sidechain,
+                sends,
+                automation_lanes,
                 register_hint: trk_dto.register_hint.map(Arc::from),
                 score_file: trk_dto.score_file.map(Arc::from),
                 rack_file: trk_dto.rack_file.map(Arc::from),
@@ -516,7 +545,7 @@ impl SessionState {
                 Some(ref sc) => Some(SidechainSourceTomlDto::from_route(sc)?),
                 None => None,
             };
-            strip_dtos.push(MixerStripTomlDto::new(
+            let mut strip_dto = MixerStripTomlDto::new(
                 trk.id.clone(),
                 round_db_f32(trk.gain_db),
                 round_db_f32(trk.pan),
@@ -524,7 +553,14 @@ impl SessionState {
                 trk.solo,
                 trk.hpf_hz.map(round_db_f32),
                 sidechain_source,
-            )?);
+            )?;
+            if !trk.sends.is_empty() {
+                strip_dto = strip_dto.with_sends(trk.sends.to_vec())?;
+            }
+            if !trk.automation_lanes.is_empty() {
+                strip_dto = strip_dto.with_automation_lanes(trk.automation_lanes.to_vec())?;
+            }
+            strip_dtos.push(strip_dto);
         }
 
         let mut session_dto = SessionTomlDto {
@@ -834,13 +870,25 @@ impl SessionState {
             if trk.id == *track_id {
                 continue;
             }
-            if trk
+            let had_dangling_sc = trk
                 .sidechain
                 .as_ref()
-                .is_some_and(|sc| sc.source_track_id == *track_id)
-            {
+                .is_some_and(|sc| sc.source_track_id == *track_id);
+            let had_dangling_send = trk.sends.iter().any(|s| s.bus_track_id == *track_id);
+            if had_dangling_sc || had_dangling_send {
                 let mut cleaned = (**trk).clone();
-                cleaned.sidechain = None;
+                if had_dangling_sc {
+                    cleaned.sidechain = None;
+                }
+                if had_dangling_send {
+                    let kept: Vec<SendRoute> = cleaned
+                        .sends
+                        .iter()
+                        .filter(|s| s.bus_track_id != *track_id)
+                        .cloned()
+                        .collect();
+                    cleaned.sends = Arc::from(kept);
+                }
                 list.push(Arc::new(cleaned));
             } else {
                 list.push(Arc::clone(trk));
@@ -852,22 +900,14 @@ impl SessionState {
         Ok(next)
     }
 
-    pub fn with_track_mute(
-        &self,
-        track_id: &TrackId,
-        mute: bool,
-    ) -> Result<Self, ProtocolError> {
+    pub fn with_track_mute(&self, track_id: &TrackId, mute: bool) -> Result<Self, ProtocolError> {
         self.map_single_track(track_id, |trk| {
             trk.mute = mute;
             Ok(())
         })
     }
 
-    pub fn with_track_solo(
-        &self,
-        track_id: &TrackId,
-        solo: bool,
-    ) -> Result<Self, ProtocolError> {
+    pub fn with_track_solo(&self, track_id: &TrackId, solo: bool) -> Result<Self, ProtocolError> {
         self.map_single_track(track_id, |trk| {
             trk.solo = solo;
             Ok(())
@@ -921,11 +961,8 @@ impl SessionState {
     ) -> Result<Self, ProtocolError> {
         let normalized = match sidechain {
             Some(sc) => {
-                let route = SidechainRoute::new(
-                    sc.source_track_id.clone(),
-                    sc.amount_db,
-                    sc.release_ms,
-                )?;
+                let route =
+                    SidechainRoute::new(sc.source_track_id.clone(), sc.amount_db, sc.release_ms)?;
                 if route.source_track_id == *track_id {
                     return Err(ProtocolError::Format(FormatError::SelfSidechain(
                         track_id.to_string(),
@@ -948,6 +985,86 @@ impl SessionState {
         })?;
         let _ = topological_sidechain_order(&next.tracks)?;
         Ok(next)
+    }
+
+    pub fn with_track_register_hint(
+        &self,
+        track_id: &TrackId,
+        register_hint: Option<&str>,
+    ) -> Result<Self, ProtocolError> {
+        let normalized = match register_hint {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "track.register_hint",
+                    }));
+                }
+                Some(Arc::from(trimmed))
+            }
+            None => None,
+        };
+        self.map_single_track(track_id, |trk| {
+            trk.register_hint = normalized;
+            Ok(())
+        })
+    }
+
+    pub fn with_track_sends(
+        &self,
+        track_id: &TrackId,
+        sends: Vec<SendRoute>,
+    ) -> Result<Self, ProtocolError> {
+        let mut seen_buses = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(sends.len());
+        for send in sends {
+            let clean = SendRoute::new_for_source(
+                track_id,
+                send.bus_track_id,
+                send.level_db,
+                send.pre_fader,
+            )?;
+            if !seen_buses.insert(clean.bus_track_id.clone()) {
+                return Err(ProtocolError::Format(FormatError::DuplicateId {
+                    kind: "SendRoute.bus_track_id",
+                    id: clean.bus_track_id.to_string(),
+                }));
+            }
+            if !self.tracks.iter().any(|t| t.id == clean.bus_track_id) {
+                return Err(ProtocolError::NotFound {
+                    kind: "SendBusTrackId",
+                    id: clean.bus_track_id.to_string(),
+                });
+            }
+            normalized.push(clean);
+        }
+
+        self.map_single_track(track_id, |trk| {
+            trk.sends = Arc::from(normalized);
+            Ok(())
+        })
+    }
+
+    pub fn with_upserted_track_automation(
+        &self,
+        track_id: &TrackId,
+        lane: AutomationLaneSnapshot,
+    ) -> Result<Self, ProtocolError> {
+        let clean =
+            AutomationLaneSnapshot::new(Arc::clone(&lane.target_param), lane.points.to_vec())?;
+        self.map_single_track(track_id, |trk| {
+            let mut lanes = trk.automation_lanes.to_vec();
+            if let Some(existing) = lanes
+                .iter_mut()
+                .find(|l| l.target_param == clean.target_param)
+            {
+                *existing = clean;
+            } else {
+                lanes.push(clean);
+            }
+            trk.automation_lanes = Arc::from(lanes);
+            Ok(())
+        })
     }
 
     pub fn with_master_gain_db(&self, gain_db: f32) -> Result<Self, ProtocolError> {
@@ -1019,6 +1136,84 @@ impl SessionState {
         Ok(next)
     }
 
+    /// Replaces the entire arrangement section map with a validated, non-overlapping sorted list.
+    pub fn with_section_map(&self, sections: Vec<SongSection>) -> Result<Self, ProtocolError> {
+        let sorted = validate_and_sort_sections(sections)?;
+        let mut next = self.clone();
+        next.sections = Arc::from(sorted);
+        Ok(next)
+    }
+
+    /// Upserts a batch of [`SectionUpsertSpec`] entries into the section map, preserving existing
+    /// section colors when `spec.color` is omitted and evicting superseded overlapping spans.
+    pub fn with_upserted_section_map(
+        &self,
+        specs: &[SectionUpsertSpec],
+    ) -> Result<Self, ProtocolError> {
+        const PALETTE: [&str; 6] = [
+            "#4F6D7A", "#56A3A6", "#DB504A", "#E3B505", "#6B8F71", "#8E6C88",
+        ];
+
+        let mut incoming = Vec::with_capacity(specs.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            let existing_color = self
+                .sections
+                .iter()
+                .find(|s| s.id == spec.id)
+                .map(|s| s.color.as_ref());
+            let fallback_color = existing_color.unwrap_or(PALETTE[idx % PALETTE.len()]);
+            incoming.push(spec.to_song_section(fallback_color)?);
+        }
+
+        let mut combined: Vec<SongSection> = self
+            .sections
+            .iter()
+            .filter(|existing| {
+                let ex_start = u64::from(existing.bar_start);
+                let ex_end = ex_start.saturating_add(u64::from(existing.length_bars));
+                !incoming.iter().any(|inc| {
+                    let inc_start = u64::from(inc.bar_start);
+                    let inc_end = inc_start.saturating_add(u64::from(inc.length_bars));
+                    inc.id == existing.id || (ex_start < inc_end && inc_start < ex_end)
+                })
+            })
+            .cloned()
+            .collect();
+        combined.extend(incoming);
+        self.with_section_map(combined)
+    }
+
+    /// Splices `events` over `[bar_start, end_bar_exclusive)` on the global chord track,
+    /// replacing any existing chords inside that bar range while preserving chords outside it.
+    pub fn with_chord_progression_range(
+        &self,
+        bar_start: u32,
+        end_bar_exclusive: u32,
+        events: Vec<ChordEvent>,
+    ) -> Result<Self, ProtocolError> {
+        if bar_start == 0 || end_bar_exclusive <= bar_start {
+            return Err(ProtocolError::Format(FormatError::OutOfRange {
+                field: "chord.end_bar",
+                value: f64::from(end_bar_exclusive),
+                min: f64::from(bar_start).max(1.0) + 1.0,
+                max: f64::from(u32::MAX),
+            }));
+        }
+        let mut combined: Vec<ChordEvent> = self
+            .chords
+            .iter()
+            .filter(|c| c.position.bar < bar_start || c.position.bar >= end_bar_exclusive)
+            .cloned()
+            .collect();
+        combined.extend(events);
+        let sorted = validate_and_sort_chords(combined, self.time_signature, self.ppq)?;
+
+        let mut next = self.clone();
+        next.chords = Arc::from(sorted);
+        next.refresh_scale_lock_diagnostics();
+        Ok(next)
+    }
+
     pub fn with_chord_event(&self, chord: ChordEvent) -> Result<Self, ProtocolError> {
         let normalized = ChordEvent::new(chord.position, Arc::clone(&chord.symbol))?;
         let ticks_per_beat = self.time_signature.ticks_per_beat(self.ppq);
@@ -1035,10 +1230,7 @@ impl SessionState {
         }
 
         let mut list = self.chords.to_vec();
-        if let Some(slot) = list
-            .iter_mut()
-            .find(|c| c.position == normalized.position)
-        {
+        if let Some(slot) = list.iter_mut().find(|c| c.position == normalized.position) {
             *slot = normalized;
         } else {
             list.push(normalized);
@@ -1491,13 +1683,12 @@ impl SessionState {
                 })
                 .collect();
 
-            let target = inputs
-                .iter_mut()
-                .find(|n| n.id == note_id)
-                .ok_or_else(|| ProtocolError::NotFound {
+            let target = inputs.iter_mut().find(|n| n.id == note_id).ok_or_else(|| {
+                ProtocolError::NotFound {
                     kind: "NoteId",
                     id: note_id.to_string(),
-                })?;
+                }
+            })?;
 
             if let Some(new_tick) = patch.start_tick {
                 if new_tick.as_u64() >= clip_ticks {
@@ -2043,9 +2234,7 @@ impl SessionState {
                         || t.audio_clips.iter().any(|c| c.id.as_str() == candidate)
                 }),
             };
-            if !collides
-                && let Ok(id) = ClipId::new(candidate)
-            {
+            if !collides && let Ok(id) = ClipId::new(candidate) {
                 return id;
             }
             index = index.saturating_add(1);
@@ -2071,7 +2260,11 @@ impl SessionState {
             } else {
                 clips.push(Arc::new(clip));
             }
-            clips.sort_by(|a, b| a.start_tick.cmp(&b.start_tick).then_with(|| a.id.cmp(&b.id)));
+            clips.sort_by(|a, b| {
+                a.start_tick
+                    .cmp(&b.start_tick)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             trk.audio_clips = Arc::from(clips);
             Ok(())
         })
@@ -2127,7 +2320,8 @@ impl SessionState {
         } else {
             track_name
         };
-        let with_track = self.with_added_track(new_id.clone(), safe_name, TrackKind::Audio, None)?;
+        let with_track =
+            self.with_added_track(new_id.clone(), safe_name, TrackKind::Audio, None)?;
         let next = with_track.with_upserted_audio_clip(&new_id, clip)?;
         Ok((next, new_id))
     }
@@ -2157,7 +2351,6 @@ impl SessionState {
         Ok((next, new_id))
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Atomic A/B Preview Branch & Bounded Undo/Redo SessionStore
@@ -2336,6 +2529,16 @@ impl SessionStore {
         &self.base_state
     }
 
+    /// Returns `PreviewB`'s [`SessionState`] whenever a preview branch is pending (regardless of
+    /// `active_ab_slot`), falling back to `base_state` when no preview is pending.
+    #[must_use]
+    pub const fn preview_or_base_state(&self) -> &SessionState {
+        match self.preview {
+            Some(ref preview) => &preview.state,
+            None => &self.base_state,
+        }
+    }
+
     #[must_use]
     pub const fn active_ab_slot(&self) -> AbSlot {
         self.active_ab_slot
@@ -2468,7 +2671,11 @@ impl SessionStore {
         self.undo_stack.push_back(previous_base);
     }
 
-    fn mutate_target_state<F>(&mut self, next_revision: RevisionId, f: F) -> Result<(), ProtocolError>
+    fn mutate_target_state<F>(
+        &mut self,
+        next_revision: RevisionId,
+        f: F,
+    ) -> Result<(), ProtocolError>
     where
         F: FnOnce(&SessionState) -> Result<SessionState, ProtocolError>,
     {
@@ -2494,6 +2701,9 @@ impl SessionStore {
         path: PathBuf,
         loaded_state: SessionState,
     ) -> SessionViewSnapshot {
+        if path.exists() {
+            let _ = clean_preview_staging_dir(&path);
+        }
         self.base_state = loaded_state;
         self.preview = None;
         self.active_ab_slot = AbSlot::OriginalA;
@@ -2505,6 +2715,103 @@ impl SessionStore {
         self.project_path = Some(path);
         self.revision_id = self.revision_id.next();
         self.snapshot()
+    }
+
+    /// Atomically forks `PreviewBranch` from `base_state` (if none exists) and mutates ONLY
+    /// `preview.state` (never mutating `base_state` or pushing onto `undo_stack`, even when the UI
+    /// toggled `active_ab_slot` to `AbSlot::OriginalA`), switching `active_ab_slot` to `PreviewB`.
+    pub fn mutate_preview_state<F, T>(
+        &mut self,
+        summary: impl Into<Arc<str>>,
+        mutator: F,
+    ) -> Result<(SessionViewSnapshot, RevisionId, T), ProtocolError>
+    where
+        F: FnOnce(&SessionState, RevisionId) -> Result<(SessionState, T), ProtocolError>,
+    {
+        let next_rev = self.revision_id.next();
+        let source_state = self.preview_or_base_state();
+        let (updated_state, output) = mutator(source_state, next_rev)?;
+
+        let raw_summary: Arc<str> = summary.into();
+        let trimmed = raw_summary.trim();
+        let normalized_summary: Arc<str> = if trimmed.is_empty() {
+            Arc::from("Studio Crew Preview")
+        } else if trimmed.len() == raw_summary.len() {
+            raw_summary
+        } else {
+            Arc::from(trimmed)
+        };
+
+        if let Some(ref mut existing) = self.preview {
+            existing.state = updated_state;
+            existing.preview_revision = next_rev;
+            existing.summary = normalized_summary;
+        } else {
+            self.preview = Some(PreviewBranch::new(
+                self.revision_id,
+                next_rev,
+                normalized_summary,
+                updated_state,
+            ));
+        }
+        self.active_ab_slot = AbSlot::PreviewB;
+        self.revision_id = next_rev;
+        Ok((self.snapshot(), next_rev, output))
+    }
+
+    /// Updates acoustic loudness and true-peak measurements on the active [`PreviewBranch`].
+    pub fn set_preview_acoustic_metrics(
+        &mut self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
+        let normalized_lufs = match integrated_lufs {
+            Some(lufs) => {
+                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
+                Some(round_db_f32(lufs))
+            }
+            None => None,
+        };
+        let normalized_tp = match true_peak_dbtp {
+            Some(tp) => {
+                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
+                Some(round_db_f32(tp))
+            }
+            None => None,
+        };
+        let next_rev = self.revision_id.next();
+        let Some(ref mut preview) = self.preview else {
+            return Err(ProtocolError::InvalidCommand(
+                "cannot update preview acoustic metrics when no preview branch is active"
+                    .to_owned(),
+            ));
+        };
+        preview.set_acoustic_metrics(normalized_lufs, normalized_tp, clipped_samples);
+        preview.preview_revision = next_rev;
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
+    }
+
+    /// Updates acoustic measurements if a [`PreviewBranch`] is active, returning `Ok(None)` when
+    /// no preview branch is pending.
+    pub fn update_preview_acoustic_metrics_if_active(
+        &mut self,
+        integrated_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<Option<SessionViewSnapshot>, ProtocolError> {
+        if !self.has_pending_preview() {
+            if let Some(lufs) = integrated_lufs {
+                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
+            }
+            if let Some(tp) = true_peak_dbtp {
+                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
+            }
+            return Ok(None);
+        }
+        self.set_preview_acoustic_metrics(integrated_lufs, true_peak_dbtp, clipped_samples)
+            .map(Some)
     }
 
     /// Records completion of an atomic `<name>.isor/` save and advances `revision_id`.
@@ -2523,7 +2830,8 @@ impl SessionStore {
     ) -> Result<SessionViewSnapshot, ProtocolError> {
         let next_rev = self.revision_id.next();
         self.mutate_target_state(next_rev, |s| {
-            let (updated, _) = s.with_imported_audio_clip(target_track_id, fallback_track_name, clip)?;
+            let (updated, _) =
+                s.with_imported_audio_clip(target_track_id, fallback_track_name, clip)?;
             Ok(updated)
         })?;
         self.revision_id = next_rev;
@@ -2539,7 +2847,8 @@ impl SessionStore {
     ) -> Result<SessionViewSnapshot, ProtocolError> {
         let next_rev = self.revision_id.next();
         self.mutate_target_state(next_rev, |s| {
-            let (updated, _) = s.with_imported_midi_clip(target_track_id, fallback_track_name, clip)?;
+            let (updated, _) =
+                s.with_imported_midi_clip(target_track_id, fallback_track_name, clip)?;
             Ok(updated)
         })?;
         self.revision_id = next_rev;
@@ -2548,7 +2857,10 @@ impl SessionStore {
 
     /// Applies any [`ProjectCommand`] variant atomically and returns the updated [`SessionViewSnapshot`].
     #[allow(clippy::too_many_lines)]
-    pub fn apply_command(&mut self, cmd: ProjectCommand) -> Result<SessionViewSnapshot, ProtocolError> {
+    pub fn apply_command(
+        &mut self,
+        cmd: ProjectCommand,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
         let next_rev = self.revision_id.next();
 
         match cmd {
@@ -2630,6 +2942,22 @@ impl SessionStore {
             } => {
                 self.mutate_target_state(next_rev, |s| {
                     s.with_track_sidechain(&track_id, sidechain)
+                })?;
+            }
+            ProjectCommand::SetTrackRegisterHint {
+                track_id,
+                register_hint,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_track_register_hint(&track_id, register_hint.as_deref())
+                })?;
+            }
+            ProjectCommand::SetTrackSends { track_id, sends } => {
+                self.mutate_target_state(next_rev, |s| s.with_track_sends(&track_id, sends))?;
+            }
+            ProjectCommand::UpsertTrackAutomation { track_id, lane } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_upserted_track_automation(&track_id, lane)
                 })?;
             }
             ProjectCommand::SetMasterGainDb(gain_db) => {
@@ -2734,9 +3062,7 @@ impl SessionStore {
                 fx,
                 index,
             } => {
-                self.mutate_target_state(next_rev, |s| {
-                    s.with_added_rack_fx(&track_id, fx, index)
-                })?;
+                self.mutate_target_state(next_rev, |s| s.with_added_rack_fx(&track_id, fx, index))?;
             }
             ProjectCommand::RemoveRackFx {
                 track_id,
@@ -2779,9 +3105,7 @@ impl SessionStore {
                 slot,
                 value,
             } => {
-                self.mutate_target_state(next_rev, |s| {
-                    s.with_macro_value(&track_id, slot, value)
-                })?;
+                self.mutate_target_state(next_rev, |s| s.with_macro_value(&track_id, slot, value))?;
             }
             ProjectCommand::SetMacroBinding { track_id, binding } => {
                 self.mutate_target_state(next_rev, |s| s.with_macro_binding(&track_id, binding))?;
@@ -2844,6 +3168,14 @@ impl SessionStore {
                 self.active_ab_slot = self.active_ab_slot.toggle();
             }
             ProjectCommand::AcceptPreview => {
+                if let Some(ref branch) = self.preview
+                    && let Some(ref project_dir) = self.project_path
+                {
+                    save_isor_folder(project_dir, &branch.state)?;
+                    clean_preview_staging_dir(project_dir)?;
+                } else if let Some(ref project_dir) = self.project_path {
+                    clean_preview_staging_dir(project_dir)?;
+                }
                 if let Some(branch) = self.preview.take() {
                     let previous = std::mem::replace(&mut self.base_state, branch.state);
                     self.push_undo_entry(previous);
@@ -2852,6 +3184,9 @@ impl SessionStore {
                 self.active_ab_slot = AbSlot::OriginalA;
             }
             ProjectCommand::RevertPreview => {
+                if let Some(ref project_dir) = self.project_path {
+                    clean_preview_staging_dir(project_dir)?;
+                }
                 self.preview = None;
                 self.active_ab_slot = AbSlot::OriginalA;
             }
@@ -2913,8 +3248,13 @@ impl SessionStore {
 
         if media_kind.is_audio() {
             let sample_rate = self.active_state().tempo_map().sample_rate();
-            let payload =
-                import_audio_file(&job.source_path, sample_rate, None, Some(job.job_id), |_, _| {})?;
+            let payload = import_audio_file(
+                &job.source_path,
+                sample_rate,
+                None,
+                Some(job.job_id),
+                |_, _| {},
+            )?;
             let clip_id = self
                 .active_state()
                 .next_unique_clip_id(job.target_track_id.as_ref(), "clip_audio");

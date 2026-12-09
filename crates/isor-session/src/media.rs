@@ -111,12 +111,13 @@ pub fn decode_audio_bytes_to_planar_f32(
             reason: format!("probe: {err}"),
         })?;
 
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or_else(|| SessionError::MediaDecode {
-            path: source_path.to_path_buf(),
-            reason: "no default audio track found".to_owned(),
-        })?;
+    let track =
+        format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| SessionError::MediaDecode {
+                path: source_path.to_path_buf(),
+                reason: "no default audio track found".to_owned(),
+            })?;
     let track_id = track.id;
     let audio_params = track
         .codec_params
@@ -135,7 +136,9 @@ pub fn decode_audio_bytes_to_planar_f32(
             reason: "missing audio sample rate".to_owned(),
         })?;
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
-        return Err(SessionError::Core(CoreError::InvalidSampleRate(sample_rate)));
+        return Err(SessionError::Core(CoreError::InvalidSampleRate(
+            sample_rate,
+        )));
     }
 
     let raw_channels = audio_params
@@ -270,17 +273,14 @@ pub fn resample_planar_f32(
     let needed = resampler.process_all_needed_output_len(input_len);
     let mut planar_out = vec![vec![0.0_f32; needed]; channels];
 
-    let adapter_in =
-        SequentialSliceOfVecs::new(planar_in, channels, input_len).map_err(|err| {
-            SessionError::MediaEncode {
-                reason: format!("rubato input adapter error: {err}"),
-            }
-        })?;
-    let mut adapter_out =
-        SequentialSliceOfVecs::new_mut(&mut planar_out, channels, needed).map_err(|err| {
-            SessionError::MediaEncode {
-                reason: format!("rubato output adapter error: {err}"),
-            }
+    let adapter_in = SequentialSliceOfVecs::new(planar_in, channels, input_len).map_err(|err| {
+        SessionError::MediaEncode {
+            reason: format!("rubato input adapter error: {err}"),
+        }
+    })?;
+    let mut adapter_out = SequentialSliceOfVecs::new_mut(&mut planar_out, channels, needed)
+        .map_err(|err| SessionError::MediaEncode {
+            reason: format!("rubato output adapter error: {err}"),
         })?;
 
     let (_consumed, produced) = resampler
@@ -337,7 +337,8 @@ pub fn import_audio_file(
         .map_or_else(|| Arc::from("audio.wav"), Arc::from);
 
     on_stage("decoding", 0.2);
-    let decoded = decode_audio_bytes_to_planar_f32(raw_bytes, ext_hint, source_path, cancel, job_id)?;
+    let decoded =
+        decode_audio_bytes_to_planar_f32(raw_bytes, ext_hint, source_path, cancel, job_id)?;
 
     if is_cancelled(cancel) {
         return Err(SessionError::JobCancelled {
@@ -550,9 +551,8 @@ pub fn encode_wav_stereo(
             for i in 0..frames {
                 for sample in [buf.left[i], buf.right[i]] {
                     let s = f64::from(sanitize_f32(sample)).clamp(-1.0, 1.0);
-                    let quantized = (s * MAX_I24_F64)
-                        .round()
-                        .clamp(MIN_I24_F64, MAX_I24_F64) as i32;
+                    let quantized =
+                        (s * MAX_I24_F64).round().clamp(MIN_I24_F64, MAX_I24_F64) as i32;
                     let bytes = quantized.to_le_bytes();
                     out.extend_from_slice(&bytes[0..3]);
                 }
@@ -615,9 +615,7 @@ pub fn encode_flac_24bit_stereo(buf: &OfflineRenderBuffer) -> Result<Vec<u8>, Se
     for i in 0..frames {
         for sample in [buf.left[i], buf.right[i]] {
             let s = f64::from(sanitize_f32(sample)).clamp(-1.0, 1.0);
-            let q = (s * MAX_I24_F64)
-                .round()
-                .clamp(MIN_I24_F64, MAX_I24_F64) as i32;
+            let q = (s * MAX_I24_F64).round().clamp(MIN_I24_F64, MAX_I24_F64) as i32;
             samples_i32.push(q);
         }
     }
@@ -712,8 +710,7 @@ pub fn import_smf_bytes_to_clip(
                                 .or_default()
                                 .push_back((scaled_tick, v));
                         }
-                        MidiMessage::NoteOff { key, .. }
-                        | MidiMessage::NoteOn { key, .. } => {
+                        MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. } => {
                             let k = key.as_int();
                             if let Some(queue) = active.get_mut(&(ch, k))
                                 && let Some((start_tick, velocity)) = queue.pop_front()
@@ -997,8 +994,11 @@ fn collect_clip_midi_events<'a>(
     };
 
     let mut emit_note = |rel_start_clip: u64, rel_end_clip: u64, key: u8, vel: u8| {
-        let start_session = clip_start_session_tick
-            .saturating_add(scale_ticks_u64(rel_start_clip, clip_ppq, session_ppq));
+        let start_session = clip_start_session_tick.saturating_add(scale_ticks_u64(
+            rel_start_clip,
+            clip_ppq,
+            session_ppq,
+        ));
         let end_session = clip_start_session_tick
             .saturating_add(scale_ticks_u64(rel_end_clip, clip_ppq, session_ppq))
             .max(start_session.saturating_add(1));
@@ -1019,8 +1019,8 @@ fn collect_clip_midi_events<'a>(
         };
 
         let smf_start = scale_ticks_u64(shifted_start, session_ppq, smf_ppq);
-        let smf_end = scale_ticks_u64(shifted_end, session_ppq, smf_ppq)
-            .max(smf_start.saturating_add(1));
+        let smf_end =
+            scale_ticks_u64(shifted_end, session_ppq, smf_ppq).max(smf_start.saturating_add(1));
         let key7 = u7::new(key & 0x7F);
         let vel7 = u7::new(vel.clamp(1, 127) & 0x7F);
 
@@ -1088,7 +1088,9 @@ pub fn compute_export_window(
     bar_range: Option<ExportBarRange>,
 ) -> Result<(u64, u64), SessionError> {
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
-        return Err(SessionError::Core(CoreError::InvalidSampleRate(sample_rate)));
+        return Err(SessionError::Core(CoreError::InvalidSampleRate(
+            sample_rate,
+        )));
     }
     let tempo_map = TempoMap::new(
         snapshot.transport.bpm,
