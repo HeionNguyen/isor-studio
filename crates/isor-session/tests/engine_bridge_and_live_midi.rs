@@ -79,15 +79,19 @@ impl EngineBridge for RecordingEngineBridge {
         preview_snapshot: Option<&SessionViewSnapshot>,
         active_slot: AbSlot,
     ) -> Result<(), ProtocolError> {
-        self.inner.lock().expect("lock").graph_syncs.push(RecordedGraphSync {
-            base_revision: base_snapshot.revision_id,
-            base_track_count: base_snapshot.tracks.len(),
-            has_preview: preview_snapshot.is_some(),
-            preview_bass_pan: preview_snapshot
-                .and_then(|p| p.tracks.get(1))
-                .map(|t| t.pan),
-            active_slot,
-        });
+        self.inner
+            .lock()
+            .expect("lock")
+            .graph_syncs
+            .push(RecordedGraphSync {
+                base_revision: base_snapshot.revision_id,
+                base_track_count: base_snapshot.tracks.len(),
+                has_preview: preview_snapshot.is_some(),
+                preview_bass_pan: preview_snapshot
+                    .and_then(|p| p.tracks.get(1))
+                    .map(|t| t.pan),
+                active_slot,
+            });
         Ok(())
     }
 
@@ -205,7 +209,10 @@ fn standalone_send_live_midi_zero_churn_validation_and_telemetry() {
         "SendLiveMidi must never emit BackendEvent::SnapshotUpdated"
     );
     assert_eq!(telemetry.midi_in_event_count(), 2);
-    assert!(!telemetry.midi_in_active(), "releasing sole active note clears midi_in_active");
+    assert!(
+        !telemetry.midi_in_active(),
+        "releasing sole active note clears midi_in_active"
+    );
     assert_eq!(telemetry.last_midi_message(), Some(note_off));
 
     // 3. Unknown TrackId returns `ProtocolError::NotFound { kind: "track", .. }` without bumping count.
@@ -234,12 +241,9 @@ fn standalone_send_live_midi_zero_churn_validation_and_telemetry() {
             source: LiveMidiSource::HardwarePort,
         })
         .expect("note on 1");
-    let note_on_g = LiveMidiMessage::note_on(
-        MidiChannel::CH1,
-        Pitch::from_midi(67).expect("G4"),
-        96,
-    )
-    .expect("note on 2");
+    let note_on_g =
+        LiveMidiMessage::note_on(MidiChannel::CH1, Pitch::from_midi(67).expect("G4"), 96)
+            .expect("note on 2");
     backend
         .send_command(ProjectCommand::SendLiveMidi {
             target_track_id: None,
@@ -309,7 +313,10 @@ fn engine_bridge_graph_sync_preview_transport_ab_and_single_count_midi() {
             register_hint: None,
         })
         .expect("add bass");
-    assert_eq!(bridge.graph_syncs().last().expect("sync").base_track_count, 2);
+    assert_eq!(
+        bridge.graph_syncs().last().expect("sync").base_track_count,
+        2
+    );
 
     // Transport commands forward via `apply_transport`.
     backend
@@ -760,8 +767,8 @@ fn engine_sync_gate_serializes_concurrent_revisions_without_blocking_live_midi_o
     drop(snap_rx);
     let _ = observer_join;
 
-    // Verify `EngineBridge` executed `rev = 2` (`SyncGraphs` + `SetActiveAbSlot(PreviewB)`)
-    // strictly BEFORE `rev = 3` (`ApplyTransport`) and `rev = 4` (`SetActiveAbSlot(OriginalA)`).
+    // Verify `EngineBridge` executed `rev = 2` (`SyncGraphs` + `SetActiveAbSlot(PreviewB)` + `ApplyTransport`)
+    // strictly BEFORE `rev = 3` (`ApplyTransport`) and `rev = 4` (`SetActiveAbSlot(OriginalA)` + `ApplyTransport`).
     assert_eq!(
         bridge.observed_ops(),
         vec![
@@ -776,10 +783,18 @@ fn engine_sync_gate_serializes_concurrent_revisions_without_blocking_live_midi_o
             },
             BridgeOp::SetActiveAbSlot(AbSlot::PreviewB),
             BridgeOp::ApplyTransport {
+                is_playing: false,
+                seek: None,
+            },
+            BridgeOp::ApplyTransport {
                 is_playing: true,
                 seek: None,
             },
             BridgeOp::SetActiveAbSlot(AbSlot::OriginalA),
+            BridgeOp::ApplyTransport {
+                is_playing: true,
+                seek: None,
+            },
         ]
     );
 
@@ -909,4 +924,327 @@ fn engine_sync_gate_serializes_open_project_against_concurrent_transport() {
     );
     assert!(backend.snapshot().transport.is_playing);
     assert!(bridge.resident_state().is_playing);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SlotSyncTrace {
+    SyncGraphs {
+        base_bpm: f64,
+        preview_bpm: Option<f64>,
+        active_slot: AbSlot,
+    },
+    SetAbSlot(AbSlot),
+    ApplyTransport {
+        bpm: f64,
+        loop_range: Option<LoopRange>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SimulatedEngineSlots {
+    slot_a_bpm: f64,
+    slot_b_bpm: Option<f64>,
+    active_slot: AbSlot,
+    loop_end_samples: Option<u64>,
+    trace: Vec<SlotSyncTrace>,
+}
+
+struct SlotIsolationAuditBridge {
+    telemetry: Arc<AtomicTelemetryBank>,
+    state: Mutex<SimulatedEngineSlots>,
+}
+
+impl SlotIsolationAuditBridge {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            telemetry: Arc::new(AtomicTelemetryBank::new(sample_rate)),
+            state: Mutex::new(SimulatedEngineSlots {
+                slot_a_bpm: 120.0,
+                slot_b_bpm: None,
+                active_slot: AbSlot::OriginalA,
+                loop_end_samples: None,
+                trace: Vec::new(),
+            }),
+        }
+    }
+
+    fn loop_end_for(transport: &TransportMeta, sample_rate: u32) -> Option<u64> {
+        let lr = transport.loop_range?;
+        if !lr.enabled {
+            return None;
+        }
+        let bars = u64::from(lr.end_bar.saturating_sub(lr.start_bar));
+        let beats_per_bar = f64::from(transport.time_signature.numerator())
+            * (4.0 / f64::from(transport.time_signature.denominator()));
+        let total_beats = (bars as f64) * beats_per_bar;
+        Some(((total_beats * 60.0 / transport.bpm) * f64::from(sample_rate)).round() as u64)
+    }
+
+    fn take_trace(&self) -> Vec<SlotSyncTrace> {
+        std::mem::take(&mut self.state.lock().expect("audit lock").trace)
+    }
+
+    fn snapshot_slots(&self) -> SimulatedEngineSlots {
+        self.state.lock().expect("audit lock").clone()
+    }
+}
+
+impl EngineBridge for SlotIsolationAuditBridge {
+    fn telemetry(&self) -> Arc<dyn RealtimeTelemetryReader> {
+        Arc::clone(&self.telemetry) as Arc<dyn RealtimeTelemetryReader>
+    }
+
+    fn sync_session_graphs(
+        &self,
+        base_snapshot: &SessionViewSnapshot,
+        preview_snapshot: Option<&SessionViewSnapshot>,
+        active_slot: AbSlot,
+    ) -> Result<(), ProtocolError> {
+        let sr = self.telemetry.sample_rate();
+        let mut guard = self.state.lock().expect("audit lock");
+        guard.slot_a_bpm = base_snapshot.transport.bpm;
+        guard.slot_b_bpm = preview_snapshot.map(|p| p.transport.bpm);
+        guard.active_slot = active_slot;
+        let active_transport = match (active_slot, preview_snapshot) {
+            (AbSlot::PreviewB, Some(prev)) => &prev.transport,
+            _ => &base_snapshot.transport,
+        };
+        guard.loop_end_samples = Self::loop_end_for(active_transport, sr);
+        guard.trace.push(SlotSyncTrace::SyncGraphs {
+            base_bpm: base_snapshot.transport.bpm,
+            preview_bpm: preview_snapshot.map(|p| p.transport.bpm),
+            active_slot,
+        });
+        Ok(())
+    }
+
+    fn apply_transport(
+        &self,
+        transport: &TransportMeta,
+        seek: Option<SamplePos>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(pos) = seek {
+            self.telemetry.set_playhead_samples(pos.as_u64());
+        }
+        self.telemetry.set_rt_playing(transport.is_playing);
+
+        let sr = self.telemetry.sample_rate();
+        let mut guard = self.state.lock().expect("audit lock");
+        // Mirrors `AudioEngine::apply_transport` active-slot isolation: compares and updates only
+        // the currently active slot's cached graph BPM, never overwriting `slot_a` while in `PreviewB`.
+        match guard.active_slot {
+            AbSlot::PreviewB if guard.slot_b_bpm.is_some() => {
+                guard.slot_b_bpm = Some(transport.bpm);
+            }
+            _ => {
+                guard.slot_a_bpm = transport.bpm;
+            }
+        }
+        guard.loop_end_samples = Self::loop_end_for(transport, sr);
+        guard.trace.push(SlotSyncTrace::ApplyTransport {
+            bpm: transport.bpm,
+            loop_range: transport.loop_range,
+        });
+        Ok(())
+    }
+
+    fn set_active_ab_slot(&self, slot: AbSlot) -> Result<(), ProtocolError> {
+        let mut guard = self.state.lock().expect("audit lock");
+        guard.active_slot = slot;
+        guard.trace.push(SlotSyncTrace::SetAbSlot(slot));
+        Ok(())
+    }
+
+    fn send_live_midi(
+        &self,
+        _target_track_id: Option<&TrackId>,
+        _target_track_index: Option<u16>,
+        message: LiveMidiMessage,
+        _source: LiveMidiSource,
+    ) -> Result<(), ProtocolError> {
+        self.telemetry.record_midi_message(message);
+        Ok(())
+    }
+}
+
+#[test]
+fn preview_b_tempo_mutation_ab_switch_revert_accept_undo_redo_preserve_slot_a_and_loop_bounds() {
+    use isor_protocol::{ActionPillTarget, CrewRole, McpToolId};
+    use isor_session::PreviewMutationPlan;
+
+    let bridge = Arc::new(SlotIsolationAuditBridge::new(48_000));
+    let bridge_dyn: Arc<dyn EngineBridge> = Arc::clone(&bridge) as Arc<dyn EngineBridge>;
+
+    let initial_88 = SessionState::default().with_bpm(88.0).expect("88 bpm");
+    let backend = SessionBackend::with_engine_bridge(initial_88, bridge_dyn);
+    let loop_two_bars = LoopRange::new(1, 3, true).expect("loop 1..3");
+    backend
+        .send_command(ProjectCommand::SetLoopRange(Some(loop_two_bars)))
+        .expect("enable loop 1..3");
+    backend
+        .send_command(ProjectCommand::SetPlaying(true))
+        .expect("start playback");
+    let _ = bridge.take_trace();
+
+    // 1. `@producer` mutates `PreviewB` to `96.0 BPM` (`session.set_globals`):
+    // `execute_engine_sync` MUST run `SyncGraphs` -> `SetAbSlot(PreviewB)` -> `ApplyTransport(96.0)`.
+    let _ = backend
+        .apply_preview_mutation(
+            CrewRole::Producer,
+            McpToolId::SessionSetGlobals,
+            None,
+            |state| {
+                let next_state = state.with_bpm(96.0)?;
+                Ok(PreviewMutationPlan {
+                    next_state,
+                    summary: "Bump tempo to 96 BPM".to_owned(),
+                    target: ActionPillTarget::default(),
+                    staged_rel_path: None,
+                    output: (),
+                })
+            },
+        )
+        .expect("preview 96 bpm mutation");
+
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SyncGraphs {
+                base_bpm: 88.0,
+                preview_bpm: Some(96.0),
+                active_slot: AbSlot::PreviewB,
+            },
+            SlotSyncTrace::SetAbSlot(AbSlot::PreviewB),
+            SlotSyncTrace::ApplyTransport {
+                bpm: 96.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    let after_preview = bridge.snapshot_slots();
+    assert_eq!(after_preview.slot_a_bpm, 88.0);
+    assert_eq!(after_preview.slot_b_bpm, Some(96.0));
+    assert_eq!(after_preview.loop_end_samples, Some(240_000));
+
+    // Seeking while in `PreviewB` keeps `slot_a` strictly at `88.0 BPM`.
+    backend
+        .send_command(ProjectCommand::Seek(SamplePos::new(120_000)))
+        .expect("seek in PreviewB");
+    let _ = bridge.take_trace();
+    assert_eq!(bridge.snapshot_slots().slot_a_bpm, 88.0);
+
+    // 2. Switch `PreviewB (96 BPM) -> OriginalA (88 BPM)`: `SetAbSlot(OriginalA)` MUST precede
+    // `ApplyTransport(88.0 BPM)` so neither `slot_a` nor `slot_b` is clobbered and `loop_end_samples`
+    // updates immediately to `261_818` (`88 BPM`).
+    backend
+        .send_command(ProjectCommand::ToggleAbSlot)
+        .expect("toggle B -> A");
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SetAbSlot(AbSlot::OriginalA),
+            SlotSyncTrace::ApplyTransport {
+                bpm: 88.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    let on_a = bridge.snapshot_slots();
+    assert_eq!(on_a.slot_a_bpm, 88.0);
+    assert_eq!(on_a.slot_b_bpm, Some(96.0));
+    assert_eq!(on_a.loop_end_samples, Some(261_818));
+
+    // Switch back `OriginalA -> PreviewB` via `SetAbSlot(PreviewB)` and then `RevertPreview`.
+    backend
+        .send_command(ProjectCommand::SetAbSlot(AbSlot::PreviewB))
+        .expect("set slot B");
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SetAbSlot(AbSlot::PreviewB),
+            SlotSyncTrace::ApplyTransport {
+                bpm: 96.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    assert_eq!(bridge.snapshot_slots().loop_end_samples, Some(240_000));
+
+    backend
+        .send_command(ProjectCommand::RevertPreview)
+        .expect("revert preview");
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SyncGraphs {
+                base_bpm: 88.0,
+                preview_bpm: None,
+                active_slot: AbSlot::OriginalA,
+            },
+            SlotSyncTrace::SetAbSlot(AbSlot::OriginalA),
+            SlotSyncTrace::ApplyTransport {
+                bpm: 88.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    let after_revert = bridge.snapshot_slots();
+    assert_eq!(after_revert.slot_a_bpm, 88.0);
+    assert_eq!(after_revert.slot_b_bpm, None);
+    assert_eq!(after_revert.loop_end_samples, Some(261_818));
+
+    // 3. Verify `BeginPreview` -> `SetBpm(96.0)` -> `AcceptPreview` -> `Undo` -> `Redo` also keep
+    // transport loop bounds synchronized across every history transition.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Try 96 BPM".to_owned(),
+        })
+        .expect("begin preview");
+    backend
+        .send_command(ProjectCommand::SetBpm(96.0))
+        .expect("set 96 bpm in preview");
+    backend
+        .send_command(ProjectCommand::AcceptPreview)
+        .expect("accept 96 bpm");
+    assert_eq!(bridge.snapshot_slots().slot_a_bpm, 96.0);
+    assert_eq!(bridge.snapshot_slots().loop_end_samples, Some(240_000));
+
+    let _ = bridge.take_trace();
+    backend
+        .send_command(ProjectCommand::Undo)
+        .expect("undo to 88 bpm");
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SyncGraphs {
+                base_bpm: 88.0,
+                preview_bpm: None,
+                active_slot: AbSlot::OriginalA,
+            },
+            SlotSyncTrace::ApplyTransport {
+                bpm: 88.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    assert_eq!(bridge.snapshot_slots().loop_end_samples, Some(261_818));
+
+    backend
+        .send_command(ProjectCommand::Redo)
+        .expect("redo to 96 bpm");
+    assert_eq!(
+        bridge.take_trace(),
+        vec![
+            SlotSyncTrace::SyncGraphs {
+                base_bpm: 96.0,
+                preview_bpm: None,
+                active_slot: AbSlot::OriginalA,
+            },
+            SlotSyncTrace::ApplyTransport {
+                bpm: 96.0,
+                loop_range: Some(loop_two_bars),
+            },
+        ]
+    );
+    assert_eq!(bridge.snapshot_slots().loop_end_samples, Some(240_000));
 }

@@ -4,7 +4,6 @@
 #[global_allocator]
 static A: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
-use std::sync::Arc;
 use isor_core::{ClipId, DEFAULT_PPQ, NoteId, Pitch, SamplePos, Tick, TrackId};
 use isor_engine::{
     CROSSFADE_SAMPLES, GraphCompiler, GraphUpdate, MAX_BLOCK_FRAMES, OfflineBounce, RtCommand,
@@ -14,6 +13,7 @@ use isor_protocol::{
     LiveMidiSource, LoopRange, MidiChannel, RealtimeTelemetryReader, RtMidiEvent, ScoreClipMode,
     SessionViewSnapshot, StereoPeakRms, TrackKind, TrackSnapshot,
 };
+use std::sync::Arc;
 
 #[allow(clippy::too_many_arguments)]
 fn build_single_track_snapshot(
@@ -141,12 +141,12 @@ fn live_midi_stopped_and_playing_and_decay_zero_alloc() {
     let mut block = vec![0.0_f32; 512 * 2];
     let mut decay_block = vec![0.0_f32; 1_024 * 2];
 
-    let note_on_c4 = LiveMidiMessage::note_on(MidiChannel::CH1, Pitch::MIDDLE_C, 108)
-        .expect("valid NoteOn");
+    let note_on_c4 =
+        LiveMidiMessage::note_on(MidiChannel::CH1, Pitch::MIDDLE_C, 108).expect("valid NoteOn");
     let pitch_bend_up =
         LiveMidiMessage::pitch_bend(MidiChannel::CH1, 4_096).expect("valid PitchBend");
-    let note_off_c4 = LiveMidiMessage::note_off(MidiChannel::CH1, Pitch::MIDDLE_C, 0)
-        .expect("valid NoteOff");
+    let note_off_c4 =
+        LiveMidiMessage::note_off(MidiChannel::CH1, Pitch::MIDDLE_C, 0).expect("valid NoteOff");
     let note_on_a4 = LiveMidiMessage::note_on(MidiChannel::CH1, Pitch::CONCERT_A4, 112)
         .expect("valid NoteOn A4");
     let all_notes_off = LiveMidiMessage::AllNotesOff { channel: None };
@@ -217,24 +217,28 @@ fn live_midi_stopped_and_playing_and_decay_zero_alloc() {
         bounce.process_interleaved(&mut block, 2);
         let panic_peak = telemetry.master_meter().peak_l;
 
-        (
-            s_peak,
-            s_pos,
-            b_peak,
-            off_peak,
-            p_peak,
-            p_pos,
-            panic_peak,
-        )
+        (s_peak, s_pos, b_peak, off_peak, p_peak, p_pos, panic_peak)
     });
 
-    assert!(stopped_peak > 0.01, "live MIDI must be audible while stopped");
+    assert!(
+        stopped_peak > 0.01,
+        "live MIDI must be audible while stopped"
+    );
     assert_eq!(stopped_playhead, 0, "playhead must stay at 0 while stopped");
     assert!(bent_peak > 0.01, "pitch-bent live MIDI must remain audible");
-    assert_eq!(after_note_off_peak, 0.0, "NoteOff must decay cleanly to silence");
-    assert!(playing_peak > 0.01, "live MIDI must be audible while playing");
+    assert_eq!(
+        after_note_off_peak, 0.0,
+        "NoteOff must decay cleanly to silence"
+    );
+    assert!(
+        playing_peak > 0.01,
+        "live MIDI must be audible while playing"
+    );
     assert!(playing_playhead > 0, "playhead must advance while playing");
-    assert_eq!(after_panic_peak, 0.0, "AllNotesOff must decay cleanly to silence");
+    assert_eq!(
+        after_panic_peak, 0.0,
+        "AllNotesOff must decay cleanly to silence"
+    );
 }
 
 #[test]
@@ -261,33 +265,37 @@ fn loop_range_wrap_around_zero_alloc() {
         .expect("compile loop bounce");
     let mut block = vec![0.0_f32; 1_024 * 2];
 
-    let (wrapped_playhead, wrapped_peak, silent_tail_peak) = assert_no_alloc::assert_no_alloc(|| {
-        // Seek to sample 24,000 (middle of bar 1 after the 1-beat note has finished) -> must be silent.
-        let _ = bounce.send_rt_command(RtCommand::UpdateTransport {
-            is_playing: true,
-            seek: Some(24_000),
-            loop_samples: Some((0, 48_000)),
-            epoch: 1,
-        });
-        bounce.process_interleaved(&mut block, 2);
-        let mid_bar_peak = bounce.telemetry().master_meter().peak_l;
+    let (wrapped_playhead, wrapped_peak, silent_tail_peak) =
+        assert_no_alloc::assert_no_alloc(|| {
+            // Seek to sample 24,000 (middle of bar 1 after the 1-beat note has finished) -> must be silent.
+            let _ = bounce.send_rt_command(RtCommand::UpdateTransport {
+                is_playing: true,
+                seek: Some(24_000),
+                loop_samples: Some((0, 48_000)),
+                epoch: 1,
+            });
+            bounce.process_interleaved(&mut block, 2);
+            let mid_bar_peak = bounce.telemetry().master_meter().peak_l;
 
-        // Seek to 47,500 and render 1,024 frames -> crosses 48,000, wraps to 0..524, retriggering bar 1 note!
-        let _ = bounce.send_rt_command(RtCommand::UpdateTransport {
-            is_playing: true,
-            seek: Some(47_500),
-            loop_samples: Some((0, 48_000)),
-            epoch: 2,
-        });
-        bounce.process_interleaved(&mut block, 2);
-        let pos_after_wrap = bounce.playhead_samples();
-        let peak_after_wrap = bounce.telemetry().master_meter().peak_l;
+            // Seek to 47,500 and render 1,024 frames -> crosses 48,000, wraps to 0..524, retriggering bar 1 note!
+            let _ = bounce.send_rt_command(RtCommand::UpdateTransport {
+                is_playing: true,
+                seek: Some(47_500),
+                loop_samples: Some((0, 48_000)),
+                epoch: 2,
+            });
+            bounce.process_interleaved(&mut block, 2);
+            let pos_after_wrap = bounce.playhead_samples();
+            let peak_after_wrap = bounce.telemetry().master_meter().peak_l;
 
-        (pos_after_wrap, peak_after_wrap, mid_bar_peak)
-    });
+            (pos_after_wrap, peak_after_wrap, mid_bar_peak)
+        });
 
     assert_eq!(silent_tail_peak, 0.0);
-    assert_eq!(wrapped_playhead, 524, "47_500 + 1_024 must wrap modulo 48_000 to 524");
+    assert_eq!(
+        wrapped_playhead, 524,
+        "47_500 + 1_024 must wrap modulo 48_000 to 524"
+    );
     assert!(
         wrapped_peak > 0.01,
         "bar 1 note must retrigger cleanly upon loop wrap-around"
@@ -348,8 +356,14 @@ fn hot_swap_compiled_graph_retires_to_gc_zero_alloc_zero_dealloc() {
         });
 
     assert_eq!(retired_after_first, 0);
-    assert_eq!(retired_after_second, 1, "g1 must be queued in garbage_rx without RT drop");
-    assert_eq!(retired_after_third, 3, "g1 + g2 + g3 must all reside in garbage_rx");
+    assert_eq!(
+        retired_after_second, 1,
+        "g1 must be queued in garbage_rx without RT drop"
+    );
+    assert_eq!(
+        retired_after_third, 3,
+        "g1 + g2 + g3 must all reside in garbage_rx"
+    );
     assert!(peak_r > 0.01);
 
     let drained = bounce.drain_retired_graphs();
@@ -364,9 +378,8 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
     let snap_a = build_single_track_snapshot(55, -1.0, 1, 4, 0, 960 * 8, 120.0, None, true);
     let snap_b = build_single_track_snapshot(67, 1.0, 1, 4, 0, 960 * 8, 120.0, None, true);
 
-    let mut bounce =
-        OfflineBounce::from_snapshots(&snap_a, Some(&snap_b), AbSlot::OriginalA, sr)
-            .expect("compile A/B bounce");
+    let mut bounce = OfflineBounce::from_snapshots(&snap_a, Some(&snap_b), AbSlot::OriginalA, sr)
+        .expect("compile A/B bounce");
 
     let mut warmup = vec![0.0_f32; 512 * 2];
     let mut half_xfade = vec![0.0_f32; (CROSSFADE_SAMPLES / 2) * 2];
@@ -394,9 +407,7 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
         bounce.process_interleaved(&mut half_xfade, 2);
         let p_mid = bounce.crossfade_phase();
         for &[l, r] in half_xfade.as_chunks::<2>().0 {
-            max_delta = max_delta
-                .max((l - prev_l).abs())
-                .max((r - prev_r).abs());
+            max_delta = max_delta.max((l - prev_l).abs()).max((r - prev_r).abs());
             prev_l = l;
             prev_r = r;
         }
@@ -406,9 +417,7 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
         bounce.process_interleaved(&mut reverse_step, 2);
         let p_rev = bounce.crossfade_phase();
         for &[l, r] in reverse_step.as_chunks::<2>().0 {
-            max_delta = max_delta
-                .max((l - prev_l).abs())
-                .max((r - prev_r).abs());
+            max_delta = max_delta.max((l - prev_l).abs()).max((r - prev_r).abs());
             prev_l = l;
             prev_r = r;
         }
@@ -418,9 +427,7 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
         bounce.process_interleaved(&mut finish_to_b, 2);
         let p_end = bounce.crossfade_phase();
         for &[l, r] in finish_to_b.as_chunks::<2>().0 {
-            max_delta = max_delta
-                .max((l - prev_l).abs())
-                .max((r - prev_r).abs());
+            max_delta = max_delta.max((l - prev_l).abs()).max((r - prev_r).abs());
             prev_l = l;
             prev_r = r;
         }
@@ -433,7 +440,10 @@ fn ab_crossfade_64_samples_and_mid_reversal_zero_alloc() {
     });
 
     assert_eq!(phase_initial, 0.0);
-    assert!((phase_mid - 0.5).abs() < 1e-6, "expected 0.5 at 32/64 samples, got {phase_mid}");
+    assert!(
+        (phase_mid - 0.5).abs() < 1e-6,
+        "expected 0.5 at 32/64 samples, got {phase_mid}"
+    );
     assert!(
         (phase_reversed - 0.25).abs() < 1e-6,
         "expected 0.25 after 16-sample mid-crossfade reversal, got {phase_reversed}"
@@ -495,8 +505,8 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
     // Track 0: `IsorPoly` bass sidechained from Track 2 (`trk_drums`) -> tests topological out-of-order render!
     let fx_comp_id = DeviceId::new("fx_sc_comp").expect("device id");
     let fx_eq_id = DeviceId::new("fx_bass_eq").expect("device id");
-    let mut comp_fx = RackFxSpec::core(fx_comp_id.clone(), CoreFxKind::SidechainComp, true)
-        .expect("comp fx");
+    let mut comp_fx =
+        RackFxSpec::core(fx_comp_id.clone(), CoreFxKind::SidechainComp, true).expect("comp fx");
     comp_fx.params.insert("use_sidechain".to_owned(), 1.0);
     comp_fx.params.insert("threshold_db".to_owned(), -24.0);
     comp_fx.params.insert("ratio".to_owned(), 6.0);
@@ -546,9 +556,12 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
         poly_macros,
     )
     .expect("poly rack");
-    let mut trk_bass =
-        TrackSnapshot::new(TrackId::new("trk_bass").expect("id"), "Bass", TrackKind::Midi)
-            .expect("track");
+    let mut trk_bass = TrackSnapshot::new(
+        TrackId::new("trk_bass").expect("id"),
+        "Bass",
+        TrackKind::Midi,
+    )
+    .expect("track");
     trk_bass.hpf_hz = Some(32.0);
     trk_bass.sidechain = Some(
         SidechainRoute::new(TrackId::new("trk_drums").expect("id"), -8.0, 120.0)
@@ -581,9 +594,12 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
         Vec::new(),
     )
     .expect("keys rack");
-    let mut trk_keys =
-        TrackSnapshot::new(TrackId::new("trk_keys").expect("id"), "Keys", TrackKind::Midi)
-            .expect("track");
+    let mut trk_keys = TrackSnapshot::new(
+        TrackId::new("trk_keys").expect("id"),
+        "Keys",
+        TrackKind::Midi,
+    )
+    .expect("track");
     trk_keys.rack = Some(Arc::new(keys_rack));
     trk_keys.clips = Arc::from([make_clip("clip_keys", &[60, 63, 67])]);
 
@@ -601,9 +617,12 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
         Vec::new(),
     )
     .expect("drum rack");
-    let mut trk_drums =
-        TrackSnapshot::new(TrackId::new("trk_drums").expect("id"), "Drums", TrackKind::Midi)
-            .expect("track");
+    let mut trk_drums = TrackSnapshot::new(
+        TrackId::new("trk_drums").expect("id"),
+        "Drums",
+        TrackKind::Midi,
+    )
+    .expect("track");
     trk_drums.register_hint = Some(Arc::from("percussion"));
     trk_drums.rack = Some(Arc::new(drum_rack));
     trk_drums.clips = Arc::from([make_clip("clip_drums", &[36, 46, 42, 38])]);
@@ -622,9 +641,12 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
         Vec::new(),
     )
     .expect("loop rack");
-    let mut trk_loop =
-        TrackSnapshot::new(TrackId::new("trk_loop").expect("id"), "Atmos", TrackKind::Midi)
-            .expect("track");
+    let mut trk_loop = TrackSnapshot::new(
+        TrackId::new("trk_loop").expect("id"),
+        "Atmos",
+        TrackKind::Midi,
+    )
+    .expect("track");
     trk_loop.sidechain = Some(
         SidechainRoute::new(TrackId::new("trk_drums").expect("id"), -6.0, 140.0)
             .expect("sidechain"),
@@ -668,8 +690,14 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
         (finite_48, finite_96, telemetry.master_meter())
     });
 
-    assert!(all_finite_48k, "48kHz Core Rack bounce must produce finite samples");
-    assert!(all_finite_96k, "96kHz set_sample_rate RT render must produce finite samples");
+    assert!(
+        all_finite_48k,
+        "48kHz Core Rack bounce must produce finite samples"
+    );
+    assert!(
+        all_finite_96k,
+        "96kHz set_sample_rate RT render must produce finite samples"
+    );
     assert!(master_meter.peak_l > 0.01 && master_meter.peak_r > 0.01);
     for (idx, m) in track_meters.iter().enumerate() {
         assert!(
@@ -677,6 +705,85 @@ fn core_rack_all_4_instruments_5_fx_8_macros_sidechain_and_sr_change_zero_alloc(
             "track[{idx}] must render audible Core Rack output, got {m:?}"
         );
     }
+}
+
+#[test]
+fn ab_slot_tempo_isolation_and_loop_override_update_zero_alloc() {
+    use isor_engine::AudioEngine;
+    use isor_protocol::EngineBridge;
+
+    let sr = 48_000;
+    let loop_two_bars = LoopRange::new(1, 3, true).expect("valid 2-bar loop");
+    let base_88 = build_single_track_snapshot(
+        69,
+        0.0,
+        1,
+        4,
+        u64::from(DEFAULT_PPQ) * 4,
+        u64::from(DEFAULT_PPQ),
+        88.0,
+        Some(loop_two_bars),
+        true,
+    );
+    let preview_96 = build_single_track_snapshot(
+        69,
+        0.0,
+        1,
+        4,
+        u64::from(DEFAULT_PPQ) * 4,
+        u64::from(DEFAULT_PPQ),
+        96.0,
+        Some(loop_two_bars),
+        true,
+    );
+
+    let (engine, mut processor) =
+        AudioEngine::start_offline_pair(sr).expect("start offline engine pair");
+
+    // 1. Enter `PreviewB` at 96 BPM and step inside `assert_no_alloc`.
+    engine
+        .sync_session_graphs(&base_88, Some(&preview_96), AbSlot::PreviewB)
+        .expect("sync 88/96");
+    engine.set_active_ab_slot(AbSlot::PreviewB).expect("slot B");
+    engine
+        .apply_transport(&preview_96.transport, Some(SamplePos::new(239_500)))
+        .expect("PreviewB transport");
+
+    let mut stereo_buf = [0.0_f32; MAX_BLOCK_FRAMES * 2];
+    let wrapped_b = assert_no_alloc::assert_no_alloc(|| {
+        processor.process_interleaved_f32(&mut stereo_buf[..1000 * 2], 2);
+        processor.playhead_samples()
+    });
+    assert_eq!(wrapped_b, 500, "PreviewB 96 BPM must wrap at 240_000");
+
+    // 2. Park near 240_000, switch `PreviewB -> OriginalA (88 BPM)` (`set_active_ab_slot` before `apply_transport`),
+    // and verify zero-alloc RT drain advances past 240_000 and wraps at 261_818.
+    engine
+        .apply_transport(&preview_96.transport, Some(SamplePos::new(239_500)))
+        .expect("park PreviewB at 239_500");
+    assert_no_alloc::assert_no_alloc(|| {
+        processor.process_interleaved_f32(&mut stereo_buf[..100 * 2], 2);
+    });
+
+    engine
+        .set_active_ab_slot(AbSlot::OriginalA)
+        .expect("slot A");
+    engine
+        .apply_transport(&base_88.transport, None)
+        .expect("OriginalA transport");
+
+    let (past_240k, wrapped_a) = assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..3 {
+            processor.process_interleaved_f32(&mut stereo_buf[..1000 * 2], 2);
+        }
+        let mid = processor.playhead_samples();
+        for _ in 0..20 {
+            processor.process_interleaved_f32(&mut stereo_buf[..1000 * 2], 2);
+        }
+        (mid, processor.playhead_samples())
+    });
+    assert_eq!(past_240k, 242_600);
+    assert_eq!(wrapped_a, 782);
 }
 
 #[test]
