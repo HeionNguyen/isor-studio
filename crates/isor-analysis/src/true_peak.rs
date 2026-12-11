@@ -91,11 +91,18 @@ pub(crate) fn linear_to_dbfs_f64(linear: f64) -> f32 {
 
 #[inline]
 fn dot12(delay: &[f64; TAPS_PER_PHASE], taps: &[f64; TAPS_PER_PHASE]) -> f64 {
-    let mut acc = 0.0_f64;
-    for k in 0..TAPS_PER_PHASE {
-        acc += delay[k] * taps[k];
-    }
-    acc
+    delay[0] * taps[0]
+        + delay[1] * taps[1]
+        + delay[2] * taps[2]
+        + delay[3] * taps[3]
+        + delay[4] * taps[4]
+        + delay[5] * taps[5]
+        + delay[6] * taps[6]
+        + delay[7] * taps[7]
+        + delay[8] * taps[8]
+        + delay[9] * taps[9]
+        + delay[10] * taps[10]
+        + delay[11] * taps[11]
 }
 
 fn measure_channel_true_peak(
@@ -106,7 +113,7 @@ fn measure_channel_true_peak(
     clipped: &mut u64,
 ) {
     let n = channel.len();
-    if n == 0 {
+    if n == 0 || channel.iter().all(|&s| s == 0.0) {
         return;
     }
 
@@ -117,43 +124,67 @@ fn measure_channel_true_peak(
 
     // Edge-clamp initialization avoids artificial Gibbs step ringing on short buffers (`n < 12`),
     // while buffers with `n >= 12` evaluate interpolated phases strictly on full 12-tap support.
+    let mut nonzero_countdown = 0_usize;
     for slot in delay.iter_mut().take(CENTER_TAP_INDEX + 1) {
         *slot = first;
     }
+    if first != 0.0 {
+        nonzero_countdown = TAPS_PER_PHASE;
+    }
     for k in 0..lookahead {
-        delay[CENTER_TAP_INDEX + 1 + k] = channel.get(k).map_or(last, |&s| sanitize_sample_f64(s));
+        let s = channel.get(k).map_or(last, |&v| sanitize_sample_f64(v));
+        delay[CENTER_TAP_INDEX + 1 + k] = s;
+        if s != 0.0 {
+            nonzero_countdown = TAPS_PER_PHASE;
+        }
     }
 
     let valid_end = n.saturating_sub(lookahead);
     for i in 0..n {
-        delay.rotate_left(1);
-        delay[TAPS_PER_PHASE - 1] = channel
+        let incoming = channel
             .get(i + lookahead)
             .map_or(last, |&s| sanitize_sample_f64(s));
+        delay.copy_within(1..TAPS_PER_PHASE, 0);
+        delay[TAPS_PER_PHASE - 1] = incoming;
+        if incoming != 0.0 {
+            nonzero_countdown = TAPS_PER_PHASE;
+        } else {
+            nonzero_countdown = nonzero_countdown.saturating_sub(1);
+        }
 
         // Phase 0 aligns `delay[CENTER_TAP_INDEX]` directly with `channel[i]`.
         let s = delay[CENTER_TAP_INDEX];
-        let abs_s = s.abs();
-        *sum_sq += s * s;
-        if abs_s >= 1.0 {
-            *clipped = clipped.saturating_add(1);
-        }
-        if abs_s > *max_discrete {
-            *max_discrete = abs_s;
-        }
-        if abs_s > *max_tp {
-            *max_tp = abs_s;
+        if s != 0.0 {
+            let abs_s = s.abs();
+            *sum_sq += s * s;
+            if abs_s >= 1.0 {
+                *clipped = clipped.saturating_add(1);
+            }
+            if abs_s > *max_discrete {
+                *max_discrete = abs_s;
+            }
+            if abs_s > *max_tp {
+                *max_tp = abs_s;
+            }
         }
 
         // Phases 1..=3 interpolate at +0.25, +0.50, and +0.75 sample offsets over full 12-tap
         // filter support (or edge-clamped support when the entire buffer is shorter than 12 frames).
-        let run_interpolator = n < TAPS_PER_PHASE || (i >= CENTER_TAP_INDEX && i < valid_end);
+        // Skip FIR convolution whenever all 12 taps in `delay` are exact zero.
+        let run_interpolator = nonzero_countdown > 0
+            && (n < TAPS_PER_PHASE || (i >= CENTER_TAP_INDEX && i < valid_end));
         if run_interpolator {
-            for taps in &POLYPHASE_4X_TAPS[1..] {
-                let interp = dot12(&delay, taps).abs();
-                if interp.is_finite() && interp > *max_tp {
-                    *max_tp = interp;
-                }
+            let p1 = dot12(&delay, &POLYPHASE_4X_TAPS[1]).abs();
+            if p1.is_finite() && p1 > *max_tp {
+                *max_tp = p1;
+            }
+            let p2 = dot12(&delay, &POLYPHASE_4X_TAPS[2]).abs();
+            if p2.is_finite() && p2 > *max_tp {
+                *max_tp = p2;
+            }
+            let p3 = dot12(&delay, &POLYPHASE_4X_TAPS[3]).abs();
+            if p3.is_finite() && p3 > *max_tp {
+                *max_tp = p3;
             }
         }
     }

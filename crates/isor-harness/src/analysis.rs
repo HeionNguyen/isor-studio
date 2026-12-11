@@ -11,7 +11,8 @@ use isor_core::RevisionId;
 use isor_engine::OfflineBounce;
 use isor_protocol::{
     AbSlot, AcousticMetricsReport, AcousticReport, AnalysisBounceMetricsArgs, ExportBarRange,
-    PreviewAcousticUpdate, SessionViewSnapshot, SieveAcousticAlert, TransportMeta,
+    OfflineRenderBuffer, PreviewAcousticUpdate, SessionViewSnapshot, SieveAcousticAlert,
+    TransportMeta,
 };
 use isor_session::{SessionState, compute_export_window};
 
@@ -76,25 +77,36 @@ fn render_and_analyze_state(
     let range = ExportBarRange::new(bar_start, bar_end)?;
     let (start_sample, frame_count) = compute_export_window(&snapshot, sample_rate, Some(range))?;
 
-    let master_buf = OfflineBounce::render_master_planar(
-        &snapshot,
-        sample_rate,
-        start_sample,
-        frame_count,
-        &mut |_, _| true,
-    )?;
-
-    let stems = if render_stems && (include_per_track || snapshot.tracks.len() >= 2) {
-        Some(OfflineBounce::render_stems_planar(
+    let (master_buf, stems) = if snapshot.tracks.is_empty() {
+        (
+            OfflineRenderBuffer {
+                sample_rate,
+                left: Vec::new(),
+                right: Vec::new(),
+            },
+            None,
+        )
+    } else {
+        let master = OfflineBounce::render_master_planar(
             &snapshot,
             sample_rate,
             start_sample,
             frame_count,
-            false,
             &mut |_, _| true,
-        )?)
-    } else {
-        None
+        )?;
+        let rendered_stems = if render_stems && (include_per_track || snapshot.tracks.len() >= 2) {
+            Some(OfflineBounce::render_stems_planar(
+                &snapshot,
+                sample_rate,
+                start_sample,
+                frame_count,
+                false,
+                &mut |_, _| true,
+            )?)
+        } else {
+            None
+        };
+        (master, rendered_stems)
     };
 
     Ok(analyze_bounce(

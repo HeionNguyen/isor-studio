@@ -130,7 +130,9 @@ fn energy_to_lufs_f64(mean_sq_sum: f64) -> f64 {
 #[must_use]
 pub fn measure_ebu_r128_lufs(buf: &OfflineRenderBuffer) -> LoudnessMeasurement {
     let n = buf.frame_len();
-    if n == 0 {
+    if n == 0
+        || (buf.left[..n].iter().all(|&s| s == 0.0) && buf.right[..n].iter().all(|&s| s == 0.0))
+    {
         return LoudnessMeasurement {
             integrated_lufs: SILENCE_FLOOR_DB,
             short_term_max_lufs: SILENCE_FLOOR_DB,
