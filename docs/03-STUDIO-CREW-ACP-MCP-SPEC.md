@@ -2,47 +2,72 @@
 
 ## 1. Kiến trúc Tầng `crates/isor-harness` (Pure ACP CLI ở MVP)
 
-`isor-studio` vận hành như một **ACP Host độc lập**, kết nối trực tiếp tới các tiến trình dòng lệnh tuân thủ **Agent Client Protocol (`agent-client-protocol`)** sẵn có trên máy Mac của người dùng như `antigravity-cli` (`agy acp`), `codex`, `claude-code`.
+`isor-studio` vận hành như một **ACP Host độc lập**, kết nối trực tiếp tới các tiến trình dòng lệnh tuân thủ **Agent Client Protocol (`agent-client-protocol = "5.8.0"`, `Send + 'static` `Client.v1()` / `ByteStreams` stdio)** sẵn có trên máy Mac của người dùng như `antigravity-cli` (`agy acp`), `codex`, `claude-code`. Backend hợp thành `StudioCrewBackend` (`Clone + StudioBackendHandle`) kết hợp `SessionBackend`, `McpSocketCluster`, `AcpSessionPool` và `CrewRouter` bên dưới `CrewOrchestrator` phi chu trình (`Weak<CrewOrchestratorState>`).
 
-### 1.1. Trait Trừu tượng hóa `AgentProvider` (Sẵn sàng Mở rộng Hậu MVP)
-Mặc dù bản MVP khóa cứng **chỉ cài đặt `AcpCliProvider`**, toàn bộ bộ định tuyến `Studio Crew` giao tiếp qua trait bất đồng bộ gọn nhẹ để giai đoạn `M4+` có thể cắm thêm API Key hoặc Local LLM mà không sửa đổi logic điều phối:
+### 1.1. Trait Trừu tượng hóa `AgentProvider` & `RoleSession` (Sẵn sàng Mở rộng Hậu MVP)
+Mặc dù bản MVP khóa cứng **chỉ cài đặt `AcpCliProvider`**, toàn bộ bộ định tuyến `Studio Crew` giao tiếp qua cặp trait bất đồng bộ gọn nhẹ để giai đoạn `M4+` có thể cắm thêm API Key hoặc Local LLM mà không sửa đổi logic điều phối:
 
 ```rust
 #[async_trait::async_trait]
 pub trait AgentProvider: Send + Sync + 'static {
     fn provider_kind(&self) -> ProviderKind; // MVP: ProviderKind::AcpCli
-    async fn spawn_role_session(&self, cfg: RoleSessionConfig) -> Result<Box<dyn RoleSession>, HarnessError>;
+    async fn spawn_role_session(
+        &self,
+        cfg: RoleSessionConfig,
+    ) -> Result<Box<dyn RoleSession>, HarnessError>;
+}
+
+#[async_trait::async_trait]
+pub trait RoleSession: Send + Sync + 'static {
+    fn role(&self) -> CrewRole;
+    fn pid(&self) -> Option<u32>;
+    async fn prompt(
+        &self,
+        turn_id: TurnId,
+        text: String,
+        event_tx: async_channel::Sender<RoleSessionUpdate>,
+    ) -> Result<RolePromptOutcome, HarnessError>;
+    fn cancel(&self) -> Result<(), HarnessError>;
+    fn resolve_quick_choice(&self, option_id: &str) -> bool;
+    fn is_alive(&self) -> bool;
+    async fn shutdown(&mut self) -> Result<(), HarnessError>;
 }
 ```
 
-### 1.2. Quản lý Hồ Tiến trình `ACP Session Pool` trên macOS
+### 1.2. Quản lý Hồ Tiến trình `AcpSessionPool` trên macOS
 Để vừa phản hồi tức thì dưới `2–3 giây`, vừa tiết kiệm bộ nhớ thống nhất (Unified Memory) trên MacBook cho các plugin âm thanh:
-- **`@producer` (Warm Primary Session):** Khởi tạo sẵn 1 tiến trình ACP ngay khi mở khung Chat dự án; giữ ấm suốt phiên làm việc.
+- **`@producer` (Warm Primary Session):** Khởi tạo sẵn 1 tiến trình ACP (`warm_producer()`) và giữ ấm xuyên suốt các lượt hội thoại trong phiên làm việc.
 - **`@composer`, `@sound`, `@mixer` (Lazy-Spawn & Idle-Release Pool):**
-  - Chỉ khởi chạy tiến trình con khi có yêu cầu điều phối từ `@producer` hoặc khi người dùng gõ trực tiếp `@<bot>` ở đầu câu.
-  - Sau khi hoàn thành lượt, giữ ấm trong khoảng chờ `idle_ttl = 180s` (phòng trường hợp người dùng tinh chỉnh liên tiếp), sau đó tự động đóng phiên ACP để trả lại RAM.
+  - Chỉ khởi chạy tiến trình con khi có yêu cầu điều phối từ `@producer` hoặc khi người dùng chọn trực tiếp `@<bot>` (1-Hop Bypass).
+  - Sau khi hoàn thành lượt, giữ ấm trong khoảng chờ `idle_ttl_ms` (mặc định `180_000ms` = `180s`, có luồng thu dọn nền), sau đó tự động đóng phiên ACP để trả lại RAM.
+  - Khi người dùng đổi CLI Harness ngay trên thanh Zone 4 (`SetAcpHarness`: `agy acp` <-> `codex` <-> `claude-code`), `AcpSessionPool::switch_harness` thu hồi toàn bộ phiên cũ không để sót tiến trình con trước khi áp dụng cấu hình mới.
 - **Quy tắc Vệ sinh Tiến trình Bắt buộc (`Zero Orphan Guarantee`):**
-  - Đặt toàn bộ tiến trình CLI con vào nhóm tiến trình được quản lý (`kill_on_drop(true)` + theo dõi PID). Khi người dùng đổi dự án hoặc thoát `isor-studio`, gửi tín hiệu đóng phiên ACP sạch trong `500ms` rồi thu hồi triệt để tiến trình còn sót.
-- **Khóa chặt Cấu hình Khởi chạy `ACP` (Scoped MCP Isolation):**
-  - Chỉ truyền **duy nhất 1 máy chủ MCP nội bộ** (`mcpServers: [isor-mcp-scoped]`) ứng với đúng vai trò của bot đó; tắt toàn bộ MCP ngoài để không làm phình token hệ thống.
-  - Truyền đường dẫn socket cục bộ qua biến môi trường `ISOR_SESSION_SOCKET` và mã vai trò `ISOR_CREW_ROLE` để các CLI agent ưa dùng shell có thể gọi thẳng nhị phân `isor-cli` với cùng tập quyền hạn.
+  - Mọi tiến trình ACP con được khởi chạy trong nhóm tiến trình riêng (`Command::process_group(0)` + `.kill_on_drop(true)`) bọc bởi `ProcessGroupGuard` (`libc::killpg(pgid, SIGTERM)` -> chờ `shutdown_grace_ms = 500ms` -> `SIGKILL` nhóm tiến trình và thu dọn qua `Child::try_wait` tránh tranh chấp tái sử dụng PID).
+  - Vòng lặp nền của `CrewOrchestrator` chỉ giữ tham chiếu yếu `Weak<CrewOrchestratorState>` trong khi kênh `op_tx` thuộc về handle ngoài, đảm bảo cả lệnh `shutdown().await` tường minh lẫn thao tác `Drop` trực tiếp `StudioCrewBackend` đều dọn sạch `100%` tiến trình con/cháu và socket (`0` orphan processes).
+- **Khóa chặt Cấu hình Khởi chạy `ACP` & Phân quyền Không Chặn (`Scoped MCP & Non-Blocking Permissions`):**
+  - `AcpSessionPoolConfig` kiểm tra cứng đủ 4 đường dẫn socket phân biệt theo từng vai trò (`p.sock`, `c.sock`, `s.sock`, `m.sock`) ngay khi khởi tạo, tuyệt đối không lùi ngầm về socket của `@producer`.
+  - `NewSessionRequest::mcp_servers` chỉ truyền **duy nhất 1 máy chủ MCP stdio nội bộ** tên `"isor-mcp-scoped"` chạy cầu nối hai chiều `isor-cli mcp-stdio --socket <role.sock>`; tắt toàn bộ MCP ngoài để bảo toàn ranh giới quyền hạn và không làm phình token hệ thống.
+  - Truyền đường dẫn socket vai trò qua biến môi trường `ISOR_SESSION_SOCKET` và mã vai trò `ISOR_CREW_ROLE` để các CLI agent ưa dùng shell có thể gọi thẳng `isor-cli` với cùng `authoritative_role`.
+  - Mọi yêu cầu xin quyền tương tác `RequestPermissionRequest` từ ACP Agent được xử lý không chặn (`cx.spawn` + kênh `oneshot` có biên): chuyển hóa thành sự kiện `QuickChoicePrompt` (`BackendEvent::QuickChoicesReported` + `CrewTurnEvent::QuickChoiceRequested`) hiển thị thành thẻ **Quick-Choice Chips** trên GPUI, chỉ khớp các `option_id` hợp lệ của yêu cầu đang chờ và tự hủy an toàn (`RequestPermissionOutcome::Cancelled`) khi hủy lượt hoặc đóng phiên.
 
 ---
 
 ## 2. Cơ chế Điều phối 4 Bot `Studio Crew` ("1 Phòng Thu — 2 Chế độ Gọi")
 
 ### 2.1. Quy tắc Phân tích Cú pháp Bàn giao An toàn (`AST-Safe Handoff`)
-`isor-harness` áp dụng quy tắc phân tách cú pháp chống kích hoạt nhầm giữa văn bản hội thoại và lệnh chuyển tiếp vai trò:
-- Mọi tên bot nhắc tới trong câu giải thích cho người dùng phải bọc trong dấu backtick (ví dụ `` `@composer` ``, `` `@sound` ``).
-- Bộ điều phối `CrewRouter` của `isor-harness` **chỉ đánh thức bot tiếp theo** khi các dòng văn bản thuần cuối cùng của phản hồi bắt đầu ngay tại **cột 1** bằng `@composer`, `@sound`, hoặc `@mixer` (tối đa `3` vòng chuyển tiếp mỗi lượt chat để chống lặp vô hạn).
+Mô-đun `isor_harness::handoff` (`parse_column1_handoffs` và `parse_user_direct_target`) áp dụng quy tắc phân tách cú pháp chống kích hoạt nhầm giữa văn bản hội thoại và lệnh chuyển tiếp vai trò:
+- Mọi tên bot nhắc tới trong câu giải thích cho người dùng bọc trong dấu backtick (ví dụ `` `@composer` ``, `` `@sound` ``, `` `@mixer` ``), nằm trong khối mã rào ```` ``` ```` / `~~~`, nằm giữa dòng, hoặc có khoảng trắng thụt đầu dòng đều bị bỏ qua hoàn toàn.
+- Bộ điều phối `CrewRouter` **chỉ đánh thức bot tiếp theo** từ khối các dòng văn bản thuần liên tiếp ở cuối phản hồi bắt đầu ngay tại **cột 1** (chỉ số cột `0`) bằng `@composer`, `@sound`, hoặc `@mixer` (khử trùng lặp mục tiêu theo thứ tự xuất hiện, từ chối tự bàn giao vòng lặp về `@producer`, và giới hạn tối đa `max_handoff_hops = 3` vòng chuyển tiếp mỗi lượt chat).
 
 ### 2.2. Ba Chế độ Vận hành Tự động trong `CrewRouter`
 
-| Chế độ | Điều kiện Kích hoạt | Chu trình Xử lý Thực tế | Mục tiêu Độ trễ |
+Xuyên suốt cả 3 chế độ, `CrewRouter` phát luồng sự kiện thời gian thực `CrewTurnEvent` (`TurnRouted` -> `RoleSpawned` -> `RoleMessageChunk` / `RoleToolActivity` -> `HandoffTriggered` -> `RoleCompleted` -> `TurnFinished` / `TurnFailed`) lên **Zone 4 Studio Crew Dock** mà không làm nghẽn luồng giao diện GPUI:
+
+| Chế độ (`CrewRoutingMode`) | Điều kiện Kích hoạt | Chu trình Xử lý Thực tế | Mục tiêu Độ trễ |
 | :--- | :--- | :--- | :--- |
-| **1. Fast-Path (1 Bước)** | Người dùng chat thường các thao tác cấp bài hát (*"Đổi sang 92 BPM"*, *"Nhân đôi đoạn Chorus"*, *"Đổi giọng sang Đô thứ"*) | `@producer` gọi trực tiếp tool `session.*` cập nhật `preview_state` và kết thúc lượt (không đánh thức bot phụ) | **`1.5 – 3.5 giây`** |
-| **2. Full Crew Orchestration** | Người dùng mô tả ý tưởng đa tầng (*"Dựng đoạn Verse + Chorus Synthwave 80s dày dặn"*) | B1: `@producer` tạo Track Roster & khóa *Musical Contract* trong `session.toml`, xuất dòng cột 1 gọi `@composer` và `@sound` chạy **song song**.<br>B2: Khi cả hai hoàn tất, `CrewRouter` tự động chuyển qua `@mixer` chạy `analysis.bounce_metrics` -> cân chỉnh Gain/EQ/Sidechain -> mở **Musical Diff A/B Bar** | **`8 – 18 giây`** |
-| **3. Direct `@bot` Bypass (1-Hop)** | Người bán chuyên gõ đầu câu bằng `@composer`, `@sound`, hoặc `@mixer` | Tin nhắn đi thẳng tới đúng bot chuyên gia đó mà không qua `@producer` (nếu sửa `@composer`/`@sound` làm vượt ngưỡng `0.0 dBTP`, hệ thống tự gắn cảnh báo đỏ trên thanh A/B Diff để người dùng bấm 1 nút gọi `@mixer` cân lại) | **`2.0 – 5.0 giây`** |
+| **1. Fast-Path (`FastPath`)** | Người dùng chat thường các thao tác cấp bài hát (*"Đổi sang 92 BPM"*, *"Nhân đôi đoạn Chorus"*, *"Đổi giọng sang Đô thứ"*) | `@producer` nhận `MusicalContextSieve` (`<= 400` tokens), gọi trực tiếp tool `session.*` cập nhật `preview_state` và kết thúc lượt không kèm dòng bàn giao cột 1 | **`1.5 – 3.5 giây`** |
+| **2. Full Crew (`ParallelCrew`)** | Người dùng mô tả ý tưởng đa tầng (*"Dựng đoạn Verse + Chorus Synthwave 80s dày dặn"*) | B1: `@producer` tạo Track Roster & khóa *Musical Contract* trong `session.toml`, xuất khối dòng cột 1 gọi `@composer` và `@sound` chạy **đồng thời**.<br>B2: Khi cả hai hoàn tất, `CrewRouter` chuyển qua `@mixer` chạy `analysis.bounce_metrics` -> cân chỉnh Gain/EQ/Sidechain -> bật **Musical Diff A/B Bar** (`Accept` / `Revert`) | **`8 – 18 giây`** |
+| **3. Direct `@bot` (`DirectBypass`)** | Người bán chuyên chọn mục tiêu hoặc gõ đầu câu bằng `@composer`, `@sound`, hoặc `@mixer` | Tin nhắn đi thẳng tới đúng bot chuyên gia đó mà không đánh thức `@producer` (1-Hop bypass, vẫn tôn trọng bàn giao cột 1 hợp lệ trong ngưỡng `max_handoff_hops`) | **`2.0 – 5.0 giây`** |
 
 ### 2.3. Chuẩn `SOUL.md` Mặc định cho 4 Vai trò (`~/.isor-studio/crew/<role>/SOUL.md`)
 
@@ -75,7 +100,7 @@ Trước mỗi lượt gọi Agent, `isor-harness` chạy hàm Rust tất địn
 
 ## 4. Danh mục Công cụ Chuẩn hóa (`isor-mcp` & `isor-cli`)
 
-Mỗi vai trò trong `Studio Crew` **chỉ nhìn thấy nhóm công cụ được cấp quyền của mình**. Cụm máy chủ nhúng `McpSocketCluster` mở 4 Unix Domain Socket riêng biệt theo từng vai trò (`p.sock`, `c.sock`, `s.sock`, `m.sock`, giới hạn đường dẫn `<= 80` bytes để tương thích `sockaddr_un` trên macOS) gắn với `RoleScopedMcpServer` có `authoritative_role` bất biến (cưỡng chế cả ở danh sách `tools/list` của `rmcp`, quyền thực thi `call_tool`, lẫn chốt chặn ghi nháp `.isor-cache/preview/` qua `PreviewFileGuard`). Trình khách phi trạng thái `isor-cli` kết nối qua `--socket` / `ISOR_SESSION_SOCKET` (kèm `--role` / `ISOR_CREW_ROLE` và `--json`) với hai lệnh con `isor-cli list-tools` và `isor-cli call <tool_name> --args '<json>'`:
+Mỗi vai trò trong `Studio Crew` **chỉ nhìn thấy nhóm công cụ được cấp quyền của mình**. Cụm máy chủ nhúng `McpSocketCluster` mở 4 Unix Domain Socket riêng biệt theo từng vai trò (`p.sock`, `c.sock`, `s.sock`, `m.sock`, giới hạn đường dẫn `<= 80` bytes để tương thích `sockaddr_un` trên macOS) gắn với `RoleScopedMcpServer` có `authoritative_role` bất biến (cưỡng chế cả ở danh sách `tools/list` của `rmcp`, quyền thực thi `call_tool`, lẫn chốt chặn ghi nháp `.isor-cache/preview/` qua `PreviewFileGuard`). Nhị phân `isor-cli` kết nối tới socket vai trò qua `--socket` / `ISOR_SESSION_SOCKET` (kèm `--role` / `ISOR_CREW_ROLE` và `--json`) với ba lệnh con: `isor-cli mcp-stdio` (cầu nối JSON-RPC hai chiều stdio <-> Unix Domain Socket cho `McpServer::Stdio` `"isor-mcp-scoped"`), `isor-cli list-tools`, và `isor-cli call <tool_name> --args '<json>'`:
 
 ### 4.1. Công cụ Đọc Dùng chung (`Read-Only` — Cấp cho cả 4 Bot, `3` tools)
 1. `session.inspect_range(bar_start, bar_end, track_ids?)` -> Trả về chi tiết hợp âm, cấu trúc `IsorScore` và thông số Rack/Mixer của vùng cần xem.
