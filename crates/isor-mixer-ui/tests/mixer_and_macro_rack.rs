@@ -11,17 +11,18 @@ use isor_core::TrackId;
 use isor_mixer_ui::{
     CHORUS_DELAY_SYNC_PARAM_KEY, MACRO_RACK_EMPTY_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
     MIXER_MASTER_CEILING_DOWN_SELECTOR, MIXER_MASTER_CEILING_UP_SELECTOR,
-    MIXER_MASTER_FADER_SELECTOR, MacroRackView, MixerConsoleView, MixerMeterPaintProbe,
-    add_fx_selector, arm_mixer_wake_frames, fx_bypass_selector, fx_delay_div_selector,
-    fx_move_left_selector, fx_move_right_selector, fx_param_knob_selector, fx_remove_selector,
-    instrument_param_knob_selector, instrument_select_selector, macro_knob_selector,
-    mixer_fader_selector, mixer_hpf_selector, mixer_mute_selector, mixer_pan_selector,
-    mixer_select_selector, mixer_sidechain_selector, mixer_solo_selector,
+    MIXER_MASTER_CLIP_BADGE_SELECTOR, MIXER_MASTER_FADER_SELECTOR, MacroRackView, MixerConsoleView,
+    MixerMeterPaintProbe, add_fx_selector, arm_mixer_wake_frames, fx_bypass_selector,
+    fx_delay_div_selector, fx_move_left_selector, fx_move_right_selector, fx_param_knob_selector,
+    fx_remove_selector, instrument_param_knob_selector, instrument_select_selector,
+    macro_knob_selector, mixer_clip_badge_selector, mixer_fader_selector, mixer_hpf_selector,
+    mixer_masking_badge_selector, mixer_mute_selector, mixer_pan_selector, mixer_select_selector,
+    mixer_sidechain_selector, mixer_solo_selector,
 };
 use isor_protocol::{
     BackendEvent, CoreFxKind, CoreInstrumentKind, DelaySyncDivision, MockStudioBackend,
-    ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, StereoPeakRms,
-    StudioBackendHandle, TrackKind, TrackSnapshot,
+    PreviewAcousticUpdate, ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot,
+    StereoPeakRms, StudioBackendHandle, TrackKind, TrackSnapshot,
 };
 use isor_ui_kit::StudioTheme;
 
@@ -80,21 +81,23 @@ impl MixerTestHarness {
         let snapshot = backend.snapshot();
         let telemetry = backend.telemetry();
         let rx = backend.subscribe_events();
-        let events_task = cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            while let Ok(evt) = rx.recv().await {
-                let ok = weak.update(cx, |this, cx| {
-                    if let BackendEvent::SnapshotUpdated(next) = evt
-                        && next.revision_id >= this.snapshot.revision_id
-                    {
-                        this.snapshot = next;
-                        cx.notify();
+        let events_task = cx.spawn(
+            async move |weak: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Ok(evt) = rx.recv().await {
+                    let ok = weak.update(cx, |this, cx| {
+                        if let BackendEvent::SnapshotUpdated(next) = evt
+                            && next.revision_id >= this.snapshot.revision_id
+                        {
+                            this.snapshot = next;
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
                     }
-                });
-                if ok.is_err() {
-                    break;
                 }
-            }
-        });
+            },
+        );
 
         Self {
             backend,
@@ -368,7 +371,10 @@ fn macro_rack_empty_state_and_full_rack_editing_with_undo_redo(cx: &mut TestAppC
         assert_eq!(DelaySyncDivision::from_param_value(stored_div), division);
     }
 
-    click_selector(vcx, fx_param_knob_selector(3, 0).expect("delay feedback knob"));
+    click_selector(
+        vcx,
+        fx_param_knob_selector(3, 0).expect("delay feedback knob"),
+    );
     assert!(
         backend.snapshot().tracks[1].resolved_rack().fx_chain[3]
             .params
@@ -411,10 +417,7 @@ fn mixer_console_controls_acyclic_sidechain_and_zero_notify_120hz_meters(cx: &mu
     // 1. Track selection via mixer strip header button.
     click_selector(vcx, mixer_select_selector(1).expect("select track 1"));
     let selected = harness.read_with(vcx, |h, _| h.selected_track_id.clone());
-    assert_eq!(
-        selected.as_ref().map(TrackId::as_str),
-        Some("trk_b")
-    );
+    assert_eq!(selected.as_ref().map(TrackId::as_str), Some("trk_b"));
 
     // 2. Mute, Solo, HPF cycle, Pan knob, and Channel Gain Fader on strip 0 (`trk_a`).
     click_selector(vcx, mixer_mute_selector(0).expect("mute 0"));
@@ -610,28 +613,13 @@ fn mixer_console_controls_acyclic_sidechain_and_zero_notify_120hz_meters(cx: &mu
 fn pure_helpers_and_external_plugin_rack_cards_render_cleanly(cx: &mut TestAppContext) {
     // Pure helper edge cases (non-finite inputs, clamping, cycling).
     assert_eq!(isor_mixer_ui::next_hpf_preset_hz(Some(f32::NAN)), None);
-    assert_eq!(
-        isor_mixer_ui::step_master_ceiling_dbtp(f32::NAN, 0.0),
-        -0.3
-    );
+    assert_eq!(isor_mixer_ui::step_master_ceiling_dbtp(f32::NAN, 0.0), -0.3);
     assert_eq!(isor_mixer_ui::step_master_ceiling_dbtp(-0.1, 2.0), 0.0);
     assert_eq!(isor_mixer_ui::step_master_ceiling_dbtp(-23.8, -5.0), -24.0);
-    assert_eq!(
-        isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.1),
-        -0.3
-    );
-    assert_eq!(
-        isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.3),
-        -1.0
-    );
-    assert_eq!(
-        isor_mixer_ui::next_master_ceiling_preset_dbtp(-1.0),
-        -2.0
-    );
-    assert_eq!(
-        isor_mixer_ui::next_master_ceiling_preset_dbtp(-2.0),
-        -0.1
-    );
+    assert_eq!(isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.1), -0.3);
+    assert_eq!(isor_mixer_ui::next_master_ceiling_preset_dbtp(-0.3), -1.0);
+    assert_eq!(isor_mixer_ui::next_master_ceiling_preset_dbtp(-1.0), -2.0);
+    assert_eq!(isor_mixer_ui::next_master_ceiling_preset_dbtp(-2.0), -0.1);
 
     // External plugin instrument + external plugin FX render cleanly without panicking.
     let mut snap = build_three_track_snapshot();
@@ -660,15 +648,271 @@ fn pure_helpers_and_external_plugin_rack_cards_render_cleanly(cx: &mut TestAppCo
     snap.tracks = Arc::from(tracks);
 
     let backend = MockStudioBackend::new(snap);
-    let (_harness, vcx) = cx.add_window_view(|_window, cx| {
-        MixerTestHarness::new(backend, Some(trk_a_id), false, cx)
-    });
+    let (_harness, vcx) =
+        cx.add_window_view(|_window, cx| MixerTestHarness::new(backend, Some(trk_a_id), false, cx));
     vcx.simulate_resize(size(px(1440.0), px(480.0)));
     vcx.run_until_parked();
 
-    assert!(vcx.debug_bounds(isor_mixer_ui::INSTRUMENT_CARD_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(isor_mixer_ui::INSTRUMENT_CARD_SELECTOR)
+            .is_some()
+    );
     assert!(
         vcx.debug_bounds(isor_mixer_ui::fx_card_selector(0).expect("fx 0"))
             .is_some()
     );
+}
+
+fn assert_snapshot_acoustic_badges(
+    cx: &mut TestAppContext,
+    snapshot: SessionViewSnapshot,
+    expected_master_clip: bool,
+    expected_clip_indices: &[usize],
+    expected_mask_indices: &[usize],
+) {
+    let track_count = snapshot.tracks.len();
+    let backend = MockStudioBackend::new(snapshot);
+    let (_fresh_harness, fresh_vcx) =
+        cx.add_window_view(|_window, cx| MixerTestHarness::new(backend, None, true, cx));
+    fresh_vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    fresh_vcx.run_until_parked();
+
+    assert_eq!(
+        fresh_vcx
+            .debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR)
+            .is_some(),
+        expected_master_clip,
+        "master acoustic clip badge presence mismatch"
+    );
+    for idx in 0..track_count {
+        let clip_sel = mixer_clip_badge_selector(idx).expect("clip selector");
+        let mask_sel = mixer_masking_badge_selector(idx).expect("mask selector");
+        assert_eq!(
+            fresh_vcx.debug_bounds(clip_sel).is_some(),
+            expected_clip_indices.contains(&idx),
+            "strip {idx} CLIP badge presence mismatch"
+        );
+        assert_eq!(
+            fresh_vcx.debug_bounds(mask_sel).is_some(),
+            expected_mask_indices.contains(&idx),
+            "strip {idx} LOW-END badge presence mismatch"
+        );
+    }
+}
+
+#[gpui::test]
+fn mixer_acoustic_warning_badges_target_flagged_strips_clear_cleanly_and_keep_zero_notify_meters(
+    cx: &mut TestAppContext,
+) {
+    assert!(mixer_clip_badge_selector(isor_mixer_ui::MAX_SELECTOR_TRACK_STRIPS).is_none());
+    assert!(mixer_masking_badge_selector(isor_mixer_ui::MAX_SELECTOR_TRACK_STRIPS).is_none());
+
+    let backend = MockStudioBackend::new(build_three_track_snapshot());
+    let trk_a = TrackId::new("trk_a").expect("trk_a");
+    let trk_b = TrackId::new("trk_b").expect("trk_b");
+
+    let (harness, vcx) = cx.add_window_view(|_window, cx| {
+        MixerTestHarness::new(backend.clone(), Some(trk_a.clone()), true, cx)
+    });
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+
+    // Baseline: no pending preview -> zero acoustic badges on strips or master.
+    assert!(vcx.debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR).is_none());
+    for idx in 0..3 {
+        assert!(
+            vcx.debug_bounds(mixer_clip_badge_selector(idx).expect("clip selector"))
+                .is_none()
+        );
+        assert!(
+            vcx.debug_bounds(mixer_masking_badge_selector(idx).expect("mask selector"))
+                .is_none()
+        );
+    }
+
+    // 1. Begin preview and apply flagged acoustic update:
+    //    - strip 0 (`trk_a`): CLIP + LOW-END
+    //    - strip 1 (`trk_b`): LOW-END only
+    //    - strip 2 (`trk_c`): clean (neither badge)
+    //    - Master: true_peak_dbtp = -0.1 (> -0.3 dBTP) -> TP! badge shown
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Hot mix pass".to_owned(),
+        })
+        .expect("begin preview");
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-11.2),
+            true_peak_dbtp: Some(-0.1),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-14.0),
+            base_true_peak_dbtp: Some(-1.0),
+            low_end_masking_count: 1,
+            low_end_masking_summary: Some(Arc::from("trk_a/trk_b 60-120 Hz")),
+            clipping_tracks: vec![trk_a.clone()],
+            masking_tracks: vec![trk_a.clone(), trk_b.clone()],
+        })
+        .expect("set flagged acoustic update");
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR).is_some(),
+        "master TP! badge must appear when true peak exceeds -0.3 dBTP"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_clip_badge_selector(0).expect("clip 0"))
+            .is_some(),
+        "strip 0 must show CLIP badge"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_masking_badge_selector(0).expect("mask 0"))
+            .is_some(),
+        "strip 0 must show LOW-END badge"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_clip_badge_selector(1).expect("clip 1"))
+            .is_none(),
+        "strip 1 must NOT show CLIP badge"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_masking_badge_selector(1).expect("mask 1"))
+            .is_some(),
+        "strip 1 must show LOW-END badge"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_clip_badge_selector(2).expect("clip 2"))
+            .is_none(),
+        "clean strip 2 must NOT show CLIP badge"
+    );
+    assert!(
+        vcx.debug_bounds(mixer_masking_badge_selector(2).expect("mask 2"))
+            .is_none(),
+        "clean strip 2 must NOT show LOW-END badge"
+    );
+
+    // 2. Verify zero 120Hz cx.notify() churn while acoustic warning badges are active.
+    let probe = harness.read_with(vcx, |h, _| Arc::clone(&h.meter_probe));
+    let renders_before_rt = harness.read_with(vcx, |h, _| h.render_count);
+    let paints_before_rt = probe.paint_count();
+    backend.mock_telemetry().set_rt_playing(true);
+    for step in 1..=120_u32 {
+        let level = (step as f32) / 120.0;
+        backend.mock_telemetry().set_track_meter(
+            0,
+            StereoPeakRms {
+                peak_l: 0.95 * level,
+                peak_r: 0.92 * level,
+                rms_l: 0.65 * level,
+                rms_r: 0.62 * level,
+            },
+        );
+        backend.mock_telemetry().set_master_meter(StereoPeakRms {
+            peak_l: 0.98 * level,
+            peak_r: 0.97 * level,
+            rms_l: 0.70 * level,
+            rms_r: 0.68 * level,
+        });
+    }
+    vcx.run_until_parked();
+    assert_eq!(
+        harness.read_with(vcx, |h, _| h.render_count),
+        renders_before_rt,
+        "120Hz telemetry bursts with active acoustic badges must NOT trigger cx.notify()"
+    );
+    vcx.simulate_resize(size(px(1444.0), px(480.0)));
+    vcx.run_until_parked();
+    assert!(probe.paint_count() > paints_before_rt);
+    assert!(probe.last_requested_animation_frame());
+    assert_eq!(probe.last_track_peaks(0), Some((0.95, 0.92)));
+    assert_eq!(probe.last_master_peaks(), (0.98, 0.97));
+    backend.mock_telemetry().set_rt_playing(false);
+
+    // 3. Clean PreviewAcousticUpdate clears all strip and master badges without leaving preview.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.1),
+            true_peak_dbtp: Some(-1.1),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-14.0),
+            base_true_peak_dbtp: Some(-1.0),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        })
+        .expect("set clean acoustic update");
+    vcx.run_until_parked();
+    let clean_snap = harness.read_with(vcx, |h, _| h.snapshot.clone());
+    let clean_diff = clean_snap
+        .pending_diff
+        .as_ref()
+        .expect("preview remains active after clean acoustic update");
+    assert!(!clean_diff.has_master_peak_warning());
+    assert!(clean_diff.clipping_tracks.is_empty());
+    assert!(clean_diff.masking_tracks.is_empty());
+
+    // 4. Re-flag master clipped_samples + track 1 clip, then AcceptPreview -> all badges clear.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-12.5),
+            true_peak_dbtp: Some(-0.8),
+            clipped_samples: 3,
+            base_integrated_lufs: Some(-14.0),
+            base_true_peak_dbtp: Some(-1.0),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: vec![trk_b.clone()],
+            masking_tracks: Vec::new(),
+        })
+        .expect("re-flag acoustic update before accept");
+    vcx.run_until_parked();
+    let reflagged_snap = harness.read_with(vcx, |h, _| h.snapshot.clone());
+    assert!(
+        vcx.debug_bounds(mixer_clip_badge_selector(1).expect("clip 1"))
+            .is_some(),
+        "strip 1 must mount CLIP badge when re-flagged"
+    );
+
+    backend
+        .send_command(ProjectCommand::AcceptPreview)
+        .expect("accept preview");
+    vcx.run_until_parked();
+    let accepted_snap = harness.read_with(vcx, |h, _| h.snapshot.clone());
+    assert!(accepted_snap.pending_diff.is_none());
+
+    // 5. Start a new preview, flag strip 0 + strip 1 + master, then RevertPreview -> all badges clear.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Hot preview to revert".to_owned(),
+        })
+        .expect("begin second preview");
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-10.5),
+            true_peak_dbtp: Some(0.2),
+            clipped_samples: 9,
+            base_integrated_lufs: Some(-14.0),
+            base_true_peak_dbtp: Some(-1.0),
+            low_end_masking_count: 1,
+            low_end_masking_summary: Some(Arc::from("trk_a/trk_b 80 Hz")),
+            clipping_tracks: vec![trk_a],
+            masking_tracks: vec![trk_b],
+        })
+        .expect("flag second preview");
+    vcx.run_until_parked();
+
+    backend
+        .send_command(ProjectCommand::RevertPreview)
+        .expect("revert preview");
+    vcx.run_until_parked();
+    let reverted_snap = harness.read_with(vcx, |h, _| h.snapshot.clone());
+    assert!(reverted_snap.pending_diff.is_none());
+
+    // Confirm on fresh windows (free of gpui 0.2.2's retained Frame::debug_bounds map) that
+    // clean PreviewAcousticUpdate, AcceptPreview, and RevertPreview mount zero warning badges,
+    // while re-flagged snapshot mounts ONLY master CLIP and strip 1 CLIP.
+    assert_snapshot_acoustic_badges(cx, clean_snap, false, &[], &[]);
+    assert_snapshot_acoustic_badges(cx, reflagged_snap, true, &[1], &[]);
+    assert_snapshot_acoustic_badges(cx, accepted_snap, false, &[], &[]);
+    assert_snapshot_acoustic_badges(cx, reverted_snap, false, &[], &[]);
 }
