@@ -8,8 +8,8 @@ use isor_core::{
     TimeSignature, TrackId,
 };
 use isor_protocol::{
-    AbSlot, AudioClipSnapshot, AudioClipTomlDto, AutomationLaneSnapshot, ChordEvent,
-    ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS,
+    AbSlot, AcpHarnessKind, AudioClipSnapshot, AudioClipTomlDto, AutomationLaneSnapshot,
+    ChordEvent, ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS,
     DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec, ISOR_SCHEMA_VERSION, ImportJob,
     ImportMediaKind, KeySignatureTomlDto, LiveMidiMessage, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ,
     MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RACK_PARAM_VALUE,
@@ -2470,6 +2470,7 @@ pub struct SessionStore {
     loop_range: Option<LoopRange>,
     playhead_samples: SamplePos,
     project_path: Option<PathBuf>,
+    selected_harness: AcpHarnessKind,
 }
 
 impl Default for SessionStore {
@@ -2500,6 +2501,7 @@ impl SessionStore {
             loop_range: initial_loop,
             playhead_samples: SamplePos::ZERO,
             project_path: None,
+            selected_harness: AcpHarnessKind::default(),
         }
     }
 
@@ -2592,6 +2594,15 @@ impl SessionStore {
     #[must_use]
     pub fn project_path(&self) -> Option<&Path> {
         self.project_path.as_deref()
+    }
+
+    #[must_use]
+    pub const fn selected_harness(&self) -> AcpHarnessKind {
+        self.selected_harness
+    }
+
+    pub fn set_selected_harness(&mut self, harness: AcpHarnessKind) {
+        self.selected_harness = harness;
     }
 
     /// Builds an `O(1)` structural-sharing [`SessionViewSnapshot`] for GPUI subscribers.
@@ -3222,6 +3233,17 @@ impl SessionStore {
             ProjectCommand::SaveProject { path } => {
                 save_isor_folder(&path, &self.base_state)?;
                 return Ok(self.mark_project_saved(path));
+            }
+            ProjectCommand::SetAcpHarness(harness) => {
+                self.selected_harness = harness;
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::SelectQuickChoice(reply) => {
+                reply.validate()?;
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::CancelCrewTurn { .. } => {
+                return Ok(self.snapshot());
             }
         }
 
