@@ -2,21 +2,24 @@ use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use isor_chat_ui::{
-    AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_PEAK_WARNING_BADGE_SELECTOR,
-    AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR, AB_SLOT_B_BTN_SELECTOR,
-    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR,
-    CREW_MENTION_AUTOCOMPLETE_SELECTOR, ChatEntry, ChatFeedState, ChatUiError, CrewChatDockConfig,
-    CrewChatDockView, DEFAULT_CREW_DOCK_WIDTH_PX, STICKY_AB_BAR_SELECTOR,
-    ZONE_4_CREW_DOCK_SELECTOR, action_pill_selector, format_action_pill_bar_range,
-    format_action_pill_target, format_diff_acoustic_metrics, format_peak_warning_badge,
-    match_mention_candidates, mention_autocomplete_item_selector, parse_crew_chat_request,
-    quick_choice_card_selector, quick_choice_option_selector,
+    AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_MASKING_WARNING_BADGE_SELECTOR,
+    AB_PEAK_WARNING_BADGE_SELECTOR, AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR,
+    AB_SLOT_B_BTN_SELECTOR, AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CHAT_INPUT_SELECTOR,
+    CREW_CHAT_SEND_SELECTOR, CREW_MENTION_AUTOCOMPLETE_SELECTOR, ChatEntry, ChatFeedState,
+    ChatUiError, CrewChatDockConfig, CrewChatDockView, DEFAULT_CREW_DOCK_WIDTH_PX,
+    STICKY_AB_BAR_SELECTOR, ZONE_4_CREW_DOCK_SELECTOR, action_pill_selector,
+    format_action_pill_bar_range, format_action_pill_target, format_diff_acoustic_metrics,
+    format_masking_warning_badge, format_peak_warning_badge, match_mention_candidates,
+    mention_autocomplete_item_selector, parse_crew_chat_request, quick_choice_card_selector,
+    quick_choice_option_selector,
 };
 use isor_core::{ClipId, RevisionId, SamplePos, TrackId};
 use isor_protocol::{
-    AbSlot, ActionPill, ActionPillId, ActionPillTarget, CrewRole, LoopRange, McpToolId,
-    MockStudioBackend, MusicalDiffBarState, ProjectCommand, QuickChoiceOption, QuickChoicePrompt,
-    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot, TurnId,
+    AbSlot, AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget, CrewRole,
+    LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, LoopRange, LowEndMaskingAlert, McpToolId,
+    MockStudioBackend, MusicalDiffBarState, PreviewAcousticUpdate, ProjectCommand,
+    QuickChoiceOption, QuickChoicePrompt, SessionViewSnapshot, StudioBackendHandle, TrackKind,
+    TrackPeakMetric, TrackSnapshot, TurnId,
 };
 
 fn demo_chat_snapshot() -> SessionViewSnapshot {
@@ -450,4 +453,355 @@ fn musical_diff_bar_toggles_ab_displays_peak_warning_and_accepts_or_reverts(
     vcx.run_until_parked();
     assert!(!view.read_with(vcx, |dock, _| dock.snapshot().has_pending_preview));
     assert!(view.read_with(vcx, |dock, _| dock.snapshot().can_undo));
+}
+
+#[gpui::test]
+fn musical_diff_bar_renders_ab_deltas_true_peak_threshold_and_masking_badges_across_lifecycle(
+    cx: &mut TestAppContext,
+) {
+    let snap = demo_chat_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<CrewChatDockView>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            CrewChatDockView::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_none());
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_none());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+
+    // Begin preview at the exact -0.3 dBTP boundary with baseline A metrics -> A/B delta renders,
+    // no peak warning badge (strictly > -0.3 dBTP), no masking badge.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Balanced chorus mix".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.1),
+            true_peak_dbtp: Some(-0.3),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-1.1),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    let clean_bar_bounds = vcx
+        .debug_bounds(STICKY_AB_BAR_SELECTOR)
+        .unwrap_or_else(|| panic!("missing sticky-ab-bar"));
+    assert!(vcx.debug_bounds(AB_ACOUSTIC_METRICS_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_none(),
+        "Peak warning badge must stay unmounted at exact -0.3 dBTP threshold with 0 clips"
+    );
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+
+    let boundary_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(!boundary_state.has_peak_warning);
+    assert!(!boundary_state.has_low_end_masking_warning);
+    assert_eq!(
+        format_diff_acoustic_metrics(&boundary_state),
+        "-14.1 LUFS (+1.8 LU) · Peak -0.3 dBTP (+0.8 dB) · 0 Clips"
+    );
+    assert_eq!(format_peak_warning_badge(&boundary_state), None);
+    assert_eq!(format_masking_warning_badge(&boundary_state), None);
+
+    // Push true peak to -0.2 dBTP (> -0.3 dBTP threshold, 0 clips) -> mounts true-peak warning badge.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.1),
+            true_peak_dbtp: Some(-0.2),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-1.1),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+    let peak_only_bar_bounds = vcx
+        .debug_bounds(STICKY_AB_BAR_SELECTOR)
+        .unwrap_or_else(|| panic!("missing sticky-ab-bar"));
+    assert!(
+        peak_only_bar_bounds.size.height > clean_bar_bounds.size.height,
+        "Mounting peak warning badge must grow diff bar layout height"
+    );
+    let true_peak_warn_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(true_peak_warn_state.has_peak_warning);
+    assert_eq!(
+        format_peak_warning_badge(&true_peak_warn_state).as_deref(),
+        Some("TRUE-PEAK WARN: -0.2 dBTP (> -0.3 dBTP)")
+    );
+
+    // Drive via AcousticMetricsReport A/B pair: clean master peak (-1.1 dBTP) + low-end masking alert.
+    let drums_id = TrackId::new("trk_drums").unwrap_or_else(|e| panic!("{e}"));
+    let rhodes_id = TrackId::new("trk_rhodes").unwrap_or_else(|e| panic!("{e}"));
+    let masking_alert = LowEndMaskingAlert::new(
+        drums_id.clone(),
+        rhodes_id.clone(),
+        (LOW_END_MASKING_MIN_HZ, LOW_END_MASKING_MAX_HZ),
+        1,
+        8,
+        "High-pass Rhodes at 110 Hz",
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+    .with_spectral_details(Some(82.0), Some(-12.5))
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let base_report =
+        AcousticMetricsReport::new(1, 8, -15.9, -13.0, -0.2, 0, Vec::new(), Vec::new())
+            .unwrap_or_else(|e| panic!("{e}"));
+    let preview_report = AcousticMetricsReport::new(
+        1,
+        8,
+        -14.1,
+        -11.5,
+        -1.1,
+        0,
+        vec![
+            TrackPeakMetric::new_detailed(drums_id.clone(), -2.0, -10.0, Some(-1.8), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+        ],
+        vec![masking_alert],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    backend
+        .set_preview_acoustic_reports(&preview_report, Some(&base_report))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_some()
+    );
+    let masking_only_bar_bounds = vcx
+        .debug_bounds(STICKY_AB_BAR_SELECTOR)
+        .unwrap_or_else(|| panic!("missing sticky-ab-bar"));
+    assert!(
+        masking_only_bar_bounds.size.height > clean_bar_bounds.size.height,
+        "Mounting masking warning badge must grow diff bar layout height"
+    );
+    let masking_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(!masking_state.has_peak_warning);
+    assert!(masking_state.has_low_end_masking_warning);
+    assert_eq!(format_peak_warning_badge(&masking_state), None);
+    assert_eq!(
+        format_diff_acoustic_metrics(&masking_state),
+        "-14.1 LUFS (+1.8 LU) · Peak -1.1 dBTP (-0.9 dB) · 0 Clips"
+    );
+    assert_eq!(
+        format_masking_warning_badge(&masking_state).as_deref(),
+        Some("LOW-END MASKING (40-160Hz): trk_drums <-> trk_rhodes @ 82Hz")
+    );
+
+    // Mount both per-track clipping warning and masking fallback badge simultaneously.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.1),
+            true_peak_dbtp: Some(-1.1),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-0.2),
+            low_end_masking_count: 2,
+            low_end_masking_summary: None,
+            clipping_tracks: vec![drums_id.clone()],
+            masking_tracks: vec![drums_id.clone(), rhodes_id.clone()],
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_some()
+    );
+    let dual_bar_bounds = vcx
+        .debug_bounds(STICKY_AB_BAR_SELECTOR)
+        .unwrap_or_else(|| panic!("missing sticky-ab-bar"));
+    assert!(
+        dual_bar_bounds.size.height > peak_only_bar_bounds.size.height,
+        "Mounting both peak and masking badges must stack taller than a single warning badge"
+    );
+    let dual_warn_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert_eq!(
+        format_peak_warning_badge(&dual_warn_state).as_deref(),
+        Some("CLIPPING WARN: 1 track(s)")
+    );
+    assert_eq!(
+        format_masking_warning_badge(&dual_warn_state).as_deref(),
+        Some("LOW-END MASKING (40-160Hz): 2 pair(s)")
+    );
+
+    // Clearing alerts via clean acoustic update unmounts both warning badges while keeping diff bar.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.0),
+            true_peak_dbtp: Some(-1.2),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-0.2),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    let remediated_bar_bounds = vcx
+        .debug_bounds(STICKY_AB_BAR_SELECTOR)
+        .unwrap_or_else(|| panic!("missing sticky-ab-bar"));
+    assert_eq!(
+        remediated_bar_bounds.size.height, clean_bar_bounds.size.height,
+        "Clearing peak & masking alerts must shrink diff bar height back to baseline (badges unmounted)"
+    );
+    let remediated_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(remediated_state.visible);
+    assert!(!remediated_state.has_peak_warning);
+    assert!(!remediated_state.has_low_end_masking_warning);
+    assert_eq!(format_peak_warning_badge(&remediated_state), None);
+    assert_eq!(format_masking_warning_badge(&remediated_state), None);
+
+    // Re-mount both warnings and verify Revert clears bar and badges cleanly.
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-12.5),
+            true_peak_dbtp: Some(-0.1),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-0.2),
+            low_end_masking_count: 1,
+            low_end_masking_summary: Some(Arc::from("trk_drums <-> trk_rhodes @ 75Hz")),
+            clipping_tracks: vec![drums_id.clone()],
+            masking_tracks: vec![drums_id.clone(), rhodes_id.clone()],
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_some()
+    );
+
+    let revert_btn = vcx
+        .debug_bounds(AB_REVERT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-revert-btn"));
+    vcx.simulate_click(revert_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let reverted_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(!reverted_state.visible);
+    assert!(!reverted_state.has_peak_warning);
+    assert!(!reverted_state.has_low_end_masking_warning);
+    assert_eq!(reverted_state.lufs_delta, None);
+    assert_eq!(reverted_state.true_peak_delta_dbtp, None);
+    assert!(reverted_state.clipping_tracks.is_empty());
+    assert!(reverted_state.masking_tracks.is_empty());
+    assert_eq!(format_peak_warning_badge(&reverted_state), None);
+    assert_eq!(format_masking_warning_badge(&reverted_state), None);
+    let reverted_snap = view.read_with(vcx, |dock, _| dock.snapshot().clone());
+
+    // Start a second preview, mount warnings, and verify Accept clears bar and badges cleanly.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Final remediated balance".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-13.5),
+            true_peak_dbtp: Some(-0.1),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.9),
+            base_true_peak_dbtp: Some(-0.2),
+            low_end_masking_count: 1,
+            low_end_masking_summary: Some(Arc::from("trk_drums <-> trk_rhodes @ 90Hz")),
+            clipping_tracks: vec![drums_id.clone()],
+            masking_tracks: vec![drums_id, rhodes_id],
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_some()
+    );
+
+    let accept_btn = vcx
+        .debug_bounds(AB_ACCEPT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-accept-btn"));
+    vcx.simulate_click(accept_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let accepted_state = view.read_with(vcx, |dock, _| dock.diff_bar_state());
+    assert!(!accepted_state.visible);
+    assert!(!accepted_state.has_peak_warning);
+    assert!(!accepted_state.has_low_end_masking_warning);
+    assert_eq!(accepted_state.lufs_delta, None);
+    assert_eq!(accepted_state.true_peak_delta_dbtp, None);
+    assert!(accepted_state.clipping_tracks.is_empty());
+    assert!(accepted_state.masking_tracks.is_empty());
+    assert_eq!(format_peak_warning_badge(&accepted_state), None);
+    assert_eq!(format_masking_warning_badge(&accepted_state), None);
+    assert!(view.read_with(vcx, |dock, _| dock.snapshot().can_undo));
+    let accepted_snap = view.read_with(vcx, |dock, _| dock.snapshot().clone());
+
+    // Confirm on fresh windows (free of gpui 0.2.2's retained Frame::debug_bounds map) that
+    // post-Revert and post-Accept snapshots mount neither the diff bar nor either warning badge.
+    let (_revert_view, revert_vcx): (Entity<CrewChatDockView>, &mut VisualTestContext) = cx
+        .add_window_view(|window, cx| {
+            CrewChatDockView::from_arc(Arc::clone(&backend), reverted_snap, window, cx)
+        });
+    revert_vcx.run_until_parked();
+    assert!(revert_vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_none());
+    assert!(
+        revert_vcx
+            .debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+    assert!(
+        revert_vcx
+            .debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+
+    let (_accept_view, accept_vcx): (Entity<CrewChatDockView>, &mut VisualTestContext) = cx
+        .add_window_view(|window, cx| {
+            CrewChatDockView::from_arc(Arc::clone(&backend), accepted_snap, window, cx)
+        });
+    accept_vcx.run_until_parked();
+    assert!(accept_vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_none());
+    assert!(
+        accept_vcx
+            .debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+    assert!(
+        accept_vcx
+            .debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
 }
