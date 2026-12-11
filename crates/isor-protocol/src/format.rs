@@ -48,6 +48,15 @@ pub const MIN_RELEASE_MS: f32 = 1.0;
 pub const MAX_RELEASE_MS: f32 = 5_000.0;
 pub const MAX_MACRO_SLOTS: u8 = 8;
 
+/// True-peak warning threshold (`-0.3 dBTP`) above which acoustic clipping/headroom warnings fire.
+pub const TRUE_PEAK_WARNING_THRESHOLD_DBTP: f32 = -0.3;
+
+/// Lower frequency bound (`40 Hz`) of the low-end spectral masking analysis band.
+pub const LOW_END_MASKING_MIN_HZ: u32 = 40;
+
+/// Upper frequency bound (`160 Hz`) of the low-end spectral masking analysis band.
+pub const LOW_END_MASKING_MAX_HZ: u32 = 160;
+
 /// Validation and wire-format errors for `<name>.isor/` TOML DTOs.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum FormatError {

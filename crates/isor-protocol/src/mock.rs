@@ -19,7 +19,7 @@ use crate::format::{
     MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
     validate_f32_range, validate_f64_range,
 };
-use crate::mcp::{ActionPill, QuickChoicePrompt};
+use crate::mcp::{AcousticMetricsReport, ActionPill, QuickChoicePrompt};
 use crate::media::{
     AudioClipSnapshot, DecodedAudioBuffer, ExportFormat, ExportJob, ImportJob, ImportMediaKind,
     JobId, JobKind, JobProgress, JobStage, JobStatus, WaveformMipmap, format_stem_filename,
@@ -35,8 +35,9 @@ use crate::score::{
     ScoreDiagnosticSeverity, ScoreSpan,
 };
 use crate::snapshot::{
-    AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SessionViewSnapshot,
-    SongSection, TrackKind, TrackSnapshot, TransportMeta, topological_sidechain_order,
+    AbSlot, ChordEvent, LoopRange, MasterBusSnapshot, MusicalDiffSummary, PreviewAcousticUpdate,
+    SessionViewSnapshot, SongSection, TrackKind, TrackSnapshot, TransportMeta,
+    topological_sidechain_order,
 };
 use crate::telemetry::{
     AtomicTelemetryBank, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS, RealtimeTelemetryReader,
@@ -204,9 +205,7 @@ struct MockPreviewState {
     doc: MockDocState,
     summary: Arc<str>,
     base_revision: RevisionId,
-    integrated_lufs: Option<f32>,
-    true_peak_dbtp: Option<f32>,
-    clipped_samples: u64,
+    acoustic: PreviewAcousticUpdate,
 }
 
 struct MockInner {
@@ -253,9 +252,15 @@ impl MockInner {
                 base_revision: preview.base_revision,
                 preview_revision: self.revision_id,
                 summary: Arc::clone(&preview.summary),
-                integrated_lufs: preview.integrated_lufs,
-                true_peak_dbtp: preview.true_peak_dbtp,
-                clipped_samples: preview.clipped_samples,
+                integrated_lufs: preview.acoustic.integrated_lufs,
+                true_peak_dbtp: preview.acoustic.true_peak_dbtp,
+                clipped_samples: preview.acoustic.clipped_samples,
+                base_integrated_lufs: preview.acoustic.base_integrated_lufs,
+                base_true_peak_dbtp: preview.acoustic.base_true_peak_dbtp,
+                low_end_masking_count: preview.acoustic.low_end_masking_count,
+                low_end_masking_summary: preview.acoustic.low_end_masking_summary.clone(),
+                clipping_tracks: preview.acoustic.clipping_tracks.clone(),
+                masking_tracks: preview.acoustic.masking_tracks.clone(),
             })
         });
         let has_pending_preview = self.preview_doc.is_some();
@@ -818,30 +823,23 @@ impl MockStudioBackend {
         let cap = event_capacity.max(1);
         let base_doc = MockDocState::from_snapshot(&initial_snapshot);
         let preview_doc = if initial_snapshot.has_pending_preview {
-            let (summary, base_revision, integrated_lufs, true_peak_dbtp, clipped_samples) =
-                match initial_snapshot.pending_diff {
-                    Some(ref d) => (
-                        Arc::clone(&d.summary),
-                        d.base_revision,
-                        d.integrated_lufs,
-                        d.true_peak_dbtp,
-                        d.clipped_samples,
-                    ),
-                    None => (
-                        Arc::from("Pending preview"),
-                        initial_snapshot.revision_id,
-                        None,
-                        None,
-                        0,
-                    ),
-                };
+            let (summary, base_revision, acoustic) = match initial_snapshot.pending_diff {
+                Some(ref d) => (
+                    Arc::clone(&d.summary),
+                    d.base_revision,
+                    PreviewAcousticUpdate::from_diff_summary(d),
+                ),
+                None => (
+                    Arc::from("Pending preview"),
+                    initial_snapshot.revision_id,
+                    PreviewAcousticUpdate::default(),
+                ),
+            };
             Some(MockPreviewState {
                 doc: base_doc.clone(),
                 summary,
                 base_revision,
-                integrated_lufs,
-                true_peak_dbtp,
-                clipped_samples,
+                acoustic,
             })
         } else {
             None
@@ -1004,20 +1002,21 @@ impl MockStudioBackend {
         true_peak_dbtp: Option<f32>,
         clipped_samples: u64,
     ) -> Result<(), ProtocolError> {
-        let normalized_lufs = match integrated_lufs {
-            Some(lufs) => {
-                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
-                Some(round_db_f32(lufs))
-            }
-            None => None,
-        };
-        let normalized_tp = match true_peak_dbtp {
-            Some(tp) => {
-                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
-                Some(round_db_f32(tp))
-            }
-            None => None,
-        };
+        self.set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+            ..PreviewAcousticUpdate::default()
+        })
+    }
+
+    /// Applies a full A/B [`PreviewAcousticUpdate`] (baseline comparison, masking summary,
+    /// per-track clipping/masking flags) to the active preview branch and broadcasts a new snapshot.
+    pub fn set_preview_acoustic_update(
+        &self,
+        update: PreviewAcousticUpdate,
+    ) -> Result<(), ProtocolError> {
+        let normalized = update.normalized()?;
         let mut guard = lock_unpoisoned(&self.inner);
         let Some(ref mut preview) = guard.preview_doc else {
             return Err(ProtocolError::InvalidCommand(
@@ -1025,13 +1024,22 @@ impl MockStudioBackend {
                     .to_owned(),
             ));
         };
-        preview.integrated_lufs = normalized_lufs;
-        preview.true_peak_dbtp = normalized_tp;
-        preview.clipped_samples = clipped_samples;
+        preview.acoustic = normalized;
         guard.revision_id = guard.revision_id.next();
         let updated = guard.build_snapshot();
         Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(updated));
         Ok(())
+    }
+
+    /// Derives and applies a [`PreviewAcousticUpdate`] directly from Preview B and optional
+    /// Original A [`AcousticMetricsReport`]s.
+    pub fn set_preview_acoustic_reports(
+        &self,
+        preview: &AcousticMetricsReport,
+        base: Option<&AcousticMetricsReport>,
+    ) -> Result<(), ProtocolError> {
+        let update = PreviewAcousticUpdate::from_reports(preview, base)?;
+        self.set_preview_acoustic_update(update)
     }
 
     #[must_use]
@@ -1088,30 +1096,23 @@ impl MockStudioBackend {
         guard.active_ab_slot = next.active_ab_slot;
         guard.base_doc = MockDocState::from_snapshot(&next);
         guard.preview_doc = next.has_pending_preview.then(|| {
-            let (summary, base_revision, integrated_lufs, true_peak_dbtp, clipped_samples) =
-                match next.pending_diff {
-                    Some(ref d) => (
-                        Arc::clone(&d.summary),
-                        d.base_revision,
-                        d.integrated_lufs,
-                        d.true_peak_dbtp,
-                        d.clipped_samples,
-                    ),
-                    None => (
-                        Arc::from("Pending preview"),
-                        next.revision_id,
-                        None,
-                        None,
-                        0,
-                    ),
-                };
+            let (summary, base_revision, acoustic) = match next.pending_diff {
+                Some(ref d) => (
+                    Arc::clone(&d.summary),
+                    d.base_revision,
+                    PreviewAcousticUpdate::from_diff_summary(d),
+                ),
+                None => (
+                    Arc::from("Pending preview"),
+                    next.revision_id,
+                    PreviewAcousticUpdate::default(),
+                ),
+            };
             MockPreviewState {
                 doc: guard.base_doc.clone(),
                 summary,
                 base_revision,
-                integrated_lufs,
-                true_peak_dbtp,
-                clipped_samples,
+                acoustic,
             }
         });
         Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(next));
@@ -2561,9 +2562,7 @@ impl StudioBackendHandle for MockStudioBackend {
                         doc: fork,
                         summary: label,
                         base_revision: base_rev,
-                        integrated_lufs: None,
-                        true_peak_dbtp: None,
-                        clipped_samples: 0,
+                        acoustic: PreviewAcousticUpdate::default(),
                     });
                 } else if let Some(ref mut preview) = guard.preview_doc {
                     preview.summary = label;

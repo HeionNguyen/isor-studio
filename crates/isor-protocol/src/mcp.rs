@@ -16,10 +16,10 @@ use serde_json::{Map, Value};
 
 use crate::commands::{CrewRole, TurnId};
 use crate::format::{
-    FormatError, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB,
-    MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm, round_db_f32,
-    round_norm_f32, round_norm_f64, validate_f32_range, validate_f64_range,
-    validate_relative_isor_path,
+    FormatError, LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, MAX_GAIN_DB, MAX_HPF_HZ,
+    MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS,
+    MIN_SIDECHAIN_DB, TRUE_PEAK_WARNING_THRESHOLD_DBTP, round_bpm, round_db_f32, round_norm_f32,
+    round_norm_f64, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
 use crate::rack::{
     MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, RackFxSpec,
@@ -29,7 +29,8 @@ use crate::score::{
     GridResolution, HumanizeSpec, MAX_MIDI_VELOCITY, MIN_MIDI_VELOCITY, ScoreDiagnostic,
 };
 use crate::snapshot::{
-    AbSlot, ChordEvent, LoopRange, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind,
+    AbSlot, ChordEvent, LoopRange, PreviewAcousticUpdate, SessionViewSnapshot, SidechainRoute,
+    SongSection, TrackKind,
 };
 pub use crate::snapshot::{
     AutomationCurveShape, AutomationLaneSnapshot, AutomationPointSpec, SendRoute,
@@ -833,6 +834,24 @@ struct RawMusicalDiffBarState {
     clipped_samples: u64,
     #[serde(default)]
     has_peak_warning: bool,
+    #[serde(default)]
+    base_integrated_lufs: Option<f32>,
+    #[serde(default)]
+    base_true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    lufs_delta: Option<f32>,
+    #[serde(default)]
+    true_peak_delta_dbtp: Option<f32>,
+    #[serde(default)]
+    low_end_masking_count: u32,
+    #[serde(default)]
+    low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default)]
+    has_low_end_masking_warning: bool,
+    #[serde(default)]
+    clipping_tracks: Vec<TrackId>,
+    #[serde(default)]
+    masking_tracks: Vec<TrackId>,
 }
 
 /// Derived view-model for the Sticky Musical Diff A/B Bar in Zone 4 (`isor-chat-ui` / `isor-workspace`).
@@ -853,6 +872,24 @@ pub struct MusicalDiffBarState {
     pub true_peak_dbtp: Option<f32>,
     pub clipped_samples: u64,
     pub has_peak_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_true_peak_dbtp: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lufs_delta: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_delta_dbtp: Option<f32>,
+    #[serde(default)]
+    pub low_end_masking_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default)]
+    pub has_low_end_masking_warning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipping_tracks: Vec<TrackId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masking_tracks: Vec<TrackId>,
 }
 
 impl MusicalDiffBarState {
@@ -870,41 +907,61 @@ impl MusicalDiffBarState {
                 true_peak_dbtp: None,
                 clipped_samples: 0,
                 has_peak_warning: false,
+                base_integrated_lufs: None,
+                base_true_peak_dbtp: None,
+                lufs_delta: None,
+                true_peak_delta_dbtp: None,
+                low_end_masking_count: 0,
+                low_end_masking_summary: None,
+                has_low_end_masking_warning: false,
+                clipping_tracks: Vec::new(),
+                masking_tracks: Vec::new(),
             };
         }
 
-        let (summary, base_revision, preview_revision, integrated_lufs, true_peak_dbtp, clipped) =
-            match snapshot.pending_diff {
-                Some(ref diff) => (
-                    Arc::clone(&diff.summary),
-                    Some(diff.base_revision),
-                    Some(diff.preview_revision),
-                    diff.integrated_lufs,
-                    diff.true_peak_dbtp,
-                    diff.clipped_samples,
-                ),
-                None => (
-                    Arc::from("Pending preview"),
-                    None,
-                    Some(snapshot.revision_id),
-                    None,
-                    None,
-                    0,
-                ),
-            };
-        let has_peak_warning = clipped > 0 || true_peak_dbtp.is_some_and(|tp| tp > 0.0);
-
-        Self {
-            visible: true,
-            active_ab_slot: snapshot.active_ab_slot,
-            undo_redo_locked: true,
-            summary,
-            base_revision,
-            preview_revision,
-            integrated_lufs,
-            true_peak_dbtp,
-            clipped_samples: clipped,
-            has_peak_warning,
+        match snapshot.pending_diff {
+            Some(ref diff) => Self {
+                visible: true,
+                active_ab_slot: snapshot.active_ab_slot,
+                undo_redo_locked: true,
+                summary: Arc::clone(&diff.summary),
+                base_revision: Some(diff.base_revision),
+                preview_revision: Some(diff.preview_revision),
+                integrated_lufs: diff.integrated_lufs,
+                true_peak_dbtp: diff.true_peak_dbtp,
+                clipped_samples: diff.clipped_samples,
+                has_peak_warning: diff.has_peak_warning(),
+                base_integrated_lufs: diff.base_integrated_lufs,
+                base_true_peak_dbtp: diff.base_true_peak_dbtp,
+                lufs_delta: diff.lufs_delta(),
+                true_peak_delta_dbtp: diff.true_peak_delta_dbtp(),
+                low_end_masking_count: diff.low_end_masking_count,
+                low_end_masking_summary: diff.low_end_masking_summary.clone(),
+                has_low_end_masking_warning: diff.has_low_end_masking(),
+                clipping_tracks: diff.clipping_tracks.clone(),
+                masking_tracks: diff.masking_tracks.clone(),
+            },
+            None => Self {
+                visible: true,
+                active_ab_slot: snapshot.active_ab_slot,
+                undo_redo_locked: true,
+                summary: Arc::from("Pending preview"),
+                base_revision: None,
+                preview_revision: Some(snapshot.revision_id),
+                integrated_lufs: None,
+                true_peak_dbtp: None,
+                clipped_samples: 0,
+                has_peak_warning: false,
+                base_integrated_lufs: None,
+                base_true_peak_dbtp: None,
+                lufs_delta: None,
+                true_peak_delta_dbtp: None,
+                low_end_masking_count: 0,
+                low_end_masking_summary: None,
+                has_low_end_masking_warning: false,
+                clipping_tracks: Vec::new(),
+                masking_tracks: Vec::new(),
+            },
         }
     }
 }
@@ -938,8 +995,60 @@ impl TryFrom<RawMusicalDiffBarState> for MusicalDiffBarState {
             }
             None => None,
         };
-        let computed_warning = raw.clipped_samples > 0 || true_peak_dbtp.is_some_and(|tp| tp > 0.0);
-        let _ = raw.has_peak_warning;
+        let base_integrated_lufs = match raw.base_integrated_lufs {
+            Some(lufs) => {
+                validate_f32_range("musical_diff_bar.base_integrated_lufs", lufs, -200.0, 48.0)?;
+                Some(round_db_f32(lufs))
+            }
+            None => None,
+        };
+        let base_true_peak_dbtp = match raw.base_true_peak_dbtp {
+            Some(tp) => {
+                validate_f32_range("musical_diff_bar.base_true_peak_dbtp", tp, -200.0, 48.0)?;
+                Some(round_db_f32(tp))
+            }
+            None => None,
+        };
+        let lufs_delta = match (integrated_lufs, base_integrated_lufs) {
+            (Some(preview), Some(base)) => Some(round_db_f32(preview - base)),
+            _ => None,
+        };
+        let true_peak_delta_dbtp = match (true_peak_dbtp, base_true_peak_dbtp) {
+            (Some(preview), Some(base)) => Some(round_db_f32(preview - base)),
+            _ => None,
+        };
+        let mut seen_clip = BTreeSet::new();
+        let clipping_tracks: Vec<TrackId> = raw
+            .clipping_tracks
+            .into_iter()
+            .filter(|id| seen_clip.insert(id.clone()))
+            .collect();
+        let mut seen_mask = BTreeSet::new();
+        let masking_tracks: Vec<TrackId> = raw
+            .masking_tracks
+            .into_iter()
+            .filter(|id| seen_mask.insert(id.clone()))
+            .collect();
+        let low_end_masking_summary = raw.low_end_masking_summary.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == s.len() {
+                Some(s)
+            } else {
+                Some(Arc::from(trimmed))
+            }
+        });
+        let computed_warning = raw.clipped_samples > 0
+            || true_peak_dbtp.is_some_and(|tp| tp > TRUE_PEAK_WARNING_THRESHOLD_DBTP)
+            || !clipping_tracks.is_empty();
+        let computed_masking = raw.low_end_masking_count > 0 || !masking_tracks.is_empty();
+        let _ = (
+            raw.has_peak_warning,
+            raw.has_low_end_masking_warning,
+            raw.lufs_delta,
+            raw.true_peak_delta_dbtp,
+        );
         Ok(Self {
             visible: raw.visible,
             active_ab_slot: raw.active_ab_slot,
@@ -951,6 +1060,15 @@ impl TryFrom<RawMusicalDiffBarState> for MusicalDiffBarState {
             true_peak_dbtp,
             clipped_samples: raw.clipped_samples,
             has_peak_warning: computed_warning,
+            base_integrated_lufs,
+            base_true_peak_dbtp,
+            lufs_delta,
+            true_peak_delta_dbtp,
+            low_end_masking_count: raw.low_end_masking_count,
+            low_end_masking_summary,
+            has_low_end_masking_warning: computed_masking,
+            clipping_tracks,
+            masking_tracks,
         })
     }
 }
@@ -3445,31 +3563,148 @@ impl TryFrom<RawAnalysisBounceMetricsArgs> for AnalysisBounceMetricsArgs {
     }
 }
 
+/// Severity level for structured per-track acoustic diagnostics.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcousticWarningSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Category for structured per-track acoustic diagnostics.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcousticWarningKind {
+    Clipping,
+    TruePeakOver,
+    LowEndMasking,
+    HotTrack,
+    SilentTrack,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct RawTrackAcousticWarning {
+    track_id: TrackId,
+    kind: AcousticWarningKind,
+    severity: AcousticWarningSeverity,
+    detail: String,
+}
+
+/// Validated per-track acoustic warning derived from [`AcousticMetricsReport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawTrackAcousticWarning")]
+pub struct TrackAcousticWarning {
+    pub track_id: TrackId,
+    pub kind: AcousticWarningKind,
+    pub severity: AcousticWarningSeverity,
+    pub detail: String,
+}
+
+impl TrackAcousticWarning {
+    pub fn new(
+        track_id: TrackId,
+        kind: AcousticWarningKind,
+        severity: AcousticWarningSeverity,
+        detail: impl Into<String>,
+    ) -> Result<Self, FormatError> {
+        let detail = normalize_non_empty_string(detail.into(), "analysis.warning.detail")?;
+        Ok(Self {
+            track_id,
+            kind,
+            severity,
+            detail,
+        })
+    }
+}
+
+impl TryFrom<RawTrackAcousticWarning> for TrackAcousticWarning {
+    type Error = FormatError;
+
+    fn try_from(raw: RawTrackAcousticWarning) -> Result<Self, Self::Error> {
+        Self::new(raw.track_id, raw.kind, raw.severity, raw.detail)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 struct RawTrackPeakMetric {
     track_id: TrackId,
     peak_dbfs: f32,
     rms_dbfs: f32,
+    #[serde(default)]
+    true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    clipped_samples: u64,
 }
 
-/// Per-track peak and RMS loudness measurement inside [`AcousticMetricsReport`].
+/// Per-track peak, RMS, true-peak, and clipping loudness measurement inside [`AcousticMetricsReport`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawTrackPeakMetric")]
 pub struct TrackPeakMetric {
     pub track_id: TrackId,
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    pub clipped_samples: u64,
 }
 
 impl TrackPeakMetric {
     pub fn new(track_id: TrackId, peak_dbfs: f32, rms_dbfs: f32) -> Result<Self, FormatError> {
+        Self::new_detailed(track_id, peak_dbfs, rms_dbfs, None, 0)
+    }
+
+    pub fn new_detailed(
+        track_id: TrackId,
+        peak_dbfs: f32,
+        rms_dbfs: f32,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<Self, FormatError> {
         validate_f32_range("analysis.track_peak_dbfs", peak_dbfs, -200.0, 48.0)?;
         validate_f32_range("analysis.track_rms_dbfs", rms_dbfs, -200.0, 48.0)?;
+        let normalized_tp = match true_peak_dbtp {
+            Some(tp) => {
+                validate_f32_range("analysis.track_true_peak_dbtp", tp, -200.0, 48.0)?;
+                Some(round_db_f32(tp))
+            }
+            None => None,
+        };
         Ok(Self {
             track_id,
             peak_dbfs: round_db_f32(peak_dbfs),
             rms_dbfs: round_db_f32(rms_dbfs),
+            true_peak_dbtp: normalized_tp,
+            clipped_samples,
         })
+    }
+
+    pub fn with_true_peak(
+        mut self,
+        true_peak_dbtp: Option<f32>,
+        clipped_samples: u64,
+    ) -> Result<Self, FormatError> {
+        self.true_peak_dbtp = match true_peak_dbtp {
+            Some(tp) => {
+                validate_f32_range("analysis.track_true_peak_dbtp", tp, -200.0, 48.0)?;
+                Some(round_db_f32(tp))
+            }
+            None => None,
+        };
+        self.clipped_samples = clipped_samples;
+        Ok(self)
+    }
+
+    /// Returns `true` when this track has clipped samples or exceeds `-0.3 dBTP`.
+    #[must_use]
+    pub fn is_clipping(&self) -> bool {
+        self.clipped_samples > 0
+            || self
+                .true_peak_dbtp
+                .map_or(self.peak_dbfs > TRUE_PEAK_WARNING_THRESHOLD_DBTP, |tp| {
+                    tp > TRUE_PEAK_WARNING_THRESHOLD_DBTP
+                })
     }
 }
 
@@ -3477,7 +3712,13 @@ impl TryFrom<RawTrackPeakMetric> for TrackPeakMetric {
     type Error = FormatError;
 
     fn try_from(raw: RawTrackPeakMetric) -> Result<Self, Self::Error> {
-        Self::new(raw.track_id, raw.peak_dbfs, raw.rms_dbfs)
+        Self::new_detailed(
+            raw.track_id,
+            raw.peak_dbfs,
+            raw.rms_dbfs,
+            raw.true_peak_dbtp,
+            raw.clipped_samples,
+        )
     }
 }
 
@@ -3491,10 +3732,14 @@ struct RawLowEndMaskingAlert {
     #[schemars(range(min = 2))]
     bar_end: u32,
     suggestion: String,
+    #[serde(default)]
+    peak_clash_hz: Option<f32>,
+    #[serde(default)]
+    overlap_db: Option<f32>,
 }
 
 /// Low-frequency collision alert between two tracks inside [`AcousticMetricsReport`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawLowEndMaskingAlert")]
 pub struct LowEndMaskingAlert {
     pub track_a: TrackId,
@@ -3503,6 +3748,10 @@ pub struct LowEndMaskingAlert {
     pub bar_start: u32,
     pub bar_end: u32,
     pub suggestion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_clash_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_db: Option<f32>,
 }
 
 impl LowEndMaskingAlert {
@@ -3545,7 +3794,36 @@ impl LowEndMaskingAlert {
             bar_start,
             bar_end,
             suggestion,
+            peak_clash_hz: None,
+            overlap_db: None,
         })
+    }
+
+    pub fn with_spectral_details(
+        mut self,
+        peak_clash_hz: Option<f32>,
+        overlap_db: Option<f32>,
+    ) -> Result<Self, FormatError> {
+        self.peak_clash_hz = match peak_clash_hz {
+            Some(hz) => {
+                validate_f32_range(
+                    "analysis.masking.peak_clash_hz",
+                    hz,
+                    LOW_END_MASKING_MIN_HZ as f32,
+                    LOW_END_MASKING_MAX_HZ as f32,
+                )?;
+                Some(round_db_f32(hz))
+            }
+            None => None,
+        };
+        self.overlap_db = match overlap_db {
+            Some(db) => {
+                validate_f32_range("analysis.masking.overlap_db", db, -200.0, 48.0)?;
+                Some(round_db_f32(db))
+            }
+            None => None,
+        };
+        Ok(self)
     }
 }
 
@@ -3560,7 +3838,8 @@ impl TryFrom<RawLowEndMaskingAlert> for LowEndMaskingAlert {
             raw.bar_start,
             raw.bar_end,
             raw.suggestion,
-        )
+        )?
+        .with_spectral_details(raw.peak_clash_hz, raw.overlap_db)
     }
 }
 
@@ -3595,6 +3874,9 @@ pub struct AcousticMetricsReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub low_end_masking_pairs: Vec<LowEndMaskingAlert>,
 }
+
+/// Canonical unified alias for [`AcousticMetricsReport`] across acoustic analysis and MCP layers.
+pub type AcousticReport = AcousticMetricsReport;
 
 impl AcousticMetricsReport {
     #[allow(clippy::too_many_arguments)]
@@ -3634,6 +3916,139 @@ impl AcousticMetricsReport {
             track_peaks_db,
             low_end_masking_pairs,
         })
+    }
+
+    /// Returns `true` when master samples clipped or true peak exceeds `-0.3 dBTP`.
+    #[must_use]
+    pub fn has_peak_warning(&self) -> bool {
+        self.clipped_samples > 0 || self.true_peak_dbtp > TRUE_PEAK_WARNING_THRESHOLD_DBTP
+    }
+
+    /// Returns `true` when any low-end masking pairs (`40..=160 Hz`) were detected.
+    #[must_use]
+    pub fn has_low_end_masking(&self) -> bool {
+        !self.low_end_masking_pairs.is_empty()
+    }
+
+    /// Returns deduplicated `TrackId`s for every track exceeding clipping/true-peak thresholds.
+    #[must_use]
+    pub fn clipping_track_ids(&self) -> Vec<TrackId> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for metric in &self.track_peaks_db {
+            if metric.is_clipping() && seen.insert(metric.track_id.clone()) {
+                out.push(metric.track_id.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns deduplicated `TrackId`s participating in any low-end masking alert (`40..=160 Hz`).
+    #[must_use]
+    pub fn masking_track_ids(&self) -> Vec<TrackId> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for alert in &self.low_end_masking_pairs {
+            if seen.insert(alert.track_a.clone()) {
+                out.push(alert.track_a.clone());
+            }
+            if seen.insert(alert.track_b.clone()) {
+                out.push(alert.track_b.clone());
+            }
+        }
+        out
+    }
+
+    /// Derives deterministic per-track acoustic warnings for Mixer Console badges and diagnostics.
+    #[must_use]
+    pub fn track_warnings(&self) -> Vec<TrackAcousticWarning> {
+        let mut warnings = Vec::new();
+        for metric in &self.track_peaks_db {
+            if metric.clipped_samples > 0 {
+                let tp = metric.true_peak_dbtp.unwrap_or(metric.peak_dbfs);
+                if let Ok(warn) = TrackAcousticWarning::new(
+                    metric.track_id.clone(),
+                    AcousticWarningKind::Clipping,
+                    AcousticWarningSeverity::Critical,
+                    format!("{tp:+.1} dBTP · {} clipped", metric.clipped_samples),
+                ) {
+                    warnings.push(warn);
+                }
+            } else if metric.is_clipping() {
+                let tp = metric.true_peak_dbtp.unwrap_or(metric.peak_dbfs);
+                if let Ok(warn) = TrackAcousticWarning::new(
+                    metric.track_id.clone(),
+                    AcousticWarningKind::TruePeakOver,
+                    AcousticWarningSeverity::Critical,
+                    format!("{tp:+.1} dBTP (> {TRUE_PEAK_WARNING_THRESHOLD_DBTP:.1} dBTP)"),
+                ) {
+                    warnings.push(warn);
+                }
+            }
+        }
+        for alert in &self.low_end_masking_pairs {
+            let hz_label = alert.peak_clash_hz.map_or_else(
+                || format!("{}-{}Hz", alert.band_hz.0, alert.band_hz.1),
+                |hz| format!("{hz:.0}Hz"),
+            );
+            for (this_trk, other_trk) in [
+                (&alert.track_a, &alert.track_b),
+                (&alert.track_b, &alert.track_a),
+            ] {
+                if let Ok(warn) = TrackAcousticWarning::new(
+                    this_trk.clone(),
+                    AcousticWarningKind::LowEndMasking,
+                    AcousticWarningSeverity::Warning,
+                    format!("Low-end clash with {other_trk} @ {hz_label}"),
+                ) {
+                    warnings.push(warn);
+                }
+            }
+        }
+        warnings
+    }
+}
+
+impl PreviewAcousticUpdate {
+    /// Derives a validated [`PreviewAcousticUpdate`] from a Preview B [`AcousticMetricsReport`]
+    /// and an optional Original A baseline [`AcousticMetricsReport`] over the same bar window.
+    pub fn from_reports(
+        preview: &AcousticMetricsReport,
+        base: Option<&AcousticMetricsReport>,
+    ) -> Result<Self, FormatError> {
+        let low_end_masking_count =
+            u32::try_from(preview.low_end_masking_pairs.len()).unwrap_or(u32::MAX);
+        let low_end_masking_summary = preview.low_end_masking_pairs.first().map(|first| {
+            let freq_tag = first.peak_clash_hz.map_or_else(
+                || format!("{}-{}Hz", first.band_hz.0, first.band_hz.1),
+                |hz| format!("{hz:.0}Hz"),
+            );
+            if preview.low_end_masking_pairs.len() == 1 {
+                Arc::from(format!(
+                    "{} <-> {} @ {freq_tag}",
+                    first.track_a, first.track_b
+                ))
+            } else {
+                Arc::from(format!(
+                    "{} pairs ({} <-> {} @ {freq_tag}, ...)",
+                    preview.low_end_masking_pairs.len(),
+                    first.track_a,
+                    first.track_b
+                ))
+            }
+        });
+        Self {
+            integrated_lufs: Some(preview.integrated_lufs),
+            true_peak_dbtp: Some(preview.true_peak_dbtp),
+            clipped_samples: preview.clipped_samples,
+            base_integrated_lufs: base.map(|b| b.integrated_lufs),
+            base_true_peak_dbtp: base.map(|b| b.true_peak_dbtp),
+            low_end_masking_count,
+            low_end_masking_summary,
+            clipping_tracks: preview.clipping_track_ids(),
+            masking_tracks: preview.masking_track_ids(),
+        }
+        .normalized()
     }
 }
 

@@ -2440,6 +2440,12 @@ impl PreviewBranch {
             integrated_lufs: self.integrated_lufs,
             true_peak_dbtp: self.true_peak_dbtp,
             clipped_samples: self.clipped_samples,
+            base_integrated_lufs: None,
+            base_true_peak_dbtp: None,
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
         }
     }
 

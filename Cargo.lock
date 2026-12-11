@@ -3497,7 +3497,6 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 name = "isor-analysis"
 version = "0.1.0"
 dependencies = [
- "fundsp",
  "isor-core",
  "isor-protocol",
  "serde",
@@ -3509,6 +3508,8 @@ name = "isor-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "isor-analysis",
+ "isor-chat-ui",
  "isor-core",
  "isor-engine",
  "isor-harness",

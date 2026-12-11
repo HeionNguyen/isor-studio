@@ -24,17 +24,19 @@ pub use crew::*;
 pub use format::{
     ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipTomlDto,
     CACHE_DIR, CURRENT_SCHEMA_VERSION, ChordTrackTomlDto, FormatError, FxDeviceTomlDto,
-    ISOR_SCHEMA_VERSION, InstrumentTomlDto, KeySignatureTomlDto, MAX_CEILING_DBTP, MAX_GAIN_DB,
-    MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB,
-    MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto,
-    MacroTargetTomlDto, MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto,
-    SCORES_DIR, SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto,
+    ISOR_SCHEMA_VERSION, InstrumentTomlDto, KeySignatureTomlDto, LOW_END_MASKING_MAX_HZ,
+    LOW_END_MASKING_MIN_HZ, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS,
+    MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS,
+    MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto, MacroTargetTomlDto, MasterBusTomlDto,
+    MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto, SCORES_DIR, SESSION_TOML_FILE,
+    SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto, TRUE_PEAK_WARNING_THRESHOLD_DBTP,
     TrackTomlDto, round_bpm, round_db_f32, round_norm_f32, round_norm_f64,
     validate_relative_isor_path,
 };
 pub use isor_core::*;
 pub use mcp::{
-    AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget, AnalysisBounceMetricsArgs,
+    AcousticMetricsReport, AcousticReport, AcousticWarningKind, AcousticWarningSeverity,
+    ActionPill, ActionPillId, ActionPillTarget, AnalysisBounceMetricsArgs,
     CatalogSearchPluginsArgs, CatalogSearchPluginsResult, CatalogSearchSamplesArgs,
     CatalogSearchSamplesResult, ChordSetProgressionArgs, DEFAULT_SAMPLE_SEARCH_LIMIT,
     DEFAULT_SIDECHAIN_RELEASE_MS, InspectRangeArgs, InspectRangeResult, ListStarterPresetsArgs,
@@ -49,8 +51,8 @@ pub use mcp::{
     ScoreDeleteClipArgs, ScoreToolDiagnostic, ScoreTransformClipArgs, ScoreWriteClipArgs,
     ScoreWriteClipResult, SectionUpsertMapArgs, SectionUpsertSpec, SessionSetGlobalsArgs,
     SidechainLinkSpec, SieveAcousticAlert, StarterPresetCategory, StarterPresetDescriptor,
-    TrackManageRosterArgs, TrackPeakMetric, TrackRangeInspection, TrackRosterOp,
-    draft2020_12_object_schema, estimate_sieve_tokens, parse_chord_progression_dsl,
+    TrackAcousticWarning, TrackManageRosterArgs, TrackPeakMetric, TrackRangeInspection,
+    TrackRosterOp, draft2020_12_object_schema, estimate_sieve_tokens, parse_chord_progression_dsl,
     parse_time_signature_str,
 };
 pub use media::{
@@ -80,9 +82,9 @@ pub use score::{
 pub use serde_json;
 pub use snapshot::{
     AbSlot, AutomationCurveShape, AutomationLaneSnapshot, AutomationPointSpec, ChordEvent,
-    IntoOptionalText, LoopRange, MasterBusSnapshot, MusicalDiffSummary, SendRoute,
-    SessionViewSnapshot, SidechainRoute, SongSection, TrackKind, TrackSnapshot, TransportMeta,
-    topological_sidechain_order, valid_sidechain_sources,
+    IntoOptionalText, LoopRange, MasterBusSnapshot, MusicalDiffSummary, PreviewAcousticUpdate,
+    SendRoute, SessionViewSnapshot, SidechainRoute, SongSection, TrackKind, TrackSnapshot,
+    TransportMeta, topological_sidechain_order, valid_sidechain_sources,
 };
 pub use telemetry::{
     AtomicTelemetryBank, EngineBridge, EngineTelemetrySnapshot, MAX_TELEMETRY_TRACKS,
