@@ -15,11 +15,11 @@ use isor_protocol::{
     MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RACK_PARAM_VALUE,
     MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusSnapshot, MasterBusTomlDto,
     MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary,
-    ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec, RackInstrumentKind, RackInstrumentSpec,
-    SCORES_DIR, ScoreClipMode, ScoreDiagnostic, SectionTomlDto, SectionUpsertSpec, SendRoute,
-    SessionTomlDto, SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection,
-    TrackKind, TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32, round_norm_f64,
-    topological_sidechain_order,
+    PreviewAcousticUpdate, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec,
+    RackInstrumentKind, RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic,
+    SectionTomlDto, SectionUpsertSpec, SendRoute, SessionTomlDto, SessionViewSnapshot,
+    SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind, TrackSnapshot, TrackTomlDto,
+    TransportMeta, round_bpm, round_db_f32, round_norm_f64, topological_sidechain_order,
 };
 use isor_score::{
     AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
@@ -2363,9 +2363,7 @@ pub struct PreviewBranch {
     preview_revision: RevisionId,
     summary: Arc<str>,
     state: SessionState,
-    integrated_lufs: Option<f32>,
-    true_peak_dbtp: Option<f32>,
-    clipped_samples: u64,
+    acoustic: PreviewAcousticUpdate,
 }
 
 impl PreviewBranch {
@@ -2390,9 +2388,7 @@ impl PreviewBranch {
             preview_revision,
             summary: normalized_summary,
             state,
-            integrated_lufs: None,
-            true_peak_dbtp: None,
-            clipped_samples: 0,
+            acoustic: PreviewAcousticUpdate::default(),
         }
     }
 
@@ -2418,17 +2414,52 @@ impl PreviewBranch {
 
     #[must_use]
     pub const fn integrated_lufs(&self) -> Option<f32> {
-        self.integrated_lufs
+        self.acoustic.integrated_lufs
     }
 
     #[must_use]
     pub const fn true_peak_dbtp(&self) -> Option<f32> {
-        self.true_peak_dbtp
+        self.acoustic.true_peak_dbtp
     }
 
     #[must_use]
     pub const fn clipped_samples(&self) -> u64 {
-        self.clipped_samples
+        self.acoustic.clipped_samples
+    }
+
+    #[must_use]
+    pub const fn base_integrated_lufs(&self) -> Option<f32> {
+        self.acoustic.base_integrated_lufs
+    }
+
+    #[must_use]
+    pub const fn base_true_peak_dbtp(&self) -> Option<f32> {
+        self.acoustic.base_true_peak_dbtp
+    }
+
+    #[must_use]
+    pub const fn low_end_masking_count(&self) -> u32 {
+        self.acoustic.low_end_masking_count
+    }
+
+    #[must_use]
+    pub fn low_end_masking_summary(&self) -> Option<&Arc<str>> {
+        self.acoustic.low_end_masking_summary.as_ref()
+    }
+
+    #[must_use]
+    pub fn clipping_tracks(&self) -> &[TrackId] {
+        &self.acoustic.clipping_tracks
+    }
+
+    #[must_use]
+    pub fn masking_tracks(&self) -> &[TrackId] {
+        &self.acoustic.masking_tracks
+    }
+
+    #[must_use]
+    pub const fn acoustic_update(&self) -> &PreviewAcousticUpdate {
+        &self.acoustic
     }
 
     #[must_use]
@@ -2437,15 +2468,15 @@ impl PreviewBranch {
             base_revision: self.base_revision,
             preview_revision: self.preview_revision,
             summary: Arc::clone(&self.summary),
-            integrated_lufs: self.integrated_lufs,
-            true_peak_dbtp: self.true_peak_dbtp,
-            clipped_samples: self.clipped_samples,
-            base_integrated_lufs: None,
-            base_true_peak_dbtp: None,
-            low_end_masking_count: 0,
-            low_end_masking_summary: None,
-            clipping_tracks: Vec::new(),
-            masking_tracks: Vec::new(),
+            integrated_lufs: self.acoustic.integrated_lufs,
+            true_peak_dbtp: self.acoustic.true_peak_dbtp,
+            clipped_samples: self.acoustic.clipped_samples,
+            base_integrated_lufs: self.acoustic.base_integrated_lufs,
+            base_true_peak_dbtp: self.acoustic.base_true_peak_dbtp,
+            low_end_masking_count: self.acoustic.low_end_masking_count,
+            low_end_masking_summary: self.acoustic.low_end_masking_summary.clone(),
+            clipping_tracks: self.acoustic.clipping_tracks.clone(),
+            masking_tracks: self.acoustic.masking_tracks.clone(),
         }
     }
 
@@ -2455,9 +2486,16 @@ impl PreviewBranch {
         true_peak_dbtp: Option<f32>,
         clipped_samples: u64,
     ) {
-        self.integrated_lufs = integrated_lufs;
-        self.true_peak_dbtp = true_peak_dbtp;
-        self.clipped_samples = clipped_samples;
+        self.acoustic = PreviewAcousticUpdate {
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+            ..PreviewAcousticUpdate::default()
+        };
+    }
+
+    pub fn set_acoustic_update(&mut self, update: PreviewAcousticUpdate) {
+        self.acoustic = update;
     }
 }
 
@@ -2776,38 +2814,20 @@ impl SessionStore {
         Ok((self.snapshot(), next_rev, output))
     }
 
-    /// Updates acoustic loudness and true-peak measurements on the active [`PreviewBranch`].
+    /// Updates acoustic loudness and true-peak measurements on the active [`PreviewBranch`],
+    /// clearing A/B baseline and low-end masking metadata for legacy preview-only callers.
     pub fn set_preview_acoustic_metrics(
         &mut self,
         integrated_lufs: Option<f32>,
         true_peak_dbtp: Option<f32>,
         clipped_samples: u64,
     ) -> Result<SessionViewSnapshot, ProtocolError> {
-        let normalized_lufs = match integrated_lufs {
-            Some(lufs) => {
-                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
-                Some(round_db_f32(lufs))
-            }
-            None => None,
-        };
-        let normalized_tp = match true_peak_dbtp {
-            Some(tp) => {
-                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
-                Some(round_db_f32(tp))
-            }
-            None => None,
-        };
-        let next_rev = self.revision_id.next();
-        let Some(ref mut preview) = self.preview else {
-            return Err(ProtocolError::InvalidCommand(
-                "cannot update preview acoustic metrics when no preview branch is active"
-                    .to_owned(),
-            ));
-        };
-        preview.set_acoustic_metrics(normalized_lufs, normalized_tp, clipped_samples);
-        preview.preview_revision = next_rev;
-        self.revision_id = next_rev;
-        Ok(self.snapshot())
+        self.set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+            ..PreviewAcousticUpdate::default()
+        })
     }
 
     /// Updates acoustic measurements if a [`PreviewBranch`] is active, returning `Ok(None)` when
@@ -2818,17 +2838,45 @@ impl SessionStore {
         true_peak_dbtp: Option<f32>,
         clipped_samples: u64,
     ) -> Result<Option<SessionViewSnapshot>, ProtocolError> {
+        self.update_preview_acoustic_update_if_active(PreviewAcousticUpdate {
+            integrated_lufs,
+            true_peak_dbtp,
+            clipped_samples,
+            ..PreviewAcousticUpdate::default()
+        })
+    }
+
+    /// Applies a validated [`PreviewAcousticUpdate`] to the active [`PreviewBranch`] and
+    /// advances `revision_id`.
+    pub fn set_preview_acoustic_update(
+        &mut self,
+        update: PreviewAcousticUpdate,
+    ) -> Result<SessionViewSnapshot, ProtocolError> {
+        let normalized = update.normalized()?;
+        let next_rev = self.revision_id.next();
+        let Some(ref mut preview) = self.preview else {
+            return Err(ProtocolError::InvalidCommand(
+                "cannot update preview acoustic metrics when no preview branch is active"
+                    .to_owned(),
+            ));
+        };
+        preview.set_acoustic_update(normalized);
+        preview.preview_revision = next_rev;
+        self.revision_id = next_rev;
+        Ok(self.snapshot())
+    }
+
+    /// Applies a validated [`PreviewAcousticUpdate`] if a [`PreviewBranch`] is active,
+    /// returning `Ok(None)` when no preview branch is pending.
+    pub fn update_preview_acoustic_update_if_active(
+        &mut self,
+        update: PreviewAcousticUpdate,
+    ) -> Result<Option<SessionViewSnapshot>, ProtocolError> {
+        let normalized = update.normalized()?;
         if !self.has_pending_preview() {
-            if let Some(lufs) = integrated_lufs {
-                validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
-            }
-            if let Some(tp) = true_peak_dbtp {
-                validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
-            }
             return Ok(None);
         }
-        self.set_preview_acoustic_metrics(integrated_lufs, true_peak_dbtp, clipped_samples)
-            .map(Some)
+        self.set_preview_acoustic_update(normalized).map(Some)
     }
 
     /// Records completion of an atomic `<name>.isor/` save and advances `revision_id`.
