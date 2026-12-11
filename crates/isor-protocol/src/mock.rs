@@ -13,6 +13,7 @@ use crate::commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
 };
+use crate::crew::{AcpHarnessKind, CrewTurnEvent, QuickChoiceReply};
 use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MIN_CEILING_DBTP,
     MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
@@ -222,6 +223,10 @@ struct MockInner {
     chat_requests: Vec<(TurnId, CrewChatRequest)>,
     action_pills: Vec<ActionPill>,
     quick_choices: Vec<QuickChoicePrompt>,
+    selected_harness: AcpHarnessKind,
+    quick_choice_replies: Vec<QuickChoiceReply>,
+    cancelled_turns: Vec<Option<TurnId>>,
+    crew_turn_events: Vec<CrewTurnEvent>,
     manual_job_stepping: bool,
     import_jobs: Vec<ImportJob>,
     export_jobs: Vec<ExportJob>,
@@ -860,6 +865,10 @@ impl MockStudioBackend {
                 chat_requests: Vec::new(),
                 action_pills: Vec::new(),
                 quick_choices: Vec::new(),
+                selected_harness: AcpHarnessKind::default(),
+                quick_choice_replies: Vec::new(),
+                cancelled_turns: Vec::new(),
+                crew_turn_events: Vec::new(),
                 manual_job_stepping: false,
                 import_jobs: Vec::new(),
                 export_jobs: Vec::new(),
@@ -1033,6 +1042,38 @@ impl MockStudioBackend {
     #[must_use]
     pub fn recorded_quick_choices(&self) -> Vec<QuickChoicePrompt> {
         lock_unpoisoned(&self.inner).quick_choices.clone()
+    }
+
+    #[must_use]
+    pub fn selected_harness(&self) -> AcpHarnessKind {
+        lock_unpoisoned(&self.inner).selected_harness
+    }
+
+    #[must_use]
+    pub fn recorded_quick_choice_replies(&self) -> Vec<QuickChoiceReply> {
+        lock_unpoisoned(&self.inner).quick_choice_replies.clone()
+    }
+
+    #[must_use]
+    pub fn cancelled_turn_ids(&self) -> Vec<Option<TurnId>> {
+        lock_unpoisoned(&self.inner).cancelled_turns.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_crew_turn_events(&self) -> Vec<CrewTurnEvent> {
+        lock_unpoisoned(&self.inner).crew_turn_events.clone()
+    }
+
+    pub fn emit_crew_turn_event(&self, event: CrewTurnEvent) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.crew_turn_events.push(event.clone());
+        Self::broadcast(&mut guard, BackendEvent::CrewTurn(event));
+    }
+
+    pub fn emit_harness_selected(&self, harness: AcpHarnessKind) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.selected_harness = harness;
+        Self::broadcast(&mut guard, BackendEvent::HarnessSelected(harness));
     }
 
     pub fn push_snapshot(&self, next: SessionViewSnapshot) {
@@ -2582,6 +2623,25 @@ impl StudioBackendHandle for MockStudioBackend {
                     ));
                 }
             }
+            ProjectCommand::SetAcpHarness(kind) => {
+                let next_kind = *kind;
+                guard.selected_harness = next_kind;
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::HarnessSelected(next_kind));
+                return Ok(());
+            }
+            ProjectCommand::SelectQuickChoice(reply) => {
+                reply.validate()?;
+                guard.quick_choice_replies.push(reply.clone());
+                guard.commands.push(cmd);
+                return Ok(());
+            }
+            ProjectCommand::CancelCrewTurn { turn_id } => {
+                let target_turn = *turn_id;
+                guard.cancelled_turns.push(target_turn);
+                guard.commands.push(cmd);
+                return Ok(());
+            }
         }
 
         guard.revision_id = guard.revision_id.next();
@@ -2592,11 +2652,7 @@ impl StudioBackendHandle for MockStudioBackend {
     }
 
     fn submit_chat_turn(&self, req: CrewChatRequest) -> Result<TurnId, ProtocolError> {
-        if req.prompt.trim().is_empty() {
-            return Err(ProtocolError::InvalidCommand(
-                "chat prompt must not be empty".to_owned(),
-            ));
-        }
+        req.validate()?;
         let turn_id = TurnId(self.next_turn_id.fetch_add(1, Ordering::Relaxed));
         let role = req.explicit_target.unwrap_or(CrewRole::Producer);
         let mut guard = lock_unpoisoned(&self.inner);

@@ -58,7 +58,11 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 toml = "1.2.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "fs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "io-std", "fs"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
+agent-client-protocol = "5.8.0"
+async-trait = "0.1.92"
+libc = "0.2.191"
 async-channel = "2.5.0"
 assert_no_alloc = "1.1.2"
 rand_chacha = "0.9.0"

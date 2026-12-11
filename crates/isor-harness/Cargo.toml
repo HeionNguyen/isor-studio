@@ -5,8 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "mock-acp-agent"
+path = "src/bin/mock_acp_agent.rs"
+
 [dependencies]
+agent-client-protocol = { workspace = true }
 async-channel = { workspace = true }
+async-trait = { workspace = true }
 isor-analysis = { workspace = true }
 isor-catalog = { workspace = true }
 isor-core = { workspace = true }
@@ -14,10 +20,12 @@ isor-engine = { workspace = true }
 isor-protocol = { workspace = true }
 isor-score = { workspace = true }
 isor-session = { workspace = true }
+libc = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }

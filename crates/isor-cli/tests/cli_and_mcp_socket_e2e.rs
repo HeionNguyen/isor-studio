@@ -459,6 +459,7 @@ async fn help_and_missing_socket_return_expected_exit_codes() {
     let help_str = String::from_utf8(out).expect("utf8 help");
     assert!(help_str.contains("list-tools"));
     assert!(help_str.contains("call"));
+    assert!(help_str.contains("mcp-stdio"));
 
     let missing_cli = Cli {
         socket: None,

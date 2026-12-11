@@ -1,11 +1,11 @@
-//! Thin macOS binary entrypoint wiring `AudioEngine` and `SessionBackend` to `isor-workspace`.
+//! Thin macOS binary entrypoint wiring `AudioEngine` and `StudioCrewBackend` to `isor-workspace`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use isor_core::DEFAULT_SAMPLE_RATE;
 use isor_engine::{AudioEngine, EngineConfig, EngineError};
-use isor_harness::{HarnessError, McpSocketCluster};
+use isor_harness::{HarnessError, StudioCrewBackend};
 use isor_protocol::{
     EngineBridge, FormatError, ProjectCommand, ProtocolError, StudioBackendHandle,
     topological_sidechain_order,
@@ -28,7 +28,7 @@ enum AppBootError {
     Snapshot(#[from] FormatError),
     #[error("tokio runtime startup failed: {0}")]
     Runtime(#[from] std::io::Error),
-    #[error("MCP socket cluster failed: {0}")]
+    #[error("studio crew backend failed: {0}")]
     Harness(#[from] HarnessError),
     #[error("workspace window failed to open: {0}")]
     Window(String),
@@ -101,11 +101,13 @@ fn main() -> Result<(), AppBootError> {
         None => SessionStore::new(build_demo_core_rack_session(sr)?),
     };
 
-    let backend = SessionBackend::from_store_with_engine_bridge(store, Arc::clone(&engine_bridge));
+    let backend = Arc::new(SessionBackend::from_store_with_engine_bridge(
+        store,
+        Arc::clone(&engine_bridge),
+    ));
     if opts.autoplay {
         backend.send_command(ProjectCommand::SetPlaying(true))?;
     }
-    let handle = backend.clone();
     let initial_snapshot = backend.snapshot();
     initial_snapshot.transport.validate()?;
     let _ = topological_sidechain_order(&initial_snapshot.tracks)?;
@@ -114,16 +116,18 @@ fn main() -> Result<(), AppBootError> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let mcp_cluster = tokio_rt.block_on(McpSocketCluster::bind_temp(Arc::new(backend.clone())))?;
+    let crew_backend = tokio_rt.block_on(StudioCrewBackend::boot_default(backend))?;
 
     if opts.verify_boot {
         let slot = initial_snapshot.active_ab_slot;
         let sync_res = engine_bridge.sync_session_graphs(&initial_snapshot, None, slot);
-        tokio_rt.block_on(mcp_cluster.shutdown())?;
+        let shutdown_res = tokio_rt.block_on(crew_backend.shutdown());
         sync_res?;
+        shutdown_res?;
         return Ok(());
     }
 
+    let handle = crew_backend.clone();
     let win_err = Arc::new(OnceLock::new());
     let win_err_slot = Arc::clone(&win_err);
     gpui::Application::new().run(move |cx: &mut gpui::App| {
@@ -135,7 +139,7 @@ fn main() -> Result<(), AppBootError> {
             }
         }
     });
-    tokio_rt.block_on(mcp_cluster.shutdown())?;
+    tokio_rt.block_on(crew_backend.shutdown())?;
     match win_err.get() {
         Some(msg) => Err(AppBootError::Window(msg.clone())),
         None => Ok(()),
