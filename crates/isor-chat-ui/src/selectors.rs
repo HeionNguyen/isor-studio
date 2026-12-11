@@ -1,4 +1,4 @@
-use isor_protocol::{ActionPillId, CrewRole, QuickChoiceOption};
+use isor_protocol::{AcpHarnessKind, ActionPillId, CrewRole, QuickChoiceOption};
 
 /// Root debug selector for Zone 4 Right Studio Crew & Musical Diff Dock.
 pub const ZONE_4_CREW_DOCK_SELECTOR: &str = "zone-4-crew-dock";
@@ -38,6 +38,31 @@ pub const CREW_CHAT_SEND_SELECTOR: &str = "crew-chat-send";
 
 /// Debug selector mounted only when the `@bot` mention autocomplete popup is open.
 pub const CREW_MENTION_AUTOCOMPLETE_SELECTOR: &str = "crew-mention-autocomplete";
+
+/// Debug selector for the Zone 4 ACP CLI Harness dropdown trigger button.
+pub const CREW_HARNESS_SELECTOR: &str = "crew-harness-selector";
+
+/// Debug selector mounted only when the Zone 4 ACP CLI Harness dropdown menu is open.
+pub const CREW_HARNESS_MENU_SELECTOR: &str = "crew-harness-menu";
+
+/// Debug selector for the Zone 4 live streaming Studio Crew turn feed container.
+pub const CREW_STREAM_FEED_SELECTOR: &str = "crew-stream-feed";
+
+/// Debug selector mounted when an active Studio Crew turn can be cancelled non-blockingly.
+pub const CREW_CANCEL_TURN_BTN_SELECTOR: &str = "crew-cancel-turn-btn";
+
+/// Debug selector mounted when a live Studio Crew routing mode badge is displayed.
+pub const CREW_ROUTING_BADGE_SELECTOR: &str = "crew-routing-badge";
+
+/// Deterministic debug selector for each ACP CLI harness option inside [`CREW_HARNESS_MENU_SELECTOR`].
+#[must_use]
+pub const fn crew_harness_option_selector(kind: AcpHarnessKind) -> &'static str {
+    match kind {
+        AcpHarnessKind::AgyAcp => "crew-harness-opt-agy",
+        AcpHarnessKind::Codex => "crew-harness-opt-codex",
+        AcpHarnessKind::ClaudeCode => "crew-harness-opt-claude",
+    }
+}
 
 /// Deterministic debug selector for the 5 role routing pills (`Auto` + 4 crew roles).
 #[must_use]

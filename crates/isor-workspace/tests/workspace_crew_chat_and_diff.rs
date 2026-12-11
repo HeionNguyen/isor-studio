@@ -1,21 +1,25 @@
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use isor_core::{
     BarBeat, ClipId, PitchClass, RevisionId, SamplePos, Scale, ScaleMode, SectionId, TrackId,
 };
 use isor_protocol::{
-    AbSlot, ActionPill, ActionPillId, ActionPillTarget, CompiledMidiClip, CrewRole, LoopRange,
-    McpToolId, MockStudioBackend, ProjectCommand, QuickChoiceOption, QuickChoicePrompt,
-    RealtimeTelemetryReader, SessionViewSnapshot, SongSection, StudioBackendHandle, TrackKind,
-    TrackSnapshot, TurnId,
+    AbSlot, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget, BackendEvent,
+    CompiledMidiClip, CrewChatRequest, CrewRole, CrewRoutingMode, CrewTurnEvent, ExportFormat,
+    LoopRange, McpToolId, MockStudioBackend, ProjectCommand, ProtocolError, QuickChoiceOption,
+    QuickChoicePrompt, RealtimeTelemetryReader, SessionViewSnapshot, SongSection, StereoPeakRms,
+    StudioBackendHandle, TrackKind, TrackSnapshot, TurnId, WavBitDepth, async_channel,
 };
 use isor_workspace::{
     AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_PEAK_WARNING_BADGE_SELECTOR,
     AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR, AB_SLOT_B_BTN_SELECTOR,
-    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR,
-    CREW_MENTION_AUTOCOMPLETE_SELECTOR, ChatEntry, IsorWorkspace, STICKY_AB_BAR_SELECTOR,
-    action_pill_selector, crew_role_chip_selector, mention_autocomplete_item_selector,
+    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CANCEL_TURN_BTN_SELECTOR, CREW_CHAT_INPUT_SELECTOR,
+    CREW_CHAT_SEND_SELECTOR, CREW_HARNESS_MENU_SELECTOR, CREW_HARNESS_SELECTOR,
+    CREW_MENTION_AUTOCOMPLETE_SELECTOR, CREW_ROUTING_BADGE_SELECTOR, CREW_STREAM_FEED_SELECTOR,
+    ChatEntry, IsorWorkspace, STICKY_AB_BAR_SELECTOR, action_pill_selector,
+    crew_harness_option_selector, crew_role_chip_selector, mention_autocomplete_item_selector,
     quick_choice_option_selector,
 };
 
@@ -330,7 +334,7 @@ fn workspace_zone4_mention_autocomplete_quick_choices_and_diff_peak_warnings(
     vcx.run_until_parked();
     assert!(!vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
 
-    // 2. Backend emits `QuickChoicesReported` -> clicking a Quick-Choice chip submits a reply turn!
+    // 2. Backend emits `QuickChoicesReported` -> clicking a Quick-Choice chip dispatches non-blocking `SelectQuickChoice`!
     let opt_clean = QuickChoiceOption::new(
         "clean_sub",
         "Clean Sine Sub",
@@ -363,15 +367,17 @@ fn workspace_zone4_mention_autocomplete_quick_choices_and_diff_peak_warnings(
     vcx.simulate_click(chip_bounds.center(), Modifiers::none());
     vcx.run_until_parked();
 
-    assert_eq!(backend.recorded_chat_turns().len(), 2);
     assert_eq!(
-        backend.recorded_chat_turns()[1].1.explicit_target,
-        Some(CrewRole::Sound)
+        backend.recorded_chat_turns().len(),
+        1,
+        "Quick-Choice selection dispatches ProjectCommand::SelectQuickChoice without fabricating an extra chat turn"
     );
-    assert_eq!(
-        backend.recorded_chat_turns()[1].1.prompt,
-        "Saturated Tape 808"
-    );
+    let qc_replies = backend.recorded_quick_choice_replies();
+    assert_eq!(qc_replies.len(), 1);
+    assert_eq!(qc_replies[0].turn_id, Some(TurnId::new(1)));
+    assert_eq!(qc_replies[0].role, CrewRole::Sound);
+    assert_eq!(qc_replies[0].option_id.as_ref(), "tape_808");
+    assert_eq!(qc_replies[0].option_label.as_ref(), "Saturated Tape 808");
     assert!(view.read_with(vcx, |ws, _| {
         ws.chat_log().iter().any(|entry| {
             matches!(
@@ -437,4 +443,583 @@ fn workspace_zone4_mention_autocomplete_quick_choices_and_diff_peak_warnings(
         view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
         126.0
     );
+}
+
+#[gpui::test]
+fn workspace_slice07_harness_switch_parallel_crew_stream_quick_choice_and_ab_accept_revert(
+    cx: &mut TestAppContext,
+) {
+    let snap = build_crew_workspace_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    // 1. Switch ACP CLI Harness (`AgyAcp` -> `Codex`) via Zone 4 dropdown, and verify backend event sync (`ClaudeCode` -> `Codex`).
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.selected_harness()),
+        AcpHarnessKind::AgyAcp
+    );
+    assert!(!view.read_with(vcx, |ws, _| ws.is_harness_menu_open()));
+    assert!(vcx.debug_bounds(CREW_HARNESS_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(CREW_STREAM_FEED_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(CREW_HARNESS_MENU_SELECTOR).is_none());
+
+    assert_eq!(
+        crew_harness_option_selector(AcpHarnessKind::Codex),
+        "crew-harness-opt-codex"
+    );
+    let harness_trigger = vcx
+        .debug_bounds(CREW_HARNESS_SELECTOR)
+        .unwrap_or_else(|| panic!("missing crew-harness-selector"));
+    vcx.simulate_click(harness_trigger.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(view.read_with(vcx, |ws, _| ws.is_harness_menu_open()));
+    assert!(vcx.debug_bounds(CREW_HARNESS_MENU_SELECTOR).is_some());
+    let codex_opt = vcx
+        .debug_bounds("crew-harness-opt-codex")
+        .unwrap_or_else(|| panic!("missing crew-harness-opt-codex"));
+    vcx.simulate_click(codex_opt.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.is_harness_menu_open()));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.selected_harness()),
+        AcpHarnessKind::Codex
+    );
+    assert_eq!(backend.selected_harness(), AcpHarnessKind::Codex);
+    assert!(
+        backend
+            .recorded_commands()
+            .contains(&ProjectCommand::SetAcpHarness(AcpHarnessKind::Codex))
+    );
+
+    // Backend-pushed `HarnessSelected` also updates workspace state and closes an open menu.
+    let harness_trigger = vcx
+        .debug_bounds(CREW_HARNESS_SELECTOR)
+        .unwrap_or_else(|| panic!("missing crew-harness-selector"));
+    vcx.simulate_click(harness_trigger.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.is_harness_menu_open()));
+    backend.emit_harness_selected(AcpHarnessKind::ClaudeCode);
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_harness_menu_open()));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.selected_harness()),
+        AcpHarnessKind::ClaudeCode
+    );
+
+    // 2. Submit user prompt and stream a full Parallel Crew turn (`@producer` -> `@composer + @sound` -> `@mixer`)
+    //    with a non-blocking Quick-Choice prompt answered mid-turn while typing a follow-up draft.
+    vcx.update(|_, app| {
+        view.update(app, |ws, cx| {
+            let req = CrewChatRequest::new("Build an 8-bar neo-soul chorus with warm bass", None)
+                .unwrap_or_else(|e| panic!("{e}"));
+            ws.submit_chat_request(req, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(backend.recorded_chat_turns().len(), 1);
+
+    let turn_id = TurnId::new(11);
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id,
+        mode: CrewRoutingMode::ParallelCrew,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::Codex,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id,
+        role: CrewRole::Producer,
+        reused_warm: true,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleMessageChunk {
+        turn_id,
+        role: CrewRole::Producer,
+        text: Arc::from("Locking Chorus 1 arrangement "),
+        is_thought: false,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleMessageChunk {
+        turn_id,
+        role: CrewRole::Producer,
+        text: Arc::from("at 124 BPM..."),
+        is_thought: false,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleToolActivity {
+        turn_id,
+        role: CrewRole::Producer,
+        tool_name: Arc::from("session.set_globals"),
+        status: Arc::from("completed"),
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_crew_turn_id()),
+        Some(turn_id)
+    );
+    assert!(vcx.debug_bounds(CREW_ROUTING_BADGE_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(CREW_CANCEL_TURN_BTN_SELECTOR).is_some());
+
+    // Parallel handoff to `@composer` + `@sound` + mid-turn non-blocking Quick-Choice prompt.
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleCompleted {
+        turn_id,
+        role: CrewRole::Producer,
+        summary: Arc::from("Set 124 BPM and added Bass track"),
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::HandoffTriggered {
+        turn_id,
+        from: CrewRole::Producer,
+        targets: Arc::from([CrewRole::Composer, CrewRole::Sound]),
+        parallel: true,
+        hop: 1,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id,
+        role: CrewRole::Composer,
+        reused_warm: false,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id,
+        role: CrewRole::Sound,
+        reused_warm: true,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleMessageChunk {
+        turn_id,
+        role: CrewRole::Composer,
+        text: Arc::from("Writing syncopated F minor bassline."),
+        is_thought: false,
+    });
+
+    let opt_moog = QuickChoiceOption::new(
+        "moog_sub",
+        "Moog Ladder Sub",
+        Some(Arc::from("Fat 24dB low-pass punch")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let opt_fm = QuickChoiceOption::new(
+        "fm_pluck_bass",
+        "FM Electric Bass",
+        Some(Arc::from("Crisp woody attack")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        quick_choice_option_selector(&opt_moog),
+        "quick-choice-option-moog_sub"
+    );
+    let qc_prompt = QuickChoicePrompt::new(
+        Some(turn_id),
+        CrewRole::Sound,
+        "Pick bass synth voicing for Chorus 1:",
+        vec![opt_moog, opt_fm],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    backend.emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(qc_prompt));
+    vcx.run_until_parked();
+
+    // Focus chat input and type an in-progress draft BEFORE clicking the Quick-Choice chip (100% non-blocking).
+    let input_bounds = vcx
+        .debug_bounds(CREW_CHAT_INPUT_SELECTOR)
+        .unwrap_or_else(|| panic!("missing crew-chat-input"));
+    vcx.simulate_click(input_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("n e x t");
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.chat_draft().to_owned()),
+        "next"
+    );
+
+    let moog_chip = vcx
+        .debug_bounds("quick-choice-option-moog_sub")
+        .unwrap_or_else(|| panic!("missing quick-choice-option-moog_sub"));
+    vcx.simulate_click(moog_chip.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let qc_replies = backend.recorded_quick_choice_replies();
+    assert_eq!(qc_replies.len(), 1);
+    assert_eq!(qc_replies[0].turn_id, Some(turn_id));
+    assert_eq!(qc_replies[0].role, CrewRole::Sound);
+    assert_eq!(qc_replies[0].option_id.as_ref(), "moog_sub");
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.chat_draft().to_owned()),
+        "next",
+        "Clicking Quick-Choice chip must never clobber the user's active chat draft"
+    );
+
+    // Clear draft & blur chat input back to workspace so global A/B & Undo shortcuts apply.
+    vcx.update(|window, app| {
+        view.update(app, |ws, cx| {
+            ws.set_chat_draft("", cx);
+            ws.focus_workspace(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Stage preview mutations on `MockStudioBackend` (`base_state` has committed 121 BPM -> `PreviewB` has 124 BPM + `trk_bass`).
+    backend
+        .send_command(ProjectCommand::SetBpm(121.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Parallel Crew Chorus 1 + Moog Bass".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let bass_id = TrackId::new("trk_bass").unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::AddTrack {
+            track_id: bass_id.clone(),
+            name: "Moog Sub".to_owned(),
+            kind: TrackKind::Midi,
+            register_hint: Some("C1-C3".to_owned()),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::SetBpm(124.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    // Complete `@composer`, `@sound`, handoff to `@mixer`, and finish turn with `has_pending_preview: true`.
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleCompleted {
+        turn_id,
+        role: CrewRole::Composer,
+        summary: Arc::from("Wrote 8-bar Chorus bass clip"),
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleCompleted {
+        turn_id,
+        role: CrewRole::Sound,
+        summary: Arc::from("Configured Moog Ladder Sub + Tape Saturator"),
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::HandoffTriggered {
+        turn_id,
+        from: CrewRole::Producer,
+        targets: Arc::from([CrewRole::Mixer]),
+        parallel: false,
+        hop: 2,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id,
+        role: CrewRole::Mixer,
+        reused_warm: true,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleCompleted {
+        turn_id,
+        role: CrewRole::Mixer,
+        summary: Arc::from("Balanced bass at -3.5 dB with 35 Hz HPF"),
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnFinished {
+        turn_id,
+        mode: CrewRoutingMode::ParallelCrew,
+        completed_roles: Arc::from([
+            CrewRole::Producer,
+            CrewRole::Composer,
+            CrewRole::Sound,
+            CrewRole::Mixer,
+        ]),
+        has_pending_preview: true,
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(view.read_with(vcx, |ws, _| ws.active_crew_turn_id()), None);
+    assert!(view.read_with(vcx, |ws, _| {
+        let mut saw_coalesced_producer = false;
+        let mut saw_parallel_handoff = false;
+        let mut saw_summary = false;
+        for entry in ws.chat_log() {
+            match entry {
+                ChatEntry::CrewTurn {
+                    turn_id: tid,
+                    role: CrewRole::Producer,
+                    completed: true,
+                    message,
+                    tool_activities,
+                    ..
+                } if *tid == turn_id => {
+                    saw_coalesced_producer = message
+                        == "Locking Chorus 1 arrangement at 124 BPM..."
+                        && tool_activities.len() == 1;
+                }
+                ChatEntry::CrewHandoff {
+                    turn_id: tid,
+                    parallel: true,
+                    targets,
+                    ..
+                } if *tid == turn_id => {
+                    saw_parallel_handoff =
+                        targets.as_ref() == [CrewRole::Composer, CrewRole::Sound];
+                }
+                ChatEntry::CrewTurnSummary {
+                    turn_id: tid,
+                    mode: CrewRoutingMode::ParallelCrew,
+                    has_pending_preview: true,
+                    ..
+                } if *tid == turn_id => {
+                    saw_summary = true;
+                }
+                _ => {}
+            }
+        }
+        saw_coalesced_producer && saw_parallel_handoff && saw_summary
+    }));
+
+    // Verify 120Hz lock-free telemetry updates do NOT trigger entity re-render thrashing (`render_count` unchanged).
+    let renders_before_telemetry = view.read_with(vcx, |ws, _| ws.render_count());
+    backend.mock_telemetry().set_playhead_samples(24_000);
+    backend.mock_telemetry().set_master_meter(StereoPeakRms {
+        peak_l: 0.42,
+        peak_r: 0.40,
+        rms_l: 0.21,
+        rms_r: 0.20,
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_telemetry,
+        "120Hz telemetry atomics must never emit cx.notify() churn on IsorWorkspace"
+    );
+
+    // 3. Toggle A/B Diff Bar (`PreviewB` <-> `OriginalA`) while Undo is locked (`can_undo == false`), then click `[Accept]`.
+    assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert!(view.read_with(vcx, |ws, _| ws.diff_bar_state().undo_redo_locked));
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().tracks.len()), 3);
+
+    let slot_a_btn = vcx
+        .debug_bounds(AB_SLOT_A_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-slot-a-btn"));
+    vcx.simulate_click(slot_a_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::OriginalA
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        121.0
+    );
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().tracks.len()), 2);
+
+    // `Option+Tab` (`alt-tab`) toggles back to `PreviewB`.
+    vcx.simulate_keystrokes("alt-tab");
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_ab_slot()),
+        AbSlot::PreviewB
+    );
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
+
+    // `Cmd+Z` is rejected/locked while preview is pending.
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
+
+    // Click `[Accept]` (`AB_ACCEPT_BTN_SELECTOR`) -> commits `PreviewB` (`124.0` BPM, 3 tracks) and unlocks `can_undo`.
+    let accept_btn = vcx
+        .debug_bounds(AB_ACCEPT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-accept-btn"));
+    vcx.simulate_click(accept_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
+    assert!(view.read_with(vcx, |ws, _| {
+        ws.snapshot().tracks.iter().any(|t| t.id == bass_id)
+    }));
+
+    // 4. Second preview cycle -> click `[Revert]` (`AB_REVERT_BTN_SELECTOR`) -> rolls back 100% to committed `124.0` BPM / 3 tracks!
+    let pad_id = TrackId::new("trk_pad").unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "Experimental 132 BPM Pad".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::SetBpm(132.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .send_command(ProjectCommand::AddTrack {
+            track_id: pad_id.clone(),
+            name: "Glass Pad".to_owned(),
+            kind: TrackKind::Midi,
+            register_hint: None,
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        132.0
+    );
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().tracks.len()), 4);
+
+    let revert_btn = vcx
+        .debug_bounds(AB_REVERT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-revert-btn"));
+    vcx.simulate_click(revert_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(!view.read_with(vcx, |ws, _| ws.snapshot().has_pending_preview));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().can_undo));
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        124.0
+    );
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().tracks.len()), 3);
+    assert!(!view.read_with(vcx, |ws, _| {
+        ws.snapshot().tracks.iter().any(|t| t.id == pad_id)
+    }));
+
+    // And 1-step `Cmd+Z` Undo now reverts the earlier accepted preview cleanly back to `121.0` BPM / 2 tracks!
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.snapshot().transport.bpm),
+        121.0
+    );
+    assert_eq!(view.read_with(vcx, |ws, _| ws.snapshot().tracks.len()), 2);
+}
+
+#[derive(Default)]
+struct ExportGateState {
+    entered_export: bool,
+    release_export: bool,
+}
+
+#[derive(Clone)]
+struct GatedMediaCrewBackend {
+    inner: Arc<MockStudioBackend>,
+    gate: Arc<(Mutex<ExportGateState>, Condvar)>,
+}
+
+impl GatedMediaCrewBackend {
+    fn new(inner: Arc<MockStudioBackend>) -> Self {
+        Self {
+            inner,
+            gate: Arc::new((Mutex::new(ExportGateState::default()), Condvar::new())),
+        }
+    }
+
+    fn wait_until_export_entered(&self) {
+        let (lock, cvar) = &*self.gate;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.entered_export {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release_export(&self) {
+        let (lock, cvar) = &*self.gate;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.release_export = true;
+        cvar.notify_all();
+    }
+}
+
+impl StudioBackendHandle for GatedMediaCrewBackend {
+    fn telemetry(&self) -> Arc<dyn RealtimeTelemetryReader> {
+        self.inner.telemetry()
+    }
+
+    fn send_command(&self, cmd: ProjectCommand) -> Result<(), ProtocolError> {
+        if matches!(cmd, ProjectCommand::ExportMedia(_)) {
+            let (lock, cvar) = &*self.gate;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entered_export = true;
+            cvar.notify_all();
+            while !guard.release_export {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.inner.send_command(cmd)
+    }
+
+    fn submit_chat_turn(&self, req: CrewChatRequest) -> Result<TurnId, ProtocolError> {
+        self.inner.submit_chat_turn(req)
+    }
+
+    fn subscribe_events(&self) -> async_channel::Receiver<BackendEvent> {
+        self.inner.subscribe_events()
+    }
+}
+
+#[gpui::test]
+fn workspace_slice07_cancel_crew_turn_routes_out_of_band_while_media_export_is_blocked(
+    cx: &mut TestAppContext,
+) {
+    let snap = build_crew_workspace_snapshot();
+    let mock = Arc::new(MockStudioBackend::new(snap.clone()));
+    let gated = GatedMediaCrewBackend::new(Arc::clone(&mock));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| IsorWorkspace::new(gated.clone(), snap, window, cx));
+    vcx.run_until_parked();
+
+    // 1. Start a blocking ExportMedia job on the dedicated `"isor-workspace-media"` OS worker thread.
+    vcx.update(|_, app| {
+        view.update(app, |ws, cx| {
+            ws.set_export_format(
+                ExportFormat::MasterWav {
+                    bit_depth: WavBitDepth::Pcm24,
+                },
+                cx,
+            );
+            ws.set_export_output_path(PathBuf::from("exports/cancel_lane_probe.wav"), cx);
+            let _ = ws.start_export(cx);
+        });
+    });
+    gated.wait_until_export_entered();
+    assert!(view.read_with(vcx, |ws, _| ws.has_in_flight_media_dispatch()));
+
+    // 2. While media thread is blocked inside `send_command(ExportMedia)`, stream an active Crew turn
+    //    and click `[Cancel]` (`CREW_CANCEL_TURN_BTN_SELECTOR`).
+    let turn_id = TurnId::new(42);
+    mock.emit_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id,
+        mode: CrewRoutingMode::FastPath,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::AgyAcp,
+    });
+    mock.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id,
+        role: CrewRole::Producer,
+        reused_warm: true,
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_crew_turn_id()),
+        Some(turn_id)
+    );
+    let cancel_btn = vcx
+        .debug_bounds(CREW_CANCEL_TURN_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing crew-cancel-turn-btn"));
+    vcx.simulate_click(cancel_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    // `CancelCrewTurn` MUST reach `MockStudioBackend` immediately via the out-of-band cancellation lane!
+    assert_eq!(view.read_with(vcx, |ws, _| ws.active_crew_turn_id()), None);
+    assert_eq!(mock.cancelled_turn_ids(), vec![Some(turn_id)]);
+
+    // Release the blocked media export worker cleanly before test teardown.
+    gated.release_export();
+    while view.read_with(vcx, |ws, _| ws.has_in_flight_media_dispatch()) {
+        std::thread::yield_now();
+    }
+    vcx.run_until_parked();
 }

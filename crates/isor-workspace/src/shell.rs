@@ -12,10 +12,10 @@ use isor_chat_ui::{ChatFeedState, ChatInputKeyOutcome, CrewChatDock, QuickChoice
 use isor_core::{BarBeat, ClipId, SamplePos, Scale, TempoMap, Tick, TrackId};
 use isor_mixer_ui::{MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames};
 use isor_protocol::{
-    AbSlot, ActionPill, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange, ExportFormat,
-    ImportJob, ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage, LiveMidiSource,
-    LoopRange, MusicalDiffBarState, ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot,
-    StudioBackendHandle, TrackKind, TrackSnapshot, async_channel,
+    AbSlot, AcpHarnessKind, ActionPill, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange,
+    ExportFormat, ImportJob, ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage,
+    LiveMidiSource, LoopRange, MusicalDiffBarState, ProjectCommand, RealtimeTelemetryReader,
+    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot, TurnId, async_channel,
 };
 use isor_timeline_ui::{
     ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, PlayheadPaintProbe, SongBlockRuler,
@@ -494,6 +494,45 @@ impl IsorWorkspace {
     }
 
     #[must_use]
+    pub const fn selected_harness(&self) -> AcpHarnessKind {
+        self.chat_feed.selected_harness()
+    }
+
+    #[must_use]
+    pub const fn is_harness_menu_open(&self) -> bool {
+        self.chat_feed.is_harness_menu_open()
+    }
+
+    #[must_use]
+    pub const fn active_crew_turn_id(&self) -> Option<TurnId> {
+        self.chat_feed.active_turn_id()
+    }
+
+    /// Toggles the Zone 4 ACP CLI Harness dropdown menu open or closed.
+    pub fn toggle_harness_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_open = self.chat_feed.toggle_harness_menu();
+        cx.notify();
+        is_open
+    }
+
+    /// Selects the active [`AcpHarnessKind`], closes the dropdown menu, and dispatches
+    /// [`ProjectCommand::SetAcpHarness`] on the ordered control-plane lane.
+    pub fn set_acp_harness(&mut self, kind: AcpHarnessKind, cx: &mut Context<Self>) {
+        self.chat_feed.set_selected_harness(kind);
+        self.dispatch_project_command(ProjectCommand::SetAcpHarness(kind), cx);
+        cx.notify();
+    }
+
+    /// Cancels the active Studio Crew turn (if any), immediately settling the Zone 4 stream state
+    /// and dispatching [`ProjectCommand::CancelCrewTurn`] on the out-of-band cancellation lane.
+    pub fn cancel_active_crew_turn(&mut self, cx: &mut Context<Self>) {
+        let turn_id = self.chat_feed.active_turn_id();
+        self.chat_feed.record_turn_cancelled(turn_id);
+        self.dispatch_project_command(ProjectCommand::CancelCrewTurn { turn_id }, cx);
+        cx.notify();
+    }
+
+    #[must_use]
     pub const fn explicit_crew_target(&self) -> Option<CrewRole> {
         self.chat_feed.explicit_target()
     }
@@ -878,7 +917,7 @@ impl IsorWorkspace {
                 }
                 true
             }
-            ProjectCommand::CancelJob { .. } => {
+            ProjectCommand::CancelJob { .. } | ProjectCommand::CancelCrewTurn { .. } => {
                 if let Err(err) = self.cancel_tx.try_send(cmd) {
                     self.last_error = Some(format!("cancel command queue unavailable: {err}"));
                     cx.notify();
@@ -982,9 +1021,9 @@ impl IsorWorkspace {
         cx.notify();
     }
 
-    /// Marks the clicked [`QuickChoiceSelection`] active in the chat feed and submits a non-blocking
-    /// [`CrewChatRequest`] back to the prompting [`CrewRole`].
-    pub fn submit_quick_choice_selection(
+    /// Marks the clicked [`QuickChoiceSelection`] active in the chat feed and dispatches a
+    /// non-blocking [`ProjectCommand::SelectQuickChoice`] reply on the ordered control-plane lane.
+    pub fn select_quick_choice(
         &mut self,
         selection: &QuickChoiceSelection,
         cx: &mut Context<Self>,
@@ -992,7 +1031,17 @@ impl IsorWorkspace {
         let _ = self
             .chat_feed
             .mark_quick_choice_selected(selection.card_index, selection.option.id.as_ref());
-        self.submit_chat_request(selection.to_chat_request(), cx);
+        self.dispatch_project_command(ProjectCommand::SelectQuickChoice(selection.to_reply()), cx);
+        cx.notify();
+    }
+
+    /// Compatibility alias for [`Self::select_quick_choice`].
+    pub fn submit_quick_choice_selection(
+        &mut self,
+        selection: &QuickChoiceSelection,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_quick_choice(selection, cx);
     }
 
     fn apply_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
@@ -1074,6 +1123,12 @@ impl IsorWorkspace {
             }
             BackendEvent::QuickChoicesReported(prompt) => {
                 self.chat_feed.record_quick_choices(prompt);
+            }
+            BackendEvent::CrewTurn(turn_event) => {
+                self.chat_feed.apply_crew_turn_event(turn_event);
+            }
+            BackendEvent::HarnessSelected(kind) => {
+                self.chat_feed.set_selected_harness(kind);
             }
         }
         cx.notify();
@@ -1338,12 +1393,41 @@ impl IsorWorkspace {
             ChatInputKeyOutcome::DraftChanged
             | ChatInputKeyOutcome::AutocompleteMoved(_)
             | ChatInputKeyOutcome::AutocompleteAccepted(_) => {
+                cx.stop_propagation();
                 cx.notify();
             }
             ChatInputKeyOutcome::Submitted(req) => {
+                cx.stop_propagation();
                 self.submit_chat_request(req, cx);
             }
         }
+    }
+
+    fn on_toggle_harness_menu_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.toggle_harness_menu(cx);
+    }
+
+    fn on_select_harness_click(
+        &mut self,
+        kind: &AcpHarnessKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_acp_harness(*kind, cx);
+    }
+
+    fn on_cancel_crew_turn_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_crew_turn(cx);
     }
 
     fn on_select_crew_role_target(
@@ -1370,7 +1454,7 @@ impl IsorWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_quick_choice_selection(selection, cx);
+        self.select_quick_choice(selection, cx);
     }
 
     fn on_select_ab_slot_click(
@@ -1923,6 +2007,9 @@ impl IsorWorkspace {
             self.chat_input_focus.clone(),
             chat_focused,
         )
+        .on_toggle_harness_menu(cx.listener(Self::on_toggle_harness_menu_click))
+        .on_select_harness(cx.listener(Self::on_select_harness_click))
+        .on_cancel_turn(cx.listener(Self::on_cancel_crew_turn_click))
         .on_select_role_target(cx.listener(Self::on_select_crew_role_target))
         .on_audition_pill(cx.listener(Self::on_audition_pill_click))
         .on_select_quick_choice(cx.listener(Self::on_select_quick_choice_click))

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use gpui::{KeyDownEvent, Rgba};
 use isor_protocol::{
-    ActionPill, ActionPillId, CrewChatRequest, CrewRole, QuickChoiceOption, QuickChoicePrompt,
-    TurnId,
+    AcpHarnessKind, ActionPill, ActionPillId, CrewChatRequest, CrewRole, CrewRoutingMode,
+    CrewTurnEvent, QuickChoiceOption, QuickChoicePrompt, QuickChoiceReply, TurnId,
 };
 use isor_ui_kit::StudioTheme;
 use thiserror::Error;
@@ -62,6 +62,63 @@ pub const fn crew_role_accent_color(role: CrewRole, theme: &StudioTheme) -> Rgba
     }
 }
 
+/// Formats a Studio Crew handoff chain arrow (e.g. `"@producer -> @composer + @sound"`).
+#[must_use]
+pub fn format_crew_handoff(from: CrewRole, targets: &[CrewRole], parallel: bool) -> String {
+    if targets.is_empty() {
+        return crew_role_tag(from).to_owned();
+    }
+    let sep = if parallel { " + " } else { " -> " };
+    let joined: Vec<&'static str> = targets.iter().map(|role| crew_role_tag(*role)).collect();
+    format!("{} -> {}", crew_role_tag(from), joined.join(sep))
+}
+
+/// Formats the completed-role chain of a finished Studio Crew turn, collapsing the parallel
+/// `@composer + @sound` stage in [`CrewRoutingMode::ParallelCrew`].
+#[must_use]
+pub fn format_completed_roles_chain(mode: CrewRoutingMode, completed_roles: &[CrewRole]) -> String {
+    if completed_roles.is_empty() {
+        return mode.display_label().to_owned();
+    }
+    if mode == CrewRoutingMode::ParallelCrew
+        && completed_roles.len() == 4
+        && completed_roles[0] == CrewRole::Producer
+        && completed_roles[3] == CrewRole::Mixer
+        && ((completed_roles[1] == CrewRole::Composer && completed_roles[2] == CrewRole::Sound)
+            || (completed_roles[1] == CrewRole::Sound && completed_roles[2] == CrewRole::Composer))
+    {
+        return format!(
+            "{} -> {} + {} -> {}",
+            crew_role_tag(completed_roles[0]),
+            crew_role_tag(completed_roles[1]),
+            crew_role_tag(completed_roles[2]),
+            crew_role_tag(completed_roles[3]),
+        );
+    }
+    let tags: Vec<&'static str> = completed_roles
+        .iter()
+        .map(|role| crew_role_tag(*role))
+        .collect();
+    tags.join(" -> ")
+}
+
+/// Formats a live pipeline or active-role summary for the Zone 4 routing header strip.
+#[must_use]
+pub fn format_routing_pipeline_hint(mode: CrewRoutingMode, active_roles: &[CrewRole]) -> String {
+    if !active_roles.is_empty() {
+        let joined: Vec<&'static str> = active_roles
+            .iter()
+            .map(|role| crew_role_tag(*role))
+            .collect();
+        return format!("Active: {}", joined.join(" + "));
+    }
+    match mode {
+        CrewRoutingMode::FastPath => "@producer · 1-Hop Fast-Path".to_owned(),
+        CrewRoutingMode::ParallelCrew => "@producer -> @composer + @sound -> @mixer".to_owned(),
+        CrewRoutingMode::DirectBypass => "Direct @bot 1-Hop".to_owned(),
+    }
+}
+
 /// Parses an optional leading `@producer` / `@composer` / `@sound` / `@mixer` mention from user input.
 #[must_use]
 pub fn parse_crew_chat_request(
@@ -115,6 +172,13 @@ pub fn match_mention_candidates(draft: &str) -> Vec<CrewRole> {
         .collect()
 }
 
+/// Scoped MCP tool activity pill attached to an active or completed Studio Crew role card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewToolBadge {
+    pub tool_name: Arc<str>,
+    pub status: Arc<str>,
+}
+
 /// Entry rendered in the Zone 4 Studio Crew conversation feed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatEntry {
@@ -126,6 +190,26 @@ pub enum ChatEntry {
         turn_id: TurnId,
         role: CrewRole,
         completed: bool,
+        failed: bool,
+        reused_warm: Option<bool>,
+        routing_mode: Option<CrewRoutingMode>,
+        message: String,
+        thought: String,
+        summary: Option<Arc<str>>,
+        tool_activities: Vec<CrewToolBadge>,
+    },
+    CrewHandoff {
+        turn_id: TurnId,
+        from: CrewRole,
+        targets: Arc<[CrewRole]>,
+        parallel: bool,
+        hop: u8,
+    },
+    CrewTurnSummary {
+        turn_id: TurnId,
+        mode: CrewRoutingMode,
+        completed_roles: Arc<[CrewRole]>,
+        has_pending_preview: bool,
     },
     ActionPill(ActionPill),
     QuickChoice {
@@ -147,6 +231,18 @@ pub struct QuickChoiceSelection {
 }
 
 impl QuickChoiceSelection {
+    /// Converts the selected Quick-Choice option into a typed non-blocking [`QuickChoiceReply`]
+    /// payload for [`ProjectCommand::SelectQuickChoice`](isor_protocol::ProjectCommand::SelectQuickChoice).
+    #[must_use]
+    pub fn to_reply(&self) -> QuickChoiceReply {
+        QuickChoiceReply {
+            turn_id: self.turn_id,
+            role: self.role,
+            option_id: Arc::clone(&self.option.id),
+            option_label: Arc::clone(&self.option.label),
+        }
+    }
+
     /// Converts the selected Quick-Choice option into a non-blocking [`CrewChatRequest`]
     /// routed back to the prompting [`CrewRole`].
     #[must_use]
@@ -168,15 +264,22 @@ pub enum ChatInputKeyOutcome {
     Submitted(CrewChatRequest),
 }
 
-/// Stateful conversation feed, prompt draft, `@bot` autocomplete cursor, and audition selection
-/// model for Zone 4 (`isor-chat-ui` & `isor-workspace`).
+/// Stateful conversation feed, ACP CLI harness selection, live streaming turn tracker, prompt draft,
+/// `@bot` autocomplete cursor, and audition selection model for Zone 4 (`isor-chat-ui` & `isor-workspace`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatFeedState {
     entries: Vec<ChatEntry>,
     draft: String,
     explicit_target: Option<CrewRole>,
     autocomplete_index: usize,
+    autocomplete_dismissed: bool,
     active_audition_pill_id: Option<ActionPillId>,
+    selected_harness: AcpHarnessKind,
+    harness_menu_open: bool,
+    active_turn_id: Option<TurnId>,
+    last_cancelled_turn_id: Option<TurnId>,
+    active_routing_mode: Option<CrewRoutingMode>,
+    active_roles: Vec<CrewRole>,
 }
 
 impl ChatFeedState {
@@ -202,26 +305,31 @@ impl ChatFeedState {
 
     pub fn set_draft(&mut self, draft: impl Into<String>) {
         self.draft = draft.into();
+        self.autocomplete_dismissed = false;
         self.clamp_autocomplete_index();
     }
 
     pub fn clear_draft(&mut self) {
         self.draft.clear();
         self.autocomplete_index = 0;
+        self.autocomplete_dismissed = false;
     }
 
     pub fn push_draft_char(&mut self, ch: char) {
         self.draft.push(ch);
+        self.autocomplete_dismissed = false;
         self.clamp_autocomplete_index();
     }
 
     pub fn push_draft_str(&mut self, text: &str) {
         self.draft.push_str(text);
+        self.autocomplete_dismissed = false;
         self.clamp_autocomplete_index();
     }
 
     pub fn pop_draft_char(&mut self) -> Option<char> {
         let popped = self.draft.pop();
+        self.autocomplete_dismissed = false;
         self.clamp_autocomplete_index();
         popped
     }
@@ -244,16 +352,74 @@ impl ChatFeedState {
         self.active_audition_pill_id = pill_id;
     }
 
+    #[must_use]
+    pub const fn selected_harness(&self) -> AcpHarnessKind {
+        self.selected_harness
+    }
+
+    /// Updates the active ACP CLI harness and closes the dropdown menu.
+    pub fn set_selected_harness(&mut self, kind: AcpHarnessKind) {
+        self.selected_harness = kind;
+        self.harness_menu_open = false;
+    }
+
+    #[must_use]
+    pub const fn is_harness_menu_open(&self) -> bool {
+        self.harness_menu_open
+    }
+
+    pub fn set_harness_menu_open(&mut self, open: bool) {
+        self.harness_menu_open = open;
+    }
+
+    /// Toggles the Zone 4 ACP CLI harness selector menu and returns its new open state.
+    pub fn toggle_harness_menu(&mut self) -> bool {
+        self.harness_menu_open = !self.harness_menu_open;
+        self.harness_menu_open
+    }
+
+    #[must_use]
+    pub const fn active_turn_id(&self) -> Option<TurnId> {
+        self.active_turn_id
+    }
+
+    #[must_use]
+    pub const fn has_active_turn(&self) -> bool {
+        self.active_turn_id.is_some()
+    }
+
+    #[must_use]
+    pub const fn active_routing_mode(&self) -> Option<CrewRoutingMode> {
+        self.active_routing_mode
+    }
+
+    #[must_use]
+    pub fn active_roles(&self) -> &[CrewRole] {
+        &self.active_roles
+    }
+
     /// Returns currently matching `@bot` autocomplete candidates for `self.draft`.
     #[must_use]
     pub fn mention_candidates(&self) -> Vec<CrewRole> {
         match_mention_candidates(&self.draft)
     }
 
-    /// Returns `true` when the `@bot` autocomplete menu has at least one candidate.
+    /// Returns `true` when the `@bot` autocomplete menu has at least one candidate and has not been
+    /// dismissed via `Escape`.
     #[must_use]
     pub fn is_autocomplete_open(&self) -> bool {
-        !self.mention_candidates().is_empty()
+        !self.autocomplete_dismissed && !self.mention_candidates().is_empty()
+    }
+
+    /// Dismisses the open `@bot` autocomplete popup without clearing `self.draft`.
+    pub fn dismiss_autocomplete(&mut self) -> bool {
+        if self.is_autocomplete_open() {
+            self.autocomplete_dismissed = true;
+            self.autocomplete_index = 0;
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]
@@ -264,6 +430,9 @@ impl ChatFeedState {
     /// Returns the highlighted [`CrewRole`] in the `@bot` autocomplete menu, if open.
     #[must_use]
     pub fn selected_autocomplete_role(&self) -> Option<CrewRole> {
+        if !self.is_autocomplete_open() {
+            return None;
+        }
         let candidates = self.mention_candidates();
         if candidates.is_empty() {
             None
@@ -276,7 +445,7 @@ impl ChatFeedState {
     /// Moves the `@bot` autocomplete cursor by `delta` (`-1` for Up, `+1` for Down) with wrap-around.
     pub fn move_autocomplete_selection(&mut self, delta: isize) -> Option<CrewRole> {
         let candidates = self.mention_candidates();
-        if candidates.is_empty() {
+        if candidates.is_empty() || self.autocomplete_dismissed {
             self.autocomplete_index = 0;
             return None;
         }
@@ -291,6 +460,7 @@ impl ChatFeedState {
     pub fn apply_mention_role(&mut self, role: CrewRole) {
         self.draft = format!("{} ", role.mention_tag());
         self.autocomplete_index = 0;
+        self.autocomplete_dismissed = false;
     }
 
     /// Accepts the currently highlighted `@bot` autocomplete candidate, updating `self.draft` to `"@<role> "`.
@@ -309,6 +479,10 @@ impl ChatFeedState {
     }
 
     pub fn record_user_prompt(&mut self, req: &CrewChatRequest) {
+        self.harness_menu_open = false;
+        if req.explicit_target.is_some() {
+            self.active_routing_mode = Some(CrewRoutingMode::DirectBypass);
+        }
         self.entries.push(ChatEntry::UserPrompt {
             prompt: req.prompt.clone(),
             target: req.explicit_target,
@@ -316,18 +490,330 @@ impl ChatFeedState {
     }
 
     pub fn record_turn_started(&mut self, turn_id: TurnId, role: CrewRole) {
-        self.entries.push(ChatEntry::CrewTurn {
-            turn_id,
-            role,
-            completed: false,
-        });
+        if self.last_cancelled_turn_id == Some(turn_id) {
+            return;
+        }
+        self.active_turn_id = Some(turn_id);
+        self.push_active_role(role);
+        let _ = self.upsert_open_crew_turn_idx(turn_id, role);
     }
 
     pub fn record_turn_completed(&mut self, turn_id: TurnId) {
-        if let Some(ChatEntry::CrewTurn { completed, .. }) = self.entries.iter_mut().rev().find(
-            |entry| matches!(entry, ChatEntry::CrewTurn { turn_id: id, .. } if *id == turn_id),
-        ) {
-            *completed = true;
+        for entry in self.entries.iter_mut().rev() {
+            if let ChatEntry::CrewTurn {
+                turn_id: id,
+                completed,
+                failed,
+                ..
+            } = entry
+                && *id == turn_id
+                && !*failed
+            {
+                *completed = true;
+            }
+        }
+        if self.active_turn_id == Some(turn_id) {
+            self.active_turn_id = None;
+            self.active_roles.clear();
+        }
+    }
+
+    /// Non-blockingly clears active turn indicators when the user cancels an in-flight turn.
+    pub fn record_turn_cancelled(&mut self, turn_id: Option<TurnId>) {
+        let resolved = turn_id.or(self.active_turn_id);
+        if let Some(tid) = resolved {
+            self.last_cancelled_turn_id = Some(tid);
+            for entry in self.entries.iter_mut().rev() {
+                if let ChatEntry::CrewTurn {
+                    turn_id: id,
+                    completed,
+                    failed,
+                    summary,
+                    ..
+                } = entry
+                    && *id == tid
+                    && !*completed
+                    && !*failed
+                {
+                    *completed = true;
+                    if summary.is_none() {
+                        *summary = Some(Arc::from("Cancelled"));
+                    }
+                }
+            }
+            if self.active_turn_id == Some(tid) {
+                self.active_turn_id = None;
+                self.active_roles.clear();
+            }
+        } else {
+            self.active_turn_id = None;
+            self.active_roles.clear();
+        }
+    }
+
+    /// Applies a fine-grained streaming [`CrewTurnEvent`], coalescing incremental
+    /// [`CrewTurnEvent::RoleMessageChunk`] payloads onto the active `(turn_id, role)` card.
+    pub fn apply_crew_turn_event(&mut self, event: CrewTurnEvent) {
+        match event {
+            CrewTurnEvent::TurnRouted {
+                turn_id,
+                mode,
+                initial_role,
+                harness,
+            } => {
+                self.selected_harness = harness;
+                self.harness_menu_open = false;
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                self.active_turn_id = Some(turn_id);
+                self.active_routing_mode = Some(mode);
+                self.active_roles.clear();
+                self.push_active_role(initial_role);
+                let idx = self.upsert_open_crew_turn_idx(turn_id, initial_role);
+                if let Some(ChatEntry::CrewTurn { routing_mode, .. }) = self.entries.get_mut(idx) {
+                    *routing_mode = Some(mode);
+                }
+            }
+            CrewTurnEvent::RoleSpawned {
+                turn_id,
+                role,
+                reused_warm,
+            } => {
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                if self.active_turn_id.is_none() || self.active_turn_id == Some(turn_id) {
+                    self.active_turn_id = Some(turn_id);
+                    self.push_active_role(role);
+                }
+                let idx = self.upsert_open_crew_turn_idx(turn_id, role);
+                if let Some(ChatEntry::CrewTurn {
+                    reused_warm: warm_slot,
+                    ..
+                }) = self.entries.get_mut(idx)
+                {
+                    *warm_slot = Some(reused_warm);
+                }
+            }
+            CrewTurnEvent::RoleMessageChunk {
+                turn_id,
+                role,
+                text,
+                is_thought,
+            } => {
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                if self.active_turn_id.is_none() {
+                    self.active_turn_id = Some(turn_id);
+                    self.push_active_role(role);
+                }
+                let idx = self.upsert_open_crew_turn_idx(turn_id, role);
+                if let Some(ChatEntry::CrewTurn {
+                    message, thought, ..
+                }) = self.entries.get_mut(idx)
+                {
+                    if is_thought {
+                        thought.push_str(text.as_ref());
+                    } else {
+                        message.push_str(text.as_ref());
+                    }
+                }
+            }
+            CrewTurnEvent::RoleToolActivity {
+                turn_id,
+                role,
+                tool_name,
+                status,
+            } => {
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                let idx = self.upsert_open_crew_turn_idx(turn_id, role);
+                if let Some(ChatEntry::CrewTurn {
+                    tool_activities, ..
+                }) = self.entries.get_mut(idx)
+                {
+                    if let Some(existing) = tool_activities
+                        .iter_mut()
+                        .rev()
+                        .find(|badge| badge.tool_name == tool_name)
+                    {
+                        existing.status = status;
+                    } else {
+                        tool_activities.push(CrewToolBadge { tool_name, status });
+                    }
+                }
+            }
+            CrewTurnEvent::HandoffTriggered {
+                turn_id,
+                from,
+                targets,
+                parallel,
+                hop,
+            } => {
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                if self.active_turn_id.is_none() || self.active_turn_id == Some(turn_id) {
+                    self.active_turn_id = Some(turn_id);
+                    self.remove_active_role(from);
+                    for &target in targets.iter() {
+                        self.push_active_role(target);
+                    }
+                }
+                self.entries.push(ChatEntry::CrewHandoff {
+                    turn_id,
+                    from,
+                    targets,
+                    parallel,
+                    hop,
+                });
+            }
+            CrewTurnEvent::RoleCompleted {
+                turn_id,
+                role,
+                summary,
+            } => {
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
+                if self.active_turn_id == Some(turn_id) {
+                    self.remove_active_role(role);
+                }
+                let target_idx = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, entry)| match entry {
+                        ChatEntry::CrewTurn {
+                            turn_id: id,
+                            role: r,
+                            completed: false,
+                            failed: false,
+                            ..
+                        } if *id == turn_id && *r == role => Some(idx),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find_map(|(idx, entry)| match entry {
+                                ChatEntry::CrewTurn {
+                                    turn_id: id,
+                                    role: r,
+                                    ..
+                                } if *id == turn_id && *r == role => Some(idx),
+                                _ => None,
+                            })
+                    })
+                    .unwrap_or_else(|| self.upsert_open_crew_turn_idx(turn_id, role));
+
+                if let Some(ChatEntry::CrewTurn {
+                    completed,
+                    summary: summary_slot,
+                    ..
+                }) = self.entries.get_mut(target_idx)
+                {
+                    *completed = true;
+                    *summary_slot = Some(summary);
+                }
+            }
+            CrewTurnEvent::QuickChoiceRequested(prompt) => {
+                self.record_quick_choices(prompt);
+            }
+            CrewTurnEvent::TurnFinished {
+                turn_id,
+                mode,
+                completed_roles,
+                has_pending_preview,
+            } => {
+                for entry in self.entries.iter_mut().rev() {
+                    if let ChatEntry::CrewTurn {
+                        turn_id: id,
+                        completed,
+                        failed,
+                        ..
+                    } = entry
+                        && *id == turn_id
+                        && !*failed
+                    {
+                        *completed = true;
+                    }
+                }
+                self.active_routing_mode = Some(mode);
+                if self.active_turn_id == Some(turn_id) {
+                    self.active_turn_id = None;
+                    self.active_roles.clear();
+                }
+                self.entries.push(ChatEntry::CrewTurnSummary {
+                    turn_id,
+                    mode,
+                    completed_roles,
+                    has_pending_preview,
+                });
+            }
+            CrewTurnEvent::TurnFailed {
+                turn_id,
+                role,
+                message,
+            } => {
+                if self.active_turn_id == Some(turn_id) {
+                    self.active_turn_id = None;
+                    self.active_roles.clear();
+                }
+                if let Some(failed_role) = role {
+                    let idx = self.upsert_open_crew_turn_idx(turn_id, failed_role);
+                    if let Some(ChatEntry::CrewTurn {
+                        completed,
+                        failed,
+                        summary,
+                        ..
+                    }) = self.entries.get_mut(idx)
+                    {
+                        *completed = false;
+                        *failed = true;
+                        *summary = Some(message);
+                    }
+                    for (entry_idx, entry) in self.entries.iter_mut().enumerate() {
+                        if entry_idx != idx
+                            && let ChatEntry::CrewTurn {
+                                turn_id: id,
+                                completed,
+                                failed,
+                                ..
+                            } = entry
+                            && *id == turn_id
+                            && !*failed
+                        {
+                            *completed = true;
+                        }
+                    }
+                } else {
+                    for entry in self.entries.iter_mut().rev() {
+                        if let ChatEntry::CrewTurn {
+                            turn_id: id,
+                            completed,
+                            failed,
+                            ..
+                        } = entry
+                            && *id == turn_id
+                            && !*completed
+                        {
+                            *failed = true;
+                        }
+                    }
+                    self.record_diagnostic(format!(
+                        "Turn #{} failed: {}",
+                        turn_id.as_u64(),
+                        message
+                    ));
+                }
+            }
         }
     }
 
@@ -336,6 +822,18 @@ impl ChatFeedState {
     }
 
     pub fn record_quick_choices(&mut self, prompt: QuickChoicePrompt) {
+        let already_pending = self.entries.iter().rev().any(|entry| {
+            matches!(
+                entry,
+                ChatEntry::QuickChoice {
+                    prompt: existing,
+                    selected_option_id: None,
+                } if *existing == prompt
+            )
+        });
+        if already_pending {
+            return;
+        }
         self.entries.push(ChatEntry::QuickChoice {
             prompt,
             selected_option_id: None,
@@ -382,7 +880,7 @@ impl ChatFeedState {
     }
 
     /// Processes a chat input [`KeyDownEvent`], handling `@bot` autocomplete navigation/completion,
-    /// character editing, and `Enter` submission.
+    /// `Escape` popup dismissal, character editing, and `Enter` submission.
     pub fn handle_key_down(&mut self, event: &KeyDownEvent) -> ChatInputKeyOutcome {
         let mods = event.keystroke.modifiers;
         if mods.platform || mods.control || mods.alt {
@@ -392,7 +890,10 @@ impl ChatFeedState {
         let key = event.keystroke.key.as_str();
 
         if self.is_autocomplete_open() {
-            if key == "up" {
+            if key == "escape" {
+                let _ = self.dismiss_autocomplete();
+                return ChatInputKeyOutcome::DraftChanged;
+            } else if key == "up" {
                 if let Some(role) = self.move_autocomplete_selection(-1) {
                     return ChatInputKeyOutcome::AutocompleteMoved(role);
                 }
@@ -449,6 +950,47 @@ impl ChatFeedState {
         }
 
         ChatInputKeyOutcome::Ignored
+    }
+
+    fn push_active_role(&mut self, role: CrewRole) {
+        if !self.active_roles.contains(&role) {
+            self.active_roles.push(role);
+        }
+    }
+
+    fn remove_active_role(&mut self, role: CrewRole) {
+        self.active_roles.retain(|existing| *existing != role);
+    }
+
+    fn upsert_open_crew_turn_idx(&mut self, turn_id: TurnId, role: CrewRole) -> usize {
+        if let Some((idx, _)) = self.entries.iter().enumerate().rev().find(|(_, entry)| {
+            matches!(
+                entry,
+                ChatEntry::CrewTurn {
+                    turn_id: id,
+                    role: r,
+                    completed: false,
+                    failed: false,
+                    ..
+                } if *id == turn_id && *r == role
+            )
+        }) {
+            return idx;
+        }
+
+        self.entries.push(ChatEntry::CrewTurn {
+            turn_id,
+            role,
+            completed: false,
+            failed: false,
+            reused_warm: None,
+            routing_mode: None,
+            message: String::new(),
+            thought: String::new(),
+            summary: None,
+            tool_activities: Vec::new(),
+        });
+        self.entries.len() - 1
     }
 
     fn is_exact_full_mention_token(&self) -> bool {

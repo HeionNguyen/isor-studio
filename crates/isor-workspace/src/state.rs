@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use isor_chat_ui::{
-    ChatEntry, ChatFeedState, QuickChoiceSelection, crew_role_tag, match_mention_candidates,
-    parse_crew_chat_request,
+    ChatEntry, ChatFeedState, CrewToolBadge, QuickChoiceSelection, crew_role_tag,
+    format_completed_roles_chain, format_crew_handoff, format_routing_pipeline_hint,
+    match_mention_candidates, parse_crew_chat_request,
 };
 
 /// Zone 1 fixed height in logical pixels (`44px`).

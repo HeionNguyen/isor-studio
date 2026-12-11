@@ -315,17 +315,23 @@ fn action_pill_and_quick_choice_cards_drive_audition_and_non_blocking_replies(
     assert!(commands.contains(&ProjectCommand::SetLoopRange(Some(expected_loop))));
     assert!(commands.contains(&ProjectCommand::Seek(SamplePos(384_000))));
 
-    // Click the second QuickChoice chip (`quick-choice-option-lazy_dilla`) -> marks selected & submits chat turn to `@composer`.
+    // Click the second QuickChoice chip (`quick-choice-option-lazy_dilla`) -> marks selected & dispatches non-blocking `ProjectCommand::SelectQuickChoice`.
     let qc_chip_bounds = vcx
         .debug_bounds("quick-choice-option-lazy_dilla")
         .unwrap_or_else(|| panic!("QuickChoiceCard option chip must be mounted"));
     vcx.simulate_click(qc_chip_bounds.center(), Modifiers::none());
     vcx.run_until_parked();
 
-    let turns = backend.recorded_chat_turns();
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].1.explicit_target, Some(CrewRole::Composer));
-    assert_eq!(turns[0].1.prompt, "Laid-Back Soul");
+    let replies = backend.recorded_quick_choice_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].turn_id, Some(TurnId::new(1)));
+    assert_eq!(replies[0].role, CrewRole::Composer);
+    assert_eq!(replies[0].option_id.as_ref(), "lazy_dilla");
+    assert_eq!(replies[0].option_label.as_ref(), "Laid-Back Soul");
+    assert!(
+        backend.recorded_chat_turns().is_empty(),
+        "Quick-Choice chip click must dispatch SelectQuickChoice without fabricating a separate chat turn"
+    );
 
     let has_selected_chip = view.read_with(vcx, |dock, _| {
         dock.feed().entries().iter().any(|entry| {

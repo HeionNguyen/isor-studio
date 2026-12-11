@@ -36,9 +36,11 @@ pub use export_dialog::{
 pub use isor_chat_ui::{
     AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_PEAK_WARNING_BADGE_SELECTOR,
     AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR, AB_SLOT_B_BTN_SELECTOR,
-    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR,
-    CREW_MENTION_AUTOCOMPLETE_SELECTOR, STICKY_AB_BAR_SELECTOR, ZONE_4_CREW_DOCK_SELECTOR,
-    action_pill_selector, crew_role_chip_selector, mention_autocomplete_item_selector,
+    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CANCEL_TURN_BTN_SELECTOR, CREW_CHAT_INPUT_SELECTOR,
+    CREW_CHAT_SEND_SELECTOR, CREW_HARNESS_MENU_SELECTOR, CREW_HARNESS_SELECTOR,
+    CREW_MENTION_AUTOCOMPLETE_SELECTOR, CREW_ROUTING_BADGE_SELECTOR, CREW_STREAM_FEED_SELECTOR,
+    STICKY_AB_BAR_SELECTOR, ZONE_4_CREW_DOCK_SELECTOR, action_pill_selector,
+    crew_harness_option_selector, crew_role_chip_selector, mention_autocomplete_item_selector,
     quick_choice_card_selector, quick_choice_option_selector,
 };
 pub use shell::{
@@ -46,11 +48,13 @@ pub use shell::{
     open_workspace_window,
 };
 pub use state::{
-    BOTTOM_DRAWER_HEIGHT_PX, CREW_DOCK_WIDTH_PX, ChatEntry, ChatFeedState, DEFAULT_MACRO_LABELS,
-    DEFAULT_PIXELS_PER_BAR, InspectorTab, MAX_PIXELS_PER_BAR, MIN_PIXELS_PER_BAR,
-    MIN_TIMELINE_BARS, QuickChoiceSelection, TOP_BAR_HEIGHT_PX, TRACK_HEADER_WIDTH_PX,
-    WorkspaceError, WorkspaceLayoutConfig, compute_timeline_bar_span, crew_role_tag,
-    format_playhead_clocks, match_mention_candidates, parse_crew_chat_request, scale_mode_label,
+    BOTTOM_DRAWER_HEIGHT_PX, CREW_DOCK_WIDTH_PX, ChatEntry, ChatFeedState, CrewToolBadge,
+    DEFAULT_MACRO_LABELS, DEFAULT_PIXELS_PER_BAR, InspectorTab, MAX_PIXELS_PER_BAR,
+    MIN_PIXELS_PER_BAR, MIN_TIMELINE_BARS, QuickChoiceSelection, TOP_BAR_HEIGHT_PX,
+    TRACK_HEADER_WIDTH_PX, WorkspaceError, WorkspaceLayoutConfig, compute_timeline_bar_span,
+    crew_role_tag, format_completed_roles_chain, format_crew_handoff, format_playhead_clocks,
+    format_routing_pipeline_hint, match_mention_candidates, parse_crew_chat_request,
+    scale_mode_label,
 };
 pub use transport_bar::{
     DEFAULT_MIDI_WAKE_FRAMES, DualPlayheadClockElement, MidiInLedElement, RtCpuReadoutElement,
