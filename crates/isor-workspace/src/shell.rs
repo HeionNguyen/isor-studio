@@ -1325,6 +1325,10 @@ impl IsorWorkspace {
     }
 
     fn on_blur_chat_action(&mut self, _: &BlurChat, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_feed.dismiss_autocomplete() {
+            cx.notify();
+            return;
+        }
         self.focus_workspace(window, cx);
     }
 

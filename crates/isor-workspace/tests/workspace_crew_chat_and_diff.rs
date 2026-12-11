@@ -1023,3 +1023,171 @@ fn workspace_slice07_cancel_crew_turn_routes_out_of_band_while_media_export_is_b
     }
     vcx.run_until_parked();
 }
+
+#[gpui::test]
+fn workspace_zone4_escape_dismisses_mention_autocomplete_before_blurring_chat_and_deduplicates_cancelled_or_dual_events(
+    cx: &mut TestAppContext,
+) {
+    let snap = build_crew_workspace_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    // 1. Focus chat input (`Cmd+Shift+J`) and type `@` to open the `@bot` autocomplete popup.
+    vcx.simulate_keystrokes("cmd-shift-j");
+    vcx.run_until_parked();
+    assert!(vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
+
+    vcx.simulate_keystrokes("@");
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.chat_feed().is_autocomplete_open()));
+    assert!(
+        vcx.debug_bounds(CREW_MENTION_AUTOCOMPLETE_SELECTOR)
+            .is_some()
+    );
+
+    // First `Escape` MUST dismiss `@bot` autocomplete while keeping `ChatInput` focused.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.chat_feed().is_autocomplete_open()));
+    assert!(
+        vcx.debug_bounds(CREW_MENTION_AUTOCOMPLETE_SELECTOR)
+            .is_none()
+    );
+    assert!(vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
+
+    // Typing another character (`p` -> `@p`) while still focused reopens autocomplete;
+    // pressing `Escape` dismisses it again, and a second `Escape` blurs chat back to workspace.
+    vcx.simulate_keystrokes("p");
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.chat_draft().to_owned()),
+        "@p"
+    );
+    assert!(view.read_with(vcx, |ws, _| ws.chat_feed().is_autocomplete_open()));
+    assert!(
+        vcx.debug_bounds(CREW_MENTION_AUTOCOMPLETE_SELECTOR)
+            .is_some()
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.chat_feed().is_autocomplete_open()));
+    assert!(
+        vcx.debug_bounds(CREW_MENTION_AUTOCOMPLETE_SELECTOR)
+            .is_none()
+    );
+    assert!(vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|window, app| view.read(app).is_chat_input_focused(window)));
+    assert!(vcx.update(|window, app| view.read(app).workspace_focus_handle().is_focused(window)));
+
+    // 2. Dual-event QuickChoice (`QuickChoicesReported` -> chip click -> mirrored `QuickChoiceRequested`)
+    //    must not mount a duplicate unanswered QuickChoice card in `IsorWorkspace`.
+    let active_turn = TurnId::new(77);
+    let opt_tight =
+        QuickChoiceOption::new("tight_room", "Tight Room", None).unwrap_or_else(|e| panic!("{e}"));
+    let opt_plate = QuickChoiceOption::new("vintage_plate", "Vintage Plate", None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let dual_prompt = QuickChoicePrompt::new(
+        Some(active_turn),
+        CrewRole::Mixer,
+        "Select vocal reverb character:",
+        vec![opt_tight, opt_plate],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    backend.emit_quick_choices(dual_prompt.clone());
+    vcx.run_until_parked();
+
+    let plate_chip = vcx
+        .debug_bounds("quick-choice-option-vintage_plate")
+        .unwrap_or_else(|| panic!("missing quick-choice-option-vintage_plate"));
+    vcx.simulate_click(plate_chip.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    backend.emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(dual_prompt));
+    vcx.run_until_parked();
+
+    let qc_card_count = view.read_with(vcx, |ws, _| {
+        ws.chat_log()
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::QuickChoice { .. }))
+            .count()
+    });
+    assert_eq!(qc_card_count, 1);
+
+    // 3. Clicking `[Cancel]` followed by backend `TurnFailed` and a buffered `QuickChoiceRequested`
+    //    for the cancelled turn keeps a single settled `"Cancelled"` card with zero duplicate error/choice cards.
+    let cancelled_turn = TurnId::new(78);
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id: cancelled_turn,
+        mode: CrewRoutingMode::FastPath,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::AgyAcp,
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::RoleSpawned {
+        turn_id: cancelled_turn,
+        role: CrewRole::Producer,
+        reused_warm: true,
+    });
+    vcx.run_until_parked();
+
+    let cancel_btn = vcx
+        .debug_bounds(CREW_CANCEL_TURN_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing crew-cancel-turn-btn"));
+    vcx.simulate_click(cancel_btn.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let stale_opt =
+        QuickChoiceOption::new("stale_opt", "Stale Option", None).unwrap_or_else(|e| panic!("{e}"));
+    let stale_prompt = QuickChoicePrompt::new(
+        Some(cancelled_turn),
+        CrewRole::Producer,
+        "Stale prompt from cancelled turn:",
+        vec![stale_opt],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    backend.emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(stale_prompt));
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnFailed {
+        turn_id: cancelled_turn,
+        role: Some(CrewRole::Producer),
+        message: Arc::from("turn 78 cancelled"),
+    });
+    vcx.run_until_parked();
+
+    let cancelled_cards: Vec<(bool, bool, Option<String>)> = view.read_with(vcx, |ws, _| {
+        ws.chat_log()
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::CrewTurn {
+                    turn_id,
+                    completed,
+                    failed,
+                    summary,
+                    ..
+                } if *turn_id == cancelled_turn => {
+                    Some((*completed, *failed, summary.as_ref().map(|s| s.to_string())))
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(
+        cancelled_cards,
+        vec![(true, false, Some("Cancelled".to_owned()))]
+    );
+    let total_qc_cards = view.read_with(vcx, |ws, _| {
+        ws.chat_log()
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::QuickChoice { .. }))
+            .count()
+    });
+    assert_eq!(total_qc_cards, 1);
+}

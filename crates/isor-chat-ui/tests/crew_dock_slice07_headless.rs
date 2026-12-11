@@ -663,7 +663,8 @@ fn mention_autocomplete_escape_enter_direct_bypass_and_non_blocking_cancel_turn(
     assert!(!view.read_with(vcx, |dock, _| dock.feed().has_active_turn()));
     assert_eq!(backend.cancelled_turn_ids(), vec![Some(submitted_turn_id)]);
 
-    // Late buffered chunk for the cancelled turn must NOT reopen an active streaming card.
+    // Late buffered chunk, TurnFailed, TurnRouted, and QuickChoiceRequested for the cancelled turn
+    // must NOT reopen an active streaming card, append duplicate Failed/QuickChoice cards, or mutate harness state.
     let entry_count_after_cancel = view.read_with(vcx, |dock, _| dock.feed().entries().len());
     backend.emit_crew_turn_event(CrewTurnEvent::RoleMessageChunk {
         turn_id: submitted_turn_id,
@@ -671,10 +672,232 @@ fn mention_autocomplete_escape_enter_direct_bypass_and_non_blocking_cancel_turn(
         text: Arc::from("late trailing chunk"),
         is_thought: false,
     });
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnFailed {
+        turn_id: submitted_turn_id,
+        role: Some(CrewRole::Mixer),
+        message: Arc::from("turn cancelled"),
+    });
     vcx.run_until_parked();
     assert!(!view.read_with(vcx, |dock, _| dock.feed().has_active_turn()));
     assert_eq!(
         view.read_with(vcx, |dock, _| dock.feed().entries().len()),
         entry_count_after_cancel
     );
+    view.read_with(vcx, |dock, _| {
+        let crew_turns: Vec<_> = dock
+            .feed()
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::CrewTurn { .. }))
+            .collect();
+        assert_eq!(crew_turns.len(), 1);
+        assert!(matches!(
+            crew_turns[0],
+            ChatEntry::CrewTurn {
+                turn_id,
+                role: CrewRole::Mixer,
+                completed: true,
+                failed: false,
+                summary: Some(summary),
+                ..
+            } if *turn_id == submitted_turn_id && summary.as_ref() == "Cancelled"
+        ));
+    });
+}
+
+#[gpui::test]
+fn cancelled_turn_settlement_and_dual_quick_choice_deduplication_prevent_duplicate_cards(
+    cx: &mut TestAppContext,
+) {
+    // 1. State-machine invariants:
+    // - `TurnRouted` for an already-cancelled turn preserves `selected_harness` and `harness_menu_open`.
+    // - Non-cancelled `TurnFailed { role: Some(r), .. }` after `RoleCompleted` updates the existing
+    //   `(turn_id, r)` card in place instead of appending a second `CrewTurn` card.
+    // - `turn_id: None` QuickChoice deduplicates while unanswered and allows re-prompting once answered.
+    let mut state_feed = ChatFeedState::new();
+    let cancelled_tid = TurnId::new(41);
+    state_feed.set_selected_harness(AcpHarnessKind::Codex);
+    state_feed.set_harness_menu_open(true);
+    state_feed.record_turn_cancelled(Some(cancelled_tid));
+    state_feed.apply_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id: cancelled_tid,
+        mode: CrewRoutingMode::FastPath,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::ClaudeCode,
+    });
+    assert_eq!(state_feed.selected_harness(), AcpHarnessKind::Codex);
+    assert!(state_feed.is_harness_menu_open());
+
+    let post_complete_fail_tid = TurnId::new(42);
+    state_feed.apply_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id: post_complete_fail_tid,
+        mode: CrewRoutingMode::FastPath,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::AgyAcp,
+    });
+    state_feed.apply_crew_turn_event(CrewTurnEvent::RoleCompleted {
+        turn_id: post_complete_fail_tid,
+        role: CrewRole::Producer,
+        summary: Arc::from("Drafted globals"),
+    });
+    state_feed.apply_crew_turn_event(CrewTurnEvent::TurnFailed {
+        turn_id: post_complete_fail_tid,
+        role: Some(CrewRole::Producer),
+        message: Arc::from("Preview staging commit failed"),
+    });
+    assert_eq!(state_feed.entries().len(), 1);
+    assert!(matches!(
+        &state_feed.entries()[0],
+        ChatEntry::CrewTurn {
+            turn_id,
+            role: CrewRole::Producer,
+            completed: false,
+            failed: true,
+            summary: Some(summary),
+            ..
+        } if *turn_id == post_complete_fail_tid && summary.as_ref() == "Preview staging commit failed"
+    ));
+
+    let opt_yes =
+        QuickChoiceOption::new("allow_once", "Allow Once", None).unwrap_or_else(|e| panic!("{e}"));
+    let opt_no = QuickChoiceOption::new("reject", "Reject", None).unwrap_or_else(|e| panic!("{e}"));
+    let turnless_prompt = QuickChoicePrompt::new(
+        None,
+        CrewRole::Producer,
+        "Approve external rack scan?",
+        vec![opt_yes.clone(), opt_no.clone()],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    state_feed.record_quick_choices(turnless_prompt.clone());
+    state_feed.record_quick_choices(turnless_prompt.clone());
+    assert_eq!(
+        state_feed
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, ChatEntry::QuickChoice { .. }))
+            .count(),
+        1
+    );
+    assert!(state_feed.mark_quick_choice_selected(1, "allow_once"));
+    state_feed.record_quick_choices(turnless_prompt);
+    assert_eq!(
+        state_feed
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, ChatEntry::QuickChoice { .. }))
+            .count(),
+        2
+    );
+
+    // 2. Headless GPUI regression:
+    // - `QuickChoicesReported` -> user clicks chip -> mirrored `QuickChoiceRequested` does NOT duplicate card.
+    // - `cancel_active_turn` followed by `TurnFailed { turn_id, role: Some(initial_role), .. }`,
+    //   `TurnFailed { turn_id, role: None, .. }`, and `QuickChoiceRequested` appends ZERO duplicate/stale cards.
+    let snap = demo_slice07_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<CrewChatDockView>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            CrewChatDockView::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    let active_tid = TurnId::new(50);
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnRouted {
+        turn_id: active_tid,
+        mode: CrewRoutingMode::FastPath,
+        initial_role: CrewRole::Producer,
+        harness: AcpHarnessKind::AgyAcp,
+    });
+    vcx.run_until_parked();
+
+    let prompt = QuickChoicePrompt::new(
+        Some(active_tid),
+        CrewRole::Producer,
+        "Apply swing quantization to Bars 1-8?",
+        vec![opt_yes, opt_no],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    // First half of dual-event broadcast arrives (`BackendEvent::QuickChoicesReported`).
+    backend.emit_quick_choices(prompt.clone());
+    vcx.run_until_parked();
+
+    // User clicks chip BEFORE mirrored `CrewTurnEvent::QuickChoiceRequested` is processed.
+    let chip_bounds = vcx
+        .debug_bounds("quick-choice-option-allow_once")
+        .unwrap_or_else(|| panic!("missing quick-choice-option-allow_once"));
+    vcx.simulate_click(chip_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    // Mirrored second event arrives (`CrewTurnEvent::QuickChoiceRequested`).
+    backend.emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(prompt));
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |dock, _| {
+        let qc_entries: Vec<_> = dock
+            .feed()
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::QuickChoice {
+                    selected_option_id, ..
+                } => Some(selected_option_id.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            qc_entries,
+            vec![Some("allow_once")],
+            "mirrored QuickChoiceRequested after chip click must not mount a second unanswered QuickChoiceCard"
+        );
+    });
+
+    // Now cancel the active turn via `CrewChatDockView::cancel_active_turn`, then emit backend
+    // cancellation settlement (`TurnFailed`) and a late buffered `QuickChoiceRequested`.
+    view.update(vcx, |dock, cx| {
+        dock.cancel_active_turn(cx);
+    });
+    vcx.run_until_parked();
+
+    let count_after_cancel = view.read_with(vcx, |dock, _| dock.feed().entries().len());
+    let late_prompt = QuickChoicePrompt::new(
+        Some(active_tid),
+        CrewRole::Producer,
+        "Stale prompt from cancelled turn",
+        vec![
+            QuickChoiceOption::new("stale_a", "Stale A", None).unwrap_or_else(|e| panic!("{e}")),
+            QuickChoiceOption::new("stale_b", "Stale B", None).unwrap_or_else(|e| panic!("{e}")),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    backend.emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(late_prompt.clone()));
+    backend.emit_quick_choices(late_prompt);
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnFailed {
+        turn_id: active_tid,
+        role: Some(CrewRole::Producer),
+        message: Arc::from("turn 50 cancelled"),
+    });
+    backend.emit_crew_turn_event(CrewTurnEvent::TurnFailed {
+        turn_id: active_tid,
+        role: None,
+        message: Arc::from("turn 50 cancelled"),
+    });
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |dock, _| {
+        assert!(!dock.feed().has_active_turn());
+        assert_eq!(dock.feed().entries().len(), count_after_cancel);
+        assert!(matches!(
+            &dock.feed().entries()[0],
+            ChatEntry::CrewTurn {
+                turn_id,
+                role: CrewRole::Producer,
+                completed: true,
+                failed: false,
+                summary: Some(summary),
+                ..
+            } if *turn_id == active_tid && summary.as_ref() == "Cancelled"
+        ));
+    });
 }
