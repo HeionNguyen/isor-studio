@@ -1,7 +1,7 @@
 //! Deterministic `mock-acp-agent` (`Agent.v1()` over stdio) connecting to `ISOR_SESSION_SOCKET`
 //! via `rmcp` over `UnixStream` to execute real role-scoped Studio Crew MCP tool calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,11 +23,12 @@ use isor_core::{ClipId, DeviceId, PitchClass, ScaleMode, SectionId, TrackId};
 use isor_protocol::{
     AcousticMetricsReport, AnalysisBounceMetricsArgs, ChordSetProgressionArgs, CoreFxKind,
     CoreInstrumentKind, CrewRole, InspectRangeArgs, InspectRangeResult, ListStarterPresetsArgs,
-    MacroBinding, MacroTargetDevice, MacroTargetRef, McpToolId, MixerSetStripsArgs,
-    MixerStripPatch, QuickChoiceOption, RackConfigureChainArgs, RackFxKind, RackFxSpec,
-    RackInstrumentKind, RackInstrumentSpec, RackParamUpdate, RackSetParamsAndMacrosArgs,
-    ReportQuickChoicesArgs, ScoreWriteClipArgs, SectionUpsertMapArgs, SectionUpsertSpec,
-    SessionSetGlobalsArgs, StarterPresetCategory, TrackKind, TrackManageRosterArgs, TrackRosterOp,
+    MacroBinding, MacroTargetDevice, MacroTargetRef, McpToolId, MixerConfigureRoutingArgs,
+    MixerSetStripsArgs, MixerStripPatch, QuickChoiceOption, RackConfigureChainArgs, RackFxKind,
+    RackFxSpec, RackInstrumentKind, RackInstrumentSpec, RackParamUpdate,
+    RackSetParamsAndMacrosArgs, ReportQuickChoicesArgs, ScoreWriteClipArgs, SectionUpsertMapArgs,
+    SectionUpsertSpec, SessionSetGlobalsArgs, SidechainLinkSpec, StarterPresetCategory, TrackKind,
+    TrackManageRosterArgs, TrackRosterOp,
 };
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities as McpClientCapabilities, ClientConfig,
@@ -459,7 +460,17 @@ async fn handle_mock_prompt(
             run_composer_turn(&mcp, cx, &session_id, instruction, &cancel_token).await
         }
         CrewRole::Sound => run_sound_turn(&mcp, cx, &session_id, instruction, &cancel_token).await,
-        CrewRole::Mixer => run_mixer_turn(&mcp, cx, &session_id, instruction, &cancel_token).await,
+        CrewRole::Mixer => {
+            run_mixer_turn(
+                &mcp,
+                cx,
+                &session_id,
+                &full_prompt,
+                instruction,
+                &cancel_token,
+            )
+            .await
+        }
     };
     let _ = mcp.cancel().await;
     role_result
@@ -1057,97 +1068,263 @@ async fn run_sound_turn(
     Ok(StopReason::EndTurn)
 }
 
+fn parse_bar_range_after_prefix(text: &str, prefix: &str) -> Option<(u32, u32)> {
+    let mut search = text;
+    while let Some(idx) = search.find(prefix) {
+        let rest = &search[idx + prefix.len()..];
+        let token = rest
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
+            .next()
+            .unwrap_or("");
+        if let Some((a_str, b_str)) = token.split_once("..")
+            && let (Ok(start), Ok(end)) = (a_str.parse::<u32>(), b_str.parse::<u32>())
+            && start >= 1
+            && end > start
+        {
+            return Some((start, end.min(start.saturating_add(4))));
+        }
+        search = rest;
+    }
+    None
+}
+
+fn parse_mixer_bounce_range(full_prompt: &str, instruction: &str) -> (u32, u32) {
+    if let Some(range) = parse_bar_range_after_prefix(instruction, "bars ") {
+        return range;
+    }
+    if let Some((_, alerts_section)) = full_prompt.split_once("[ACOUSTIC_ALERTS]")
+        && let Some(range) = parse_bar_range_after_prefix(alerts_section, "@ ")
+    {
+        return range;
+    }
+    (1, 2)
+}
+
 async fn run_mixer_turn(
     mcp: &RunningService<RoleClient, ClientConfig>,
     cx: &ConnectionTo<Client>,
     session_id: &SessionId,
-    _instruction: &str,
+    full_prompt: &str,
+    instruction: &str,
     cancel_token: &TurnCancellationToken,
 ) -> Result<StopReason, String> {
-    send_thought_chunk(
-        cx,
-        session_id,
-        "Running offline BS.1770 bounce analysis and balancing strip headroom.",
-    );
+    let sieve_has_alerts = full_prompt.contains("[ACOUSTIC_ALERTS]");
+    let thought = if sieve_has_alerts {
+        "Received [ACOUSTIC_ALERTS] in sieve; running offline EBU R128 bounce analysis and remediating headroom/masking."
+    } else {
+        "Running offline EBU R128 bounce analysis and balancing strip headroom."
+    };
+    send_thought_chunk(cx, session_id, thought);
+
+    let (bar_start, bar_end) = parse_mixer_bounce_range(full_prompt, instruction);
+    let mut call_seq: u64 = 1;
 
     let inspected: InspectRangeResult = invoke_mcp_tool(
         mcp,
         cx,
         session_id,
-        1,
+        call_seq,
         McpToolId::SessionInspectRange,
-        &InspectRangeArgs::new(1, 5, None).map_err(|e| e.to_string())?,
+        &InspectRangeArgs::new(bar_start, bar_end.max(5), None).map_err(|e| e.to_string())?,
     )
     .await?;
+    call_seq = call_seq.saturating_add(1);
 
-    let bounce_args = AnalysisBounceMetricsArgs::new(1, 2, true).map_err(|e| e.to_string())?;
-    let initial_metrics: AcousticMetricsReport = invoke_mcp_tool(
+    let bounce_args =
+        AnalysisBounceMetricsArgs::new(bar_start, bar_end, true).map_err(|e| e.to_string())?;
+    let mut metrics: AcousticMetricsReport = invoke_mcp_tool(
         mcp,
         cx,
         session_id,
-        2,
+        call_seq,
         McpToolId::AnalysisBounceMetrics,
         &bounce_args,
     )
     .await?;
+    call_seq = call_seq.saturating_add(1);
 
     if cancel_token.is_cancelled() {
         return Ok(StopReason::Cancelled);
     }
 
-    let mut updates = Vec::new();
-    for trk in &inspected.tracks {
-        let is_bass = trk.track_id.as_str().contains("bass");
-        let needs_hpf = !is_bass
-            || initial_metrics
-                .low_end_masking_pairs
+    let mut current_gains: BTreeMap<TrackId, f32> = inspected
+        .tracks
+        .iter()
+        .map(|t| (t.track_id.clone(), t.gain_db))
+        .collect();
+    let lower_instr = instruction.to_ascii_lowercase();
+    let prefer_sidechain = lower_instr.contains("sidechain") || lower_instr.contains("duck");
+
+    for pass in 0..2_u8 {
+        let master_hot = metrics.has_peak_warning();
+        let master_overshoot = (metrics.true_peak_dbtp - (-2.0)).max(0.0);
+        let has_hot_track = metrics
+            .track_peaks_db
+            .iter()
+            .any(|m| m.is_clipping() || m.true_peak_dbtp.unwrap_or(m.peak_dbfs) > -1.5);
+        let has_masking = !metrics.low_end_masking_pairs.is_empty();
+
+        if pass > 0 && !master_hot && !has_hot_track && !has_masking {
+            break;
+        }
+
+        let mut sidechain_links: Vec<SidechainLinkSpec> = Vec::new();
+        let mut sidechain_targets: BTreeSet<TrackId> = BTreeSet::new();
+        let mut hpf_targets: BTreeMap<TrackId, f32> = BTreeMap::new();
+
+        for alert in &metrics.low_end_masking_pairs {
+            let source_lower = alert.track_a.as_str().to_ascii_lowercase();
+            let target_lower = alert.track_b.as_str().to_ascii_lowercase();
+            let kick_to_bass = (source_lower.contains("kick") || source_lower.contains("drum"))
+                && (target_lower.contains("bass") || target_lower.contains("sub"));
+
+            if (prefer_sidechain || kick_to_bass) && sidechain_targets.insert(alert.track_b.clone())
+            {
+                sidechain_links.push(
+                    SidechainLinkSpec::new(
+                        alert.track_a.clone(),
+                        alert.track_b.clone(),
+                        -6.0,
+                        Some(120.0),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            } else {
+                let cutoff_hz = if alert.peak_clash_hz.is_some_and(|hz| hz >= 115.0) {
+                    130.0
+                } else {
+                    125.0
+                };
+                hpf_targets
+                    .entry(alert.track_b.clone())
+                    .and_modify(|existing| *existing = existing.max(cutoff_hz))
+                    .or_insert(cutoff_hz);
+            }
+        }
+
+        let mut updates: Vec<MixerStripPatch> = Vec::new();
+        for trk in &inspected.tracks {
+            if trk.kind == TrackKind::Bus {
+                continue;
+            }
+            let tid_lower = trk.track_id.as_str().to_ascii_lowercase();
+            let is_bass = tid_lower.contains("bass") || tid_lower.contains("sub");
+            let track_metric = metrics
+                .track_peaks_db
                 .iter()
-                .any(|alert| alert.track_b == trk.track_id);
-        let patch = MixerStripPatch::new(
-            trk.track_id.clone(),
-            Some(-4.5),
-            Some(if is_bass { 0.0 } else { -0.1 }),
-            None,
-            None,
-            needs_hpf.then_some(125.0),
-            false,
-        )
-        .map_err(|e| e.to_string())?;
-        updates.push(patch);
-    }
+                .find(|m| m.track_id == trk.track_id);
+            let effective_peak = track_metric.map(|m| m.true_peak_dbtp.unwrap_or(m.peak_dbfs));
+            let track_hot = track_metric
+                .is_some_and(|m| m.is_clipping() || m.true_peak_dbtp.unwrap_or(m.peak_dbfs) > -1.5);
 
-    let mut final_metrics = initial_metrics;
-    if !updates.is_empty() {
-        let strips_args = MixerSetStripsArgs::new(updates).map_err(|e| e.to_string())?;
-        let _: Value = invoke_mcp_tool(
+            let new_gain = if track_hot || (master_hot && effective_peak.is_none_or(|p| p > -60.0))
+            {
+                let cur_gain = current_gains
+                    .get(&trk.track_id)
+                    .copied()
+                    .unwrap_or(trk.gain_db);
+                let track_over = effective_peak.map_or(0.0, |tp| (tp - (-3.5)).max(0.0));
+                let trim = track_over.max(master_overshoot).max(3.0);
+                let raw_target = (cur_gain - trim).min(-4.5).clamp(-24.0, 0.0);
+                let rounded = (raw_target * 10.0).round() / 10.0;
+                current_gains.insert(trk.track_id.clone(), rounded);
+                Some(rounded)
+            } else if pass == 0 {
+                current_gains.insert(trk.track_id.clone(), -4.5);
+                Some(-4.5)
+            } else {
+                None
+            };
+
+            let new_hpf = if let Some(&cutoff) = hpf_targets.get(&trk.track_id) {
+                Some(cutoff)
+            } else if pass == 0 && !is_bass {
+                Some(125.0)
+            } else {
+                None
+            };
+
+            let new_pan = if pass == 0 {
+                Some(if is_bass { 0.0 } else { -0.1 })
+            } else {
+                None
+            };
+
+            if new_gain.is_some() || new_hpf.is_some() || new_pan.is_some() {
+                let patch = MixerStripPatch::new(
+                    trk.track_id.clone(),
+                    new_gain,
+                    new_pan,
+                    None,
+                    None,
+                    new_hpf,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                updates.push(patch);
+            }
+        }
+
+        let mut mutated = false;
+        if !updates.is_empty() {
+            let strips_args = MixerSetStripsArgs::new(updates).map_err(|e| e.to_string())?;
+            let _: Value = invoke_mcp_tool(
+                mcp,
+                cx,
+                session_id,
+                call_seq,
+                McpToolId::MixerSetStrips,
+                &strips_args,
+            )
+            .await?;
+            call_seq = call_seq.saturating_add(1);
+            mutated = true;
+        }
+
+        if !sidechain_links.is_empty() {
+            let routing_args = MixerConfigureRoutingArgs::new(Vec::new(), sidechain_links)
+                .map_err(|e| e.to_string())?;
+            let _: Value = invoke_mcp_tool(
+                mcp,
+                cx,
+                session_id,
+                call_seq,
+                McpToolId::MixerConfigureRouting,
+                &routing_args,
+            )
+            .await?;
+            call_seq = call_seq.saturating_add(1);
+            mutated = true;
+        }
+
+        if !mutated {
+            break;
+        }
+        if cancel_token.is_cancelled() {
+            return Ok(StopReason::Cancelled);
+        }
+
+        metrics = invoke_mcp_tool(
             mcp,
             cx,
             session_id,
-            3,
-            McpToolId::MixerSetStrips,
-            &strips_args,
-        )
-        .await?;
-
-        final_metrics = invoke_mcp_tool(
-            mcp,
-            cx,
-            session_id,
-            4,
+            call_seq,
             McpToolId::AnalysisBounceMetrics,
             &bounce_args,
         )
         .await?;
+        call_seq = call_seq.saturating_add(1);
     }
 
     send_text_chunk(
         cx,
         session_id,
         &format!(
-            "Balanced mix headroom (LUFS={:.1}, True-Peak={:.2} dBTP, clipped_samples={}).",
-            final_metrics.integrated_lufs,
-            final_metrics.true_peak_dbtp,
-            final_metrics.clipped_samples
+            "Balanced mix headroom (LUFS={:.1}, True-Peak={:.2} dBTP, clipped_samples={}, masking_pairs={}).",
+            metrics.integrated_lufs,
+            metrics.true_peak_dbtp,
+            metrics.clipped_samples,
+            metrics.low_end_masking_pairs.len(),
         ),
     );
     Ok(StopReason::EndTurn)

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use isor_analysis::AnalysisError;
 use isor_core::CoreError;
 use isor_engine::EngineError;
 use isor_protocol::{CrewRole, FormatError, ProtocolError, TurnId};
@@ -25,6 +26,9 @@ pub enum HarnessError {
 
     #[error(transparent)]
     Engine(#[from] EngineError),
+
+    #[error(transparent)]
+    Analysis(#[from] AnalysisError),
 
     #[error("filesystem I/O error at '{}': {source}", path.display())]
     Io {
@@ -83,6 +87,11 @@ impl From<HarnessError> for ProtocolError {
             HarnessError::Protocol(proto) => proto,
             HarnessError::Session(sess) => Self::from(sess),
             HarnessError::Engine(eng) => Self::from(eng),
+            HarnessError::Analysis(analysis) => match analysis {
+                AnalysisError::Core(core) => Self::Core(core),
+                AnalysisError::Format(fmt) => Self::Format(fmt),
+                other => Self::InvalidCommand(other.to_string()),
+            },
             HarnessError::InvalidSessionConfig(msg) => Self::InvalidCommand(msg),
             other => Self::BackendUnavailable(other.to_string()),
         }
