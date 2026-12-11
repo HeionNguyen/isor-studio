@@ -1,26 +1,32 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use isor_core::{
     BarBeat, ClipId, PitchClass, RevisionId, SamplePos, Scale, ScaleMode, SectionId, TrackId,
 };
+use isor_mixer_ui::{
+    MIXER_CONSOLE_ROOT_SELECTOR, MIXER_MASTER_CLIP_BADGE_SELECTOR, MIXER_MASTER_STRIP_SELECTOR,
+    mixer_clip_badge_selector, mixer_masking_badge_selector, mixer_strip_selector,
+};
 use isor_protocol::{
-    AbSlot, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget, BackendEvent,
-    CompiledMidiClip, CrewChatRequest, CrewRole, CrewRoutingMode, CrewTurnEvent, ExportFormat,
-    LoopRange, McpToolId, MockStudioBackend, ProjectCommand, ProtocolError, QuickChoiceOption,
-    QuickChoicePrompt, RealtimeTelemetryReader, SessionViewSnapshot, SongSection, StereoPeakRms,
-    StudioBackendHandle, TrackKind, TrackSnapshot, TurnId, WavBitDepth, async_channel,
+    AbSlot, AcousticMetricsReport, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget,
+    BackendEvent, CompiledMidiClip, CrewChatRequest, CrewRole, CrewRoutingMode, CrewTurnEvent,
+    ExportFormat, LoopRange, LowEndMaskingAlert, McpToolId, MockStudioBackend, ProjectCommand,
+    ProtocolError, QuickChoiceOption, QuickChoicePrompt, RealtimeTelemetryReader,
+    SessionViewSnapshot, SongSection, StereoPeakRms, StudioBackendHandle, TrackKind,
+    TrackPeakMetric, TrackSnapshot, TurnId, WavBitDepth, async_channel,
 };
 use isor_workspace::{
-    AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_PEAK_WARNING_BADGE_SELECTOR,
-    AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR, AB_SLOT_B_BTN_SELECTOR,
-    AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CANCEL_TURN_BTN_SELECTOR, CREW_CHAT_INPUT_SELECTOR,
-    CREW_CHAT_SEND_SELECTOR, CREW_HARNESS_MENU_SELECTOR, CREW_HARNESS_SELECTOR,
-    CREW_MENTION_AUTOCOMPLETE_SELECTOR, CREW_ROUTING_BADGE_SELECTOR, CREW_STREAM_FEED_SELECTOR,
-    ChatEntry, IsorWorkspace, STICKY_AB_BAR_SELECTOR, action_pill_selector,
-    crew_harness_option_selector, crew_role_chip_selector, mention_autocomplete_item_selector,
-    quick_choice_option_selector,
+    AB_ACCEPT_BTN_SELECTOR, AB_ACOUSTIC_METRICS_SELECTOR, AB_MASKING_WARNING_BADGE_SELECTOR,
+    AB_PEAK_WARNING_BADGE_SELECTOR, AB_REVERT_BTN_SELECTOR, AB_SLOT_A_BTN_SELECTOR,
+    AB_SLOT_B_BTN_SELECTOR, AB_UNDO_LOCK_BADGE_SELECTOR, CREW_CANCEL_TURN_BTN_SELECTOR,
+    CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR, CREW_HARNESS_MENU_SELECTOR,
+    CREW_HARNESS_SELECTOR, CREW_MENTION_AUTOCOMPLETE_SELECTOR, CREW_ROUTING_BADGE_SELECTOR,
+    CREW_STREAM_FEED_SELECTOR, ChatEntry, InspectorTab, IsorWorkspace, STICKY_AB_BAR_SELECTOR,
+    ZONE_4_CREW_DOCK_SELECTOR, action_pill_selector, crew_harness_option_selector,
+    crew_role_chip_selector, format_diff_acoustic_metrics, format_masking_warning_badge,
+    format_peak_warning_badge, mention_autocomplete_item_selector, quick_choice_option_selector,
 };
 
 fn build_crew_workspace_snapshot() -> SessionViewSnapshot {
@@ -1190,4 +1196,424 @@ fn workspace_zone4_escape_dismisses_mention_autocomplete_before_blurring_chat_an
             .count()
     });
     assert_eq!(total_qc_cards, 1);
+}
+
+fn build_acoustic_closed_loop_snapshot() -> SessionViewSnapshot {
+    let mut snap = SessionViewSnapshot::default();
+    snap.transport.title = Arc::from("Acoustic Closed Loop");
+    snap.transport.bpm = 124.0;
+
+    let kick = TrackSnapshot::new(
+        TrackId::new("trk_kick").unwrap_or_else(|e| panic!("{e}")),
+        "Kick",
+        TrackKind::Midi,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let bass = TrackSnapshot::new(
+        TrackId::new("trk_bass").unwrap_or_else(|e| panic!("{e}")),
+        "Sub Bass",
+        TrackKind::Midi,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let keys = TrackSnapshot::new(
+        TrackId::new("trk_keys").unwrap_or_else(|e| panic!("{e}")),
+        "Keys",
+        TrackKind::Midi,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    snap.tracks = Arc::from([Arc::new(kick), Arc::new(bass), Arc::new(keys)]);
+    snap
+}
+
+#[gpui::test]
+fn workspace_simultaneous_zone3_mixer_and_zone4_diff_acoustic_badges_clear_on_accept_and_revert(
+    cx: &mut TestAppContext,
+) {
+    let snap = build_acoustic_closed_loop_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(snap.clone()));
+
+    let (view, vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            IsorWorkspace::from_arc(Arc::clone(&backend), snap, window, cx)
+        });
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.run_until_parked();
+
+    // Switch Zone 3 bottom drawer to Tab 3 (`Mixer`) while keeping Zone 4 Crew Dock open.
+    let mixer_tab_bounds = vcx
+        .debug_bounds("tab-mixer")
+        .unwrap_or_else(|| panic!("missing tab-mixer selector"));
+    vcx.simulate_click(mixer_tab_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.active_inspector_tab()),
+        InspectorTab::Mixer
+    );
+    assert!(view.read_with(vcx, |ws, _| ws.is_bottom_drawer_open()));
+    assert!(view.read_with(vcx, |ws, _| ws.is_crew_dock_open()));
+
+    let clip_0 = mixer_clip_badge_selector(0).unwrap_or_else(|| panic!("strip 0 clip selector"));
+    let clip_1 = mixer_clip_badge_selector(1).unwrap_or_else(|| panic!("strip 1 clip selector"));
+    let clip_2 = mixer_clip_badge_selector(2).unwrap_or_else(|| panic!("strip 2 clip selector"));
+    let mask_0 =
+        mixer_masking_badge_selector(0).unwrap_or_else(|| panic!("strip 0 masking selector"));
+    let mask_1 =
+        mixer_masking_badge_selector(1).unwrap_or_else(|| panic!("strip 1 masking selector"));
+    let mask_2 =
+        mixer_masking_badge_selector(2).unwrap_or_else(|| panic!("strip 2 masking selector"));
+
+    // Baseline clean state: both Zone 3 Mixer and Zone 4 Crew Dock are mounted, with zero acoustic badges.
+    assert!(vcx.debug_bounds(MIXER_CONSOLE_ROOT_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(mixer_strip_selector(0).unwrap_or_else(|| panic!("strip 0")))
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds(mixer_strip_selector(1).unwrap_or_else(|| panic!("strip 1")))
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds(mixer_strip_selector(2).unwrap_or_else(|| panic!("strip 2")))
+            .is_some()
+    );
+    assert!(vcx.debug_bounds(MIXER_MASTER_STRIP_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(ZONE_4_CREW_DOCK_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_none());
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_none());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_none()
+    );
+    assert!(vcx.debug_bounds(clip_0).is_none());
+    assert!(vcx.debug_bounds(clip_1).is_none());
+    assert!(vcx.debug_bounds(clip_2).is_none());
+    assert!(vcx.debug_bounds(mask_0).is_none());
+    assert!(vcx.debug_bounds(mask_1).is_none());
+    assert!(vcx.debug_bounds(mask_2).is_none());
+    assert!(vcx.debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR).is_none());
+
+    let kick_id = TrackId::new("trk_kick").unwrap_or_else(|e| panic!("{e}"));
+    let bass_id = TrackId::new("trk_bass").unwrap_or_else(|e| panic!("{e}"));
+    let keys_id = TrackId::new("trk_keys").unwrap_or_else(|e| panic!("{e}"));
+
+    let base_report = AcousticMetricsReport::new(
+        1,
+        9,
+        -15.5,
+        -13.2,
+        -1.2,
+        0,
+        vec![
+            TrackPeakMetric::new_detailed(kick_id.clone(), -3.0, -12.0, Some(-2.6), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(bass_id.clone(), -4.5, -13.0, Some(-4.1), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(keys_id.clone(), -8.0, -18.0, Some(-7.5), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+        ],
+        Vec::new(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let hot_masked_report = AcousticMetricsReport::new(
+        1,
+        9,
+        -12.3,
+        -10.1,
+        0.6,
+        14,
+        vec![
+            TrackPeakMetric::new_detailed(kick_id.clone(), 0.4, -9.0, Some(0.6), 14)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(bass_id.clone(), -4.2, -12.0, Some(-3.8), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(keys_id.clone(), -8.0, -18.0, Some(-7.5), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+        ],
+        vec![
+            LowEndMaskingAlert::new(
+                kick_id.clone(),
+                bass_id.clone(),
+                (40, 160),
+                1,
+                9,
+                "HPF sub bass or duck 80 Hz against kick",
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+            .with_spectral_details(Some(80.0), Some(-12.5))
+            .unwrap_or_else(|e| panic!("{e}")),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let remediated_report = AcousticMetricsReport::new(
+        1,
+        9,
+        -14.1,
+        -12.0,
+        -1.0,
+        0,
+        vec![
+            TrackPeakMetric::new_detailed(kick_id.clone(), -2.1, -11.0, Some(-1.8), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(bass_id.clone(), -5.0, -13.5, Some(-4.6), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+            TrackPeakMetric::new_detailed(keys_id.clone(), -8.0, -18.0, Some(-7.5), 0)
+                .unwrap_or_else(|e| panic!("{e}")),
+        ],
+        Vec::new(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    // 1. Begin preview branch and push hot+masked acoustic diff reports.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "@mixer bus drive + low-end lift".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    let renders_before_acoustic = view.read_with(vcx, |ws, _| ws.render_count());
+    backend
+        .set_preview_acoustic_reports(&hot_masked_report, Some(&base_report))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    // Single immutable SessionViewSnapshot drives both Zone 3 and Zone 4 with zero extra cx.notify() churn.
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_acoustic + 1,
+        "one acoustic SnapshotUpdated must trigger exactly one IsorWorkspace render for both Zone 3 and Zone 4"
+    );
+
+    // Verify Zone 4 Sticky A/B Diff Bar Δ LUFS / Δ dBTP + peak and masking warning badges.
+    assert!(vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(AB_ACOUSTIC_METRICS_SELECTOR).is_some());
+    assert!(vcx.debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR).is_some());
+    assert!(
+        vcx.debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+            .is_some()
+    );
+
+    let diff_state = view.read_with(vcx, |ws, _| ws.diff_bar_state());
+    assert!(diff_state.visible);
+    assert!(diff_state.has_peak_warning);
+    assert!(diff_state.has_low_end_masking_warning);
+    assert_eq!(diff_state.low_end_masking_count, 1);
+    assert_eq!(diff_state.clipping_tracks, vec![kick_id.clone()]);
+    assert_eq!(
+        diff_state.masking_tracks,
+        vec![kick_id.clone(), bass_id.clone()]
+    );
+    assert!(
+        diff_state
+            .lufs_delta
+            .is_some_and(|delta| (delta - 3.2).abs() < 0.05),
+        "expected Δ LUFS ~= +3.2 LU, got {:?}",
+        diff_state.lufs_delta
+    );
+    assert!(
+        diff_state
+            .true_peak_delta_dbtp
+            .is_some_and(|delta| (delta - 1.8).abs() < 0.05),
+        "expected Δ dBTP ~= +1.8 dB, got {:?}",
+        diff_state.true_peak_delta_dbtp
+    );
+    assert_eq!(
+        format_diff_acoustic_metrics(&diff_state),
+        "-12.3 LUFS (+3.2 LU) · Peak 0.6 dBTP (+1.8 dB) · 14 Clips"
+    );
+    assert_eq!(
+        format_peak_warning_badge(&diff_state).as_deref(),
+        Some("CLIPPING WARN: +0.6 dBTP · 14 clipped")
+    );
+    assert_eq!(
+        format_masking_warning_badge(&diff_state).as_deref(),
+        Some("LOW-END MASKING (40-160Hz): trk_kick <-> trk_bass @ 80Hz")
+    );
+
+    // Verify Zone 3 Mixer Console per-strip CLIP/LOW-END badges and Master strip clip badge simultaneously.
+    assert!(vcx.debug_bounds(clip_0).is_some());
+    assert!(vcx.debug_bounds(mask_0).is_some());
+    assert!(vcx.debug_bounds(clip_1).is_none());
+    assert!(vcx.debug_bounds(mask_1).is_some());
+    assert!(vcx.debug_bounds(clip_2).is_none());
+    assert!(vcx.debug_bounds(mask_2).is_none());
+    assert!(vcx.debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR).is_some());
+
+    // 120Hz lock-free RT telemetry updates while acoustic badges are visible MUST cause zero cx.notify() churn.
+    let renders_before_rt_burst = view.read_with(vcx, |ws, _| ws.render_count());
+    for step in 1..=60_u32 {
+        let ratio = (step as f32) / 60.0;
+        backend.mock_telemetry().set_rt_playing(true);
+        backend.mock_telemetry().set_track_meter(
+            0,
+            StereoPeakRms {
+                peak_l: 0.9 * ratio,
+                peak_r: 0.85 * ratio,
+                rms_l: 0.5 * ratio,
+                rms_r: 0.48 * ratio,
+            },
+        );
+        backend.mock_telemetry().set_master_meter(StereoPeakRms {
+            peak_l: 0.92 * ratio,
+            peak_r: 0.88 * ratio,
+            rms_l: 0.55 * ratio,
+            rms_r: 0.52 * ratio,
+        });
+    }
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_rt_burst,
+        "RT telemetry updates must never emit cx.notify() while acoustic diff badges are active"
+    );
+
+    // 2. Closed-loop remediation report clears all warning badges in-place while preview stays open.
+    let renders_before_remediation = view.read_with(vcx, |ws, _| ws.render_count());
+    backend
+        .set_preview_acoustic_reports(&remediated_report, Some(&base_report))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_remediation + 1
+    );
+
+    let clean_diff = view.read_with(vcx, |ws, _| ws.diff_bar_state());
+    assert!(clean_diff.visible);
+    assert!(!clean_diff.has_peak_warning);
+    assert!(!clean_diff.has_low_end_masking_warning);
+    assert_eq!(clean_diff.low_end_masking_count, 0);
+    assert!(clean_diff.clipping_tracks.is_empty());
+    assert!(clean_diff.masking_tracks.is_empty());
+    assert_eq!(
+        format_diff_acoustic_metrics(&clean_diff),
+        "-14.1 LUFS (+1.4 LU) · Peak -1.0 dBTP (+0.2 dB) · 0 Clips"
+    );
+    assert_eq!(format_peak_warning_badge(&clean_diff), None);
+    assert_eq!(format_masking_warning_badge(&clean_diff), None);
+    let remediated_snap = view.read_with(vcx, |ws, _| ws.snapshot().clone());
+
+    // 3. Re-populate hot+masked warnings, then AcceptPreview -> both Zone 3 and Zone 4 clear cleanly.
+    backend
+        .set_preview_acoustic_reports(&hot_masked_report, Some(&base_report))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.diff_bar_state().has_peak_warning));
+    assert!(view.read_with(vcx, |ws, _| {
+        ws.diff_bar_state().has_low_end_masking_warning
+    }));
+
+    let accept_bounds = vcx
+        .debug_bounds(AB_ACCEPT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-accept-btn"));
+    vcx.simulate_click(accept_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().pending_diff.is_none()));
+    let accepted_diff = view.read_with(vcx, |ws, _| ws.diff_bar_state());
+    assert!(!accepted_diff.visible);
+    assert!(!accepted_diff.has_peak_warning);
+    assert!(!accepted_diff.has_low_end_masking_warning);
+    assert!(accepted_diff.clipping_tracks.is_empty());
+    assert!(accepted_diff.masking_tracks.is_empty());
+    let accepted_snap = view.read_with(vcx, |ws, _| ws.snapshot().clone());
+
+    // 4. Begin a second preview branch with hot+masked warnings, then RevertPreview -> both zones clear cleanly.
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "@mixer second pass to revert".to_owned(),
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    backend
+        .set_preview_acoustic_reports(&hot_masked_report, Some(&base_report))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert!(view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(view.read_with(vcx, |ws, _| ws.diff_bar_state().has_peak_warning));
+    assert!(view.read_with(vcx, |ws, _| {
+        ws.diff_bar_state().has_low_end_masking_warning
+    }));
+
+    let revert_bounds = vcx
+        .debug_bounds(AB_REVERT_BTN_SELECTOR)
+        .unwrap_or_else(|| panic!("missing ab-revert-btn"));
+    vcx.simulate_click(revert_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(vcx, |ws, _| ws.has_sticky_ab_bar()));
+    assert!(view.read_with(vcx, |ws, _| ws.snapshot().pending_diff.is_none()));
+    let reverted_diff = view.read_with(vcx, |ws, _| ws.diff_bar_state());
+    assert!(!reverted_diff.visible);
+    assert!(!reverted_diff.has_peak_warning);
+    assert!(!reverted_diff.has_low_end_masking_warning);
+    assert!(reverted_diff.clipping_tracks.is_empty());
+    assert!(reverted_diff.masking_tracks.is_empty());
+    let reverted_snap = view.read_with(vcx, |ws, _| ws.snapshot().clone());
+
+    // 5. Confirm on fresh windows (free of gpui 0.2.2's retained Frame::debug_bounds map) that
+    // remediated, post-Accept, and post-Revert snapshots unmount every Zone 3 & Zone 4 warning badge.
+    let assert_fresh_workspace_cleared =
+        |cx: &mut TestAppContext, snapshot: SessionViewSnapshot, expect_diff_bar: bool| {
+            let fresh_backend = Arc::new(MockStudioBackend::new(snapshot.clone()));
+            let (_fresh_view, fresh_vcx): (Entity<IsorWorkspace>, &mut VisualTestContext) = cx
+                .add_window_view(|window, cx| {
+                    IsorWorkspace::from_arc(Arc::clone(&fresh_backend), snapshot, window, cx)
+                });
+            fresh_vcx.simulate_resize(size(px(1440.0), px(900.0)));
+            fresh_vcx.run_until_parked();
+
+            let tab_bounds = fresh_vcx
+                .debug_bounds("tab-mixer")
+                .unwrap_or_else(|| panic!("missing tab-mixer on fresh window"));
+            fresh_vcx.simulate_click(tab_bounds.center(), Modifiers::none());
+            fresh_vcx.run_until_parked();
+
+            assert!(
+                fresh_vcx
+                    .debug_bounds(MIXER_CONSOLE_ROOT_SELECTOR)
+                    .is_some()
+            );
+            assert!(fresh_vcx.debug_bounds(ZONE_4_CREW_DOCK_SELECTOR).is_some());
+            assert_eq!(
+                fresh_vcx.debug_bounds(STICKY_AB_BAR_SELECTOR).is_some(),
+                expect_diff_bar
+            );
+            assert_eq!(
+                fresh_vcx
+                    .debug_bounds(AB_ACOUSTIC_METRICS_SELECTOR)
+                    .is_some(),
+                expect_diff_bar
+            );
+            assert!(
+                fresh_vcx
+                    .debug_bounds(AB_PEAK_WARNING_BADGE_SELECTOR)
+                    .is_none()
+            );
+            assert!(
+                fresh_vcx
+                    .debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
+                    .is_none()
+            );
+            assert!(fresh_vcx.debug_bounds(clip_0).is_none());
+            assert!(fresh_vcx.debug_bounds(clip_1).is_none());
+            assert!(fresh_vcx.debug_bounds(clip_2).is_none());
+            assert!(fresh_vcx.debug_bounds(mask_0).is_none());
+            assert!(fresh_vcx.debug_bounds(mask_1).is_none());
+            assert!(fresh_vcx.debug_bounds(mask_2).is_none());
+            assert!(
+                fresh_vcx
+                    .debug_bounds(MIXER_MASTER_CLIP_BADGE_SELECTOR)
+                    .is_none()
+            );
+        };
+
+    assert_fresh_workspace_cleared(cx, remediated_snap, true);
+    assert_fresh_workspace_cleared(cx, accepted_snap, false);
+    assert_fresh_workspace_cleared(cx, reverted_snap, false);
 }
