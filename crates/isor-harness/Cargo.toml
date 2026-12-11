@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "mock-acp-agent"
+path = "src/bin/mock_acp_agent.rs"
+
 [dependencies]
 agent-client-protocol = { workspace = true }
 async-channel = { workspace = true }

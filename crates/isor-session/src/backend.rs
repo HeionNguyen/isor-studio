@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use isor_core::{DEFAULT_SAMPLE_RATE, RevisionId, SamplePos};
 use isor_protocol::{
-    AbSlot, ActionPill, ActionPillId, ActionPillTarget, AtomicTelemetryBank, AudioClipSnapshot,
-    BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge,
-    EngineTelemetrySnapshot, ExportFormat, ExportJob, FormatError, ImportJob, JobId, JobKind,
-    JobProgress, JobStage, JobStatus, LiveMidiMessage, MAX_TELEMETRY_TRACKS, McpMutationResult,
-    McpToolId, ProjectCommand, ProtocolError, QuickChoicePrompt, RealtimeTelemetryReader,
-    SessionViewSnapshot, StereoPeakRms, StudioBackendHandle, TransportMeta, TurnId, async_channel,
-    format_stem_filename, validate_role_isor_write_path,
+    AbSlot, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget, AtomicTelemetryBank,
+    AudioClipSnapshot, BackendEvent, CrewChatRequest, CrewRole, CrewTurnEvent,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge, EngineTelemetrySnapshot, ExportFormat, ExportJob,
+    FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage, JobStatus, LiveMidiMessage,
+    MAX_TELEMETRY_TRACKS, McpMutationResult, McpToolId, ProjectCommand, ProtocolError,
+    QuickChoicePrompt, QuickChoiceReply, RealtimeTelemetryReader, SessionViewSnapshot,
+    StereoPeakRms, StudioBackendHandle, TransportMeta, TurnId, async_channel, format_stem_filename,
+    validate_role_isor_write_path,
 };
 
 use crate::error::SessionError;
@@ -216,6 +217,9 @@ impl RealtimeTelemetryReader for SessionTelemetry {
 /// Maximum non-terminal `JobProgressUpdated` milestones emitted per job (reserving slot 25 for terminal status).
 const MAX_NON_TERMINAL_JOB_UPDATES: usize = 24;
 
+/// Maximum bounded ring capacity for recorded standalone crew/turn events in [`SessionBackend`].
+const MAX_RECORDED_CREW_EVENTS: usize = 4096;
+
 struct ActiveJobEntry {
     cancelled: Arc<AtomicBool>,
 }
@@ -245,6 +249,9 @@ struct BackendInner {
     active_jobs: BTreeMap<JobId, ActiveJobEntry>,
     action_pills: Vec<ActionPill>,
     quick_choices: Vec<QuickChoicePrompt>,
+    quick_choice_replies: VecDeque<QuickChoiceReply>,
+    cancelled_turns: VecDeque<Option<TurnId>>,
+    crew_turn_events: VecDeque<CrewTurnEvent>,
 }
 
 /// Atomic state, Action Pill metadata, and optional role-scoped staging path returned by a
@@ -486,6 +493,9 @@ impl SessionBackend {
                 active_jobs: BTreeMap::new(),
                 action_pills: Vec::new(),
                 quick_choices: Vec::new(),
+                quick_choice_replies: VecDeque::new(),
+                cancelled_turns: VecDeque::new(),
+                crew_turn_events: VecDeque::new(),
             })),
         }
     }
@@ -600,6 +610,76 @@ impl SessionBackend {
     #[must_use]
     pub fn recorded_quick_choices(&self) -> Vec<QuickChoicePrompt> {
         lock_unpoisoned(&self.inner).quick_choices.clone()
+    }
+
+    /// Allocates the next monotonic [`TurnId`] (`>= 1`).
+    #[must_use]
+    pub fn allocate_turn_id(&self) -> TurnId {
+        let raw = self.next_turn_id.fetch_add(1, Ordering::Relaxed).max(1);
+        TurnId::new(raw)
+    }
+
+    /// Returns the currently selected [`AcpHarnessKind`] (defaults to [`AcpHarnessKind::AgyAcp`]).
+    #[must_use]
+    pub fn selected_harness(&self) -> AcpHarnessKind {
+        lock_unpoisoned(&self.inner).store.selected_harness()
+    }
+
+    /// Records `event` and broadcasts [`BackendEvent::CrewTurn`] via `force_send` inside the state lock.
+    pub fn emit_crew_turn_event(&self, event: CrewTurnEvent) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if guard.crew_turn_events.len() >= MAX_RECORDED_CREW_EVENTS {
+            let _ = guard.crew_turn_events.pop_front();
+        }
+        guard.crew_turn_events.push_back(event.clone());
+        Self::broadcast(&mut guard, BackendEvent::CrewTurn(event));
+    }
+
+    /// Updates the selected [`AcpHarnessKind`] and broadcasts [`BackendEvent::HarnessSelected`]
+    /// via `force_send` inside the state lock.
+    pub fn emit_harness_selected(&self, harness: AcpHarnessKind) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.store.set_selected_harness(harness);
+        Self::broadcast(&mut guard, BackendEvent::HarnessSelected(harness));
+    }
+
+    /// Broadcasts [`BackendEvent::TurnStarted`] via `force_send` inside the state lock.
+    pub fn emit_turn_started(&self, turn_id: TurnId, role: CrewRole) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        Self::broadcast(&mut guard, BackendEvent::TurnStarted { turn_id, role });
+    }
+
+    /// Broadcasts [`BackendEvent::TurnCompleted`] via `force_send` inside the state lock.
+    pub fn emit_turn_completed(&self, turn_id: TurnId) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        Self::broadcast(&mut guard, BackendEvent::TurnCompleted { turn_id });
+    }
+
+    #[must_use]
+    pub fn recorded_quick_choice_replies(&self) -> Vec<QuickChoiceReply> {
+        lock_unpoisoned(&self.inner)
+            .quick_choice_replies
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn cancelled_turn_ids(&self) -> Vec<Option<TurnId>> {
+        lock_unpoisoned(&self.inner)
+            .cancelled_turns
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn recorded_crew_turn_events(&self) -> Vec<CrewTurnEvent> {
+        lock_unpoisoned(&self.inner)
+            .crew_turn_events
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Updates acoustic metrics on the active [`PreviewBranch`] and broadcasts `BackendEvent::SnapshotUpdated`.
@@ -1494,6 +1574,36 @@ impl StudioBackendHandle for SessionBackend {
             ProjectCommand::CancelJob { job_id } => {
                 return self.handle_cancel_job(job_id);
             }
+            ProjectCommand::SetAcpHarness(harness) => {
+                let mut guard = lock_unpoisoned(&self.inner);
+                let _ = guard
+                    .store
+                    .apply_command(ProjectCommand::SetAcpHarness(harness))?;
+                Self::broadcast(&mut guard, BackendEvent::HarnessSelected(harness));
+                return Ok(());
+            }
+            ProjectCommand::SelectQuickChoice(reply) => {
+                let mut guard = lock_unpoisoned(&self.inner);
+                let _ = guard
+                    .store
+                    .apply_command(ProjectCommand::SelectQuickChoice(reply.clone()))?;
+                if guard.quick_choice_replies.len() >= MAX_RECORDED_CREW_EVENTS {
+                    let _ = guard.quick_choice_replies.pop_front();
+                }
+                guard.quick_choice_replies.push_back(reply);
+                return Ok(());
+            }
+            ProjectCommand::CancelCrewTurn { turn_id } => {
+                let mut guard = lock_unpoisoned(&self.inner);
+                let _ = guard
+                    .store
+                    .apply_command(ProjectCommand::CancelCrewTurn { turn_id })?;
+                if guard.cancelled_turns.len() >= MAX_RECORDED_CREW_EVENTS {
+                    let _ = guard.cancelled_turns.pop_front();
+                }
+                guard.cancelled_turns.push_back(turn_id);
+                return Ok(());
+            }
             other => {
                 let (plan, sync_guard) = {
                     let mut guard = lock_unpoisoned(&self.inner);
@@ -1560,7 +1670,7 @@ impl StudioBackendHandle for SessionBackend {
         let role = req.explicit_target.unwrap_or(CrewRole::Producer);
 
         let mut guard = lock_unpoisoned(&self.inner);
-        let turn_id = TurnId(self.next_turn_id.fetch_add(1, Ordering::Relaxed));
+        let turn_id = self.allocate_turn_id();
         Self::broadcast(&mut guard, BackendEvent::TurnStarted { turn_id, role });
         Ok(turn_id)
     }
@@ -1622,14 +1732,16 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
             updates_ab_slot: true,
             seek_pos: None,
         },
-        ProjectCommand::SendLiveMidi { .. } | ProjectCommand::SaveProject { .. } => {
-            CommandSyncFlags {
-                updates_graphs: false,
-                updates_transport: false,
-                updates_ab_slot: false,
-                seek_pos: None,
-            }
-        }
+        ProjectCommand::SendLiveMidi { .. }
+        | ProjectCommand::SaveProject { .. }
+        | ProjectCommand::SetAcpHarness(_)
+        | ProjectCommand::SelectQuickChoice(_)
+        | ProjectCommand::CancelCrewTurn { .. } => CommandSyncFlags {
+            updates_graphs: false,
+            updates_transport: false,
+            updates_ab_slot: false,
+            seek_pos: None,
+        },
         _ => CommandSyncFlags {
             updates_graphs: true,
             updates_transport: false,

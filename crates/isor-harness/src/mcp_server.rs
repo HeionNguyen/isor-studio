@@ -12,7 +12,7 @@ use isor_core::{BarBeat, Scale, Tick, TrackId};
 use isor_protocol::{
     ActionPillTarget, AnalysisBounceMetricsArgs, CatalogSearchPluginsArgs,
     CatalogSearchSamplesArgs, ChordSetProgressionArgs, CompiledMidiClip, CoreRackSpec, CrewRole,
-    FormatError, ISOR_SCORE_V1_HEADER, InspectRangeArgs, InspectRangeResult,
+    CrewTurnEvent, FormatError, ISOR_SCORE_V1_HEADER, InspectRangeArgs, InspectRangeResult,
     ListStarterPresetsArgs, LoopRange, MAX_MIDI_VELOCITY, MIN_MIDI_VELOCITY, MIXER_TOML_FILE,
     MacroTargetDevice, MacroTargetRef, McpToolId, MixerConfigureRoutingArgs, MixerSendSpec,
     MixerSetStripsArgs, MixerWriteAutomationArgs, ProtocolError, RACKS_DIR, RackConfigureChainArgs,
@@ -275,6 +275,7 @@ pub struct RoleScopedMcpServer {
     backend: Arc<SessionBackend>,
     catalog: Arc<McpCatalogStore>,
     turn_id: Option<TurnId>,
+    shared_turn_id: Option<Arc<AtomicU64>>,
 }
 
 impl RoleScopedMcpServer {
@@ -286,6 +287,7 @@ impl RoleScopedMcpServer {
             backend,
             catalog: Arc::new(McpCatalogStore::with_builtin_defaults()),
             turn_id: None,
+            shared_turn_id: None,
         }
     }
 
@@ -301,6 +303,7 @@ impl RoleScopedMcpServer {
             backend,
             catalog,
             turn_id: None,
+            shared_turn_id: None,
         }
     }
 
@@ -310,6 +313,23 @@ impl RoleScopedMcpServer {
     pub const fn with_turn_id(mut self, turn_id: Option<TurnId>) -> Self {
         self.turn_id = turn_id;
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_shared_turn_id(mut self, shared_turn_id: Arc<AtomicU64>) -> Self {
+        self.shared_turn_id = Some(shared_turn_id);
+        self
+    }
+
+    #[must_use]
+    fn effective_turn_id(&self) -> Option<TurnId> {
+        if self.turn_id.is_some() {
+            return self.turn_id;
+        }
+        self.shared_turn_id.as_ref().and_then(|cell| {
+            let raw = cell.load(Ordering::Acquire);
+            (raw != 0).then(|| TurnId::new(raw))
+        })
     }
 
     #[must_use]
@@ -520,7 +540,7 @@ impl RoleScopedMcpServer {
         &self,
         args: ReportQuickChoicesArgs,
     ) -> Result<CallToolResponse, ErrorData> {
-        let prompt = match args.into_prompt(self.turn_id, self.authoritative_role) {
+        let prompt = match args.into_prompt(self.effective_turn_id(), self.authoritative_role) {
             Ok(p) => p,
             Err(err) => {
                 return map_protocol_error(
@@ -530,6 +550,8 @@ impl RoleScopedMcpServer {
             }
         };
         self.backend.emit_quick_choices(prompt.clone());
+        self.backend
+            .emit_crew_turn_event(CrewTurnEvent::QuickChoiceRequested(prompt.clone()));
         let res = ReportQuickChoicesResult {
             delivered: true,
             prompt,
@@ -551,7 +573,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::SessionSetGlobals,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let mut next = state.clone();
                 let mut changes = Vec::new();
@@ -604,7 +626,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::SectionUpsertMap,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let next = state.with_upserted_section_map(&args.sections)?;
                 let min_bar = args.sections.iter().map(|s| s.bar_start).min().unwrap_or(1);
@@ -653,7 +675,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::ChordSetProgression,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let beats_per_bar = state.time_signature().numerator();
                 let (end_bar_excl, events) = args.parse_events(beats_per_bar)?;
@@ -696,7 +718,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::TrackManageRoster,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let mut next = state.clone();
                 let mut focus_track: Option<TrackId> = None;
@@ -911,7 +933,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::ScoreWriteClip,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let note_count = u32::try_from(compiled_clip.notes.len()).unwrap_or(u32::MAX);
                 let next = state.with_upserted_midi_clip(&track_id, compiled_clip)?;
@@ -969,7 +991,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::ScoreTransformClip,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let trk = state
                     .track(&args.track_id)
@@ -1316,7 +1338,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::ScoreDeleteClip,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let trk = state
                     .track(&args.track_id)
@@ -1404,7 +1426,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::RackConfigureChain,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let trk = state
                     .track(&args.track_id)
@@ -1487,7 +1509,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::RackSetParamsAndMacros,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let trk = state
                     .track(&args.track_id)
@@ -1606,7 +1628,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::MixerSetStrips,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let mut next = state.clone();
                 let mut first_track: Option<TrackId> = None;
@@ -1670,7 +1692,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::MixerConfigureRouting,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let mut next = state.clone();
                 let mut focus_track: Option<TrackId> = None;
@@ -1754,7 +1776,7 @@ impl RoleScopedMcpServer {
         let res = self.backend.apply_preview_mutation(
             self.authoritative_role,
             McpToolId::MixerWriteAutomation,
-            self.turn_id,
+            self.effective_turn_id(),
             |state| {
                 let lane = args.to_lane_snapshot()?;
                 let point_count = lane.points.len();
@@ -2020,6 +2042,7 @@ pub struct McpSocketCluster {
     backend: Arc<SessionBackend>,
     catalog: Arc<McpCatalogStore>,
     sockets: [(CrewRole, PathBuf); 4],
+    active_turn_id: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
     active_tokens: Arc<Mutex<BTreeMap<u64, RunningServiceCancellationToken>>>,
     accept_handles: Vec<JoinHandle<()>>,
@@ -2082,6 +2105,7 @@ impl McpSocketCluster {
         let active_tokens: Arc<Mutex<BTreeMap<u64, RunningServiceCancellationToken>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let next_conn_id = Arc::new(AtomicU64::new(1));
+        let active_turn_id = Arc::new(AtomicU64::new(0));
 
         let mut rollback = PartialClusterBindGuard {
             armed: true,
@@ -2109,7 +2133,8 @@ impl McpSocketCluster {
                 *role,
                 Arc::clone(&backend),
                 Arc::clone(&catalog),
-            );
+            )
+            .with_shared_turn_id(Arc::clone(&active_turn_id));
             let tokens = Arc::clone(&active_tokens);
             let conn_seq = Arc::clone(&next_conn_id);
             let rx = shutdown_rx.clone();
@@ -2128,6 +2153,7 @@ impl McpSocketCluster {
             backend,
             catalog,
             sockets,
+            active_turn_id,
             shutdown_tx,
             active_tokens,
             accept_handles,
@@ -2177,6 +2203,21 @@ impl McpSocketCluster {
             Arc::clone(&self.backend),
             Arc::clone(&self.catalog),
         )
+        .with_shared_turn_id(Arc::clone(&self.active_turn_id))
+    }
+
+    /// Sets or clears the active Studio Crew [`TurnId`] stamped onto emitted [`isor_protocol::ActionPill`]s
+    /// and [`isor_protocol::QuickChoicePrompt`]s across all 4 role sockets.
+    pub fn set_active_turn_id(&self, turn_id: Option<TurnId>) {
+        let raw = turn_id.map_or(0, TurnId::as_u64);
+        self.active_turn_id.store(raw, Ordering::Release);
+    }
+
+    /// Reads the currently active Studio Crew [`TurnId`] attached to this cluster.
+    #[must_use]
+    pub fn active_turn_id(&self) -> Option<TurnId> {
+        let raw = self.active_turn_id.load(Ordering::Acquire);
+        (raw != 0).then(|| TurnId::new(raw))
     }
 
     /// Signals shutdown, cancels all live `rmcp` sessions, awaits task exit within a bounded
