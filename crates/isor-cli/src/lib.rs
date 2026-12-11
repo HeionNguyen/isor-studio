@@ -12,6 +12,7 @@ use rmcp::model::{
 use rmcp::service::{RoleClient, RunningService, ServiceError, ServiceExt};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 /// Exit code returned for valid commands.
@@ -190,6 +191,10 @@ pub enum Commands {
     /// Invoke an MCP tool by wire name with optional JSON object arguments.
     #[command(name = "call")]
     Call(CallArgs),
+
+    /// Bidirectionally bridge raw MCP JSON-RPC frames between stdio and the session Unix socket.
+    #[command(name = "mcp-stdio")]
+    McpStdio,
 }
 
 /// Arguments for `isor-cli call <tool_name> [--args <json>]`.
@@ -248,11 +253,94 @@ pub fn parse_tool_args_object(
     }
 }
 
+/// Bidirectionally copies raw MCP JSON-RPC frames between `input`/`output` (such as
+/// `tokio::io::stdin()` and `tokio::io::stdout()`) and a connected [`UnixStream`] until EOF.
+pub async fn bridge_mcp_stream<R, W>(
+    stream: UnixStream,
+    mut input: R,
+    mut output: W,
+) -> Result<(), CliError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (mut sock_read, mut sock_write) = stream.into_split();
+
+    let client_to_socket = async {
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            let n = input
+                .read(&mut buf)
+                .await
+                .map_err(|err| CliError::McpTransport(format!("stdio read error: {err}")))?;
+            if n == 0 {
+                break;
+            }
+            sock_write
+                .write_all(&buf[..n])
+                .await
+                .map_err(|err| CliError::McpTransport(format!("socket write error: {err}")))?;
+            sock_write
+                .flush()
+                .await
+                .map_err(|err| CliError::McpTransport(format!("socket flush error: {err}")))?;
+        }
+        let _ = sock_write.shutdown().await;
+        Ok::<(), CliError>(())
+    };
+
+    let socket_to_client = async {
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            let n = sock_read
+                .read(&mut buf)
+                .await
+                .map_err(|err| CliError::McpTransport(format!("socket read error: {err}")))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(err) = output.write_all(&buf[..n]).await {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(CliError::McpTransport(format!("stdio write error: {err}")));
+            }
+            if let Err(err) = output.flush().await {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(CliError::McpTransport(format!("stdio flush error: {err}")));
+            }
+        }
+        if let Err(err) = output.flush().await
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(CliError::McpTransport(format!("stdio flush error: {err}")));
+        }
+        Ok::<(), CliError>(())
+    };
+
+    tokio::pin!(client_to_socket);
+    tokio::pin!(socket_to_client);
+
+    tokio::select! {
+        c2s_res = &mut client_to_socket => {
+            c2s_res?;
+            socket_to_client.await?;
+        }
+        s2c_res = &mut socket_to_client => {
+            s2c_res?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Connects to the Unix-socket MCP server, executes `cli.command`, formats deterministic output,
 /// and cancels the `rmcp` client cleanly on every exit path.
 pub async fn execute_cli(cli: &Cli) -> Result<String, CliError> {
     let pre_parsed_args = match &cli.command {
-        Commands::ListTools => None,
+        Commands::ListTools | Commands::McpStdio => None,
         Commands::Call(call_args) => Some(parse_tool_args_object(
             &call_args.tool_name,
             call_args.args.as_deref(),
@@ -267,6 +355,11 @@ pub async fn execute_cli(cli: &Cli) -> Result<String, CliError> {
                 path: socket_path.clone(),
                 source,
             })?;
+
+    if matches!(cli.command, Commands::McpStdio) {
+        bridge_mcp_stream(stream, tokio::io::stdin(), tokio::io::stdout()).await?;
+        return Ok(String::new());
+    }
 
     let client_cfg = ClientConfig::new(
         ClientCapabilities::default(),
@@ -317,20 +410,27 @@ where
         }
     };
 
+    let is_mcp_stdio = matches!(cli.command, Commands::McpStdio);
     match execute_cli(&cli).await {
         Ok(output) => {
-            if writeln!(stdout, "{output}").is_err() {
-                return EXIT_RUNTIME_ERROR;
+            if !is_mcp_stdio {
+                if writeln!(stdout, "{output}").is_err() {
+                    return EXIT_RUNTIME_ERROR;
+                }
+                let _ = stdout.flush();
             }
             EXIT_OK
         }
         Err(err) => {
             let code = err.exit_code();
             let _ = writeln!(stderr, "error: {err}");
+            let _ = stderr.flush();
             if cli.json
+                && !is_mcp_stdio
                 && let Ok(json_err) = serde_json::to_string_pretty(&err.to_json_value())
             {
                 let _ = writeln!(stdout, "{json_err}");
+                let _ = stdout.flush();
             }
             code
         }
@@ -404,6 +504,7 @@ async fn run_connected_command(
 
             format_call_result_output(&call_args.tool_name, &result, cli.json)
         }
+        Commands::McpStdio => Ok(String::new()),
     }
 }
 
