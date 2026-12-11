@@ -10,10 +10,10 @@ use isor_protocol::{
     AudioClipSnapshot, BackendEvent, CrewChatRequest, CrewRole, CrewTurnEvent,
     DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge, EngineTelemetrySnapshot, ExportFormat, ExportJob,
     FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage, JobStatus, LiveMidiMessage,
-    MAX_TELEMETRY_TRACKS, McpMutationResult, McpToolId, ProjectCommand, ProtocolError,
-    QuickChoicePrompt, QuickChoiceReply, RealtimeTelemetryReader, SessionViewSnapshot,
-    StereoPeakRms, StudioBackendHandle, TransportMeta, TurnId, async_channel, format_stem_filename,
-    validate_role_isor_write_path,
+    MAX_TELEMETRY_TRACKS, McpMutationResult, McpToolId, PreviewAcousticUpdate, ProjectCommand,
+    ProtocolError, QuickChoicePrompt, QuickChoiceReply, RealtimeTelemetryReader,
+    SessionViewSnapshot, SieveAcousticAlert, StereoPeakRms, StudioBackendHandle, TransportMeta,
+    TurnId, async_channel, format_stem_filename, validate_role_isor_write_path,
 };
 
 use crate::error::SessionError;
@@ -252,6 +252,7 @@ struct BackendInner {
     quick_choice_replies: VecDeque<QuickChoiceReply>,
     cancelled_turns: VecDeque<Option<TurnId>>,
     crew_turn_events: VecDeque<CrewTurnEvent>,
+    latest_acoustic_alerts: Option<(RevisionId, Vec<SieveAcousticAlert>)>,
 }
 
 /// Atomic state, Action Pill metadata, and optional role-scoped staging path returned by a
@@ -496,6 +497,7 @@ impl SessionBackend {
                 quick_choice_replies: VecDeque::new(),
                 cancelled_turns: VecDeque::new(),
                 crew_turn_events: VecDeque::new(),
+                latest_acoustic_alerts: None,
             })),
         }
     }
@@ -568,6 +570,24 @@ impl SessionBackend {
             guard.store.revision_id(),
             guard.store.has_pending_preview(),
         )
+    }
+
+    /// Atomically reads `(preview_or_base_state, base_state_if_preview_active, revision_id, has_pending_preview)`
+    /// under a single short lock so offline acoustic analysis can compare `PreviewB` against `OriginalA`
+    /// after releasing `self.inner`.
+    #[must_use]
+    pub fn preview_and_base_states(
+        &self,
+    ) -> (SessionState, Option<SessionState>, RevisionId, bool) {
+        let guard = lock_unpoisoned(&self.inner);
+        let has_pending_preview = guard.store.has_pending_preview();
+        let active = guard.store.preview_or_base_state().clone();
+        let base = if has_pending_preview {
+            Some(guard.store.base_state().clone())
+        } else {
+            None
+        };
+        (active, base, guard.store.revision_id(), has_pending_preview)
     }
 
     #[must_use]
@@ -695,6 +715,7 @@ impl SessionBackend {
             true_peak_dbtp,
             clipped_samples,
         )?;
+        guard.latest_acoustic_alerts = None;
         Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
         Ok(())
     }
@@ -712,11 +733,106 @@ impl SessionBackend {
             true_peak_dbtp,
             clipped_samples,
         )? {
+            guard.latest_acoustic_alerts = None;
             Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Applies a validated [`PreviewAcousticUpdate`] to the active [`PreviewBranch`] and
+    /// broadcasts `BackendEvent::SnapshotUpdated`.
+    pub fn set_preview_acoustic_update(
+        &self,
+        update: PreviewAcousticUpdate,
+    ) -> Result<(), ProtocolError> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let snap = guard.store.set_preview_acoustic_update(update)?;
+        guard.latest_acoustic_alerts = None;
+        Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+        Ok(())
+    }
+
+    /// Applies a validated [`PreviewAcousticUpdate`] if a [`PreviewBranch`] is pending,
+    /// returning `Ok(false)` otherwise.
+    pub fn update_preview_acoustic_update_if_active(
+        &self,
+        update: PreviewAcousticUpdate,
+    ) -> Result<bool, ProtocolError> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if let Some(snap) = guard
+            .store
+            .update_preview_acoustic_update_if_active(update)?
+        {
+            guard.latest_acoustic_alerts = None;
+            Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Atomically commits offline acoustic analysis results for `expected_revision`.
+    ///
+    /// - Validates `preview_update` (if present) and every alert before acquiring `self.inner`.
+    /// - If a concurrent mutation already advanced `revision_id` past `expected_revision`,
+    ///   returns `Ok(false)` without overwriting newer state or alerts.
+    /// - If `preview_update` is `Some(upd)` and a preview branch is active, applies `upd`
+    ///   (advancing `revision_id` to `new_rev`), broadcasts `BackendEvent::SnapshotUpdated`
+    ///   via `force_send`, caches `latest_acoustic_alerts` at `new_rev`, and returns `Ok(true)`.
+    /// - Otherwise (no preview active or `preview_update` is `None`), caches `latest_acoustic_alerts`
+    ///   at `expected_revision` and returns `Ok(true)`.
+    pub fn record_acoustic_analysis_result(
+        &self,
+        expected_revision: RevisionId,
+        preview_update: Option<PreviewAcousticUpdate>,
+        alerts: Vec<SieveAcousticAlert>,
+    ) -> Result<bool, ProtocolError> {
+        let normalized_update = preview_update
+            .map(PreviewAcousticUpdate::normalized)
+            .transpose()?;
+        for alert in &alerts {
+            alert.validate()?;
+        }
+
+        let mut guard = lock_unpoisoned(&self.inner);
+        let current_rev = guard.store.revision_id();
+        if current_rev != expected_revision {
+            return Ok(false);
+        }
+
+        if let Some(upd) = normalized_update
+            && guard.store.has_pending_preview()
+        {
+            let snap = guard.store.set_preview_acoustic_update(upd)?;
+            let new_rev = snap.revision_id;
+            guard.latest_acoustic_alerts = Some((new_rev, alerts));
+            Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
+            return Ok(true);
+        }
+
+        guard.latest_acoustic_alerts = Some((current_rev, alerts));
+        Ok(true)
+    }
+
+    /// Returns cached acoustic alerts only when their bound `RevisionId` matches the current
+    /// session revision, preventing stale alerts from leaking across mutations.
+    #[must_use]
+    pub fn latest_acoustic_alerts(&self) -> Vec<SieveAcousticAlert> {
+        let guard = lock_unpoisoned(&self.inner);
+        let current_rev = guard.store.revision_id();
+        match guard.latest_acoustic_alerts {
+            Some((rev, ref alerts)) if rev == current_rev => alerts.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Caches acoustic alerts for the current session revision (for deterministic tests and direct updates).
+    pub fn set_latest_acoustic_alerts_for_current_revision(&self, alerts: Vec<SieveAcousticAlert>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let rev = guard.store.revision_id();
+        guard.latest_acoustic_alerts = Some((rev, alerts));
     }
 
     /// Executes a Studio Crew preview mutation inside a single synchronous critical section:
@@ -802,6 +918,7 @@ impl SessionBackend {
                 staged_file_recorded,
             )?;
 
+            guard.latest_acoustic_alerts = None;
             guard.action_pills.push(pill.clone());
             let sync_plan = if self.engine_bridge.is_some() {
                 EngineSyncPlan {
@@ -1004,6 +1121,7 @@ impl SessionBackend {
                         &stem_label,
                         clip,
                     )?;
+                    guard.latest_acoustic_alerts = None;
                     let sync_plan = if self.engine_bridge.is_some() {
                         EngineSyncPlan {
                             graphs: Some((
@@ -1092,6 +1210,7 @@ impl SessionBackend {
                         &stem_label,
                         final_clip,
                     )?;
+                    guard.latest_acoustic_alerts = None;
                     let sync_plan = if self.engine_bridge.is_some() {
                         EngineSyncPlan {
                             graphs: Some((
@@ -1528,6 +1647,7 @@ impl StudioBackendHandle for SessionBackend {
                         self.telemetry.set_rt_playing(false);
                     }
                     let snap = guard.store.install_opened_project(path, loaded);
+                    guard.latest_acoustic_alerts = None;
                     let sync_plan = if self.engine_bridge.is_some() {
                         EngineSyncPlan {
                             graphs: Some((
@@ -1562,6 +1682,7 @@ impl StudioBackendHandle for SessionBackend {
                 let mut guard = lock_unpoisoned(&self.inner);
                 if guard.open_epoch == captured_epoch {
                     let snap = guard.store.mark_project_saved(path);
+                    guard.latest_acoustic_alerts = None;
                     Self::broadcast(&mut guard, BackendEvent::SnapshotUpdated(snap));
                 }
             }
@@ -1609,6 +1730,7 @@ impl StudioBackendHandle for SessionBackend {
                     let mut guard = lock_unpoisoned(&self.inner);
                     let sync_kind = classify_command(&other);
                     let snap = guard.store.apply_command(other)?;
+                    guard.latest_acoustic_alerts = None;
 
                     if self.engine_bridge.is_none() {
                         if let Some(pos) = sync_kind.seek_pos {
