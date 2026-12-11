@@ -2,6 +2,7 @@
 //! protocols, lock-free telemetry traits, and `MockStudioBackend` for headless verification.
 
 pub mod commands;
+pub mod crew;
 pub mod format;
 pub mod mcp;
 pub mod media;
@@ -19,6 +20,7 @@ pub use commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId, validate_role_isor_write_path,
 };
+pub use crew::*;
 pub use format::{
     ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipTomlDto,
     CACHE_DIR, CURRENT_SCHEMA_VERSION, ChordTrackTomlDto, FormatError, FxDeviceTomlDto,
@@ -30,7 +32,7 @@ pub use format::{
     TrackTomlDto, round_bpm, round_db_f32, round_norm_f32, round_norm_f64,
     validate_relative_isor_path,
 };
-pub use isor_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+pub use isor_core::*;
 pub use mcp::{
     AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget, AnalysisBounceMetricsArgs,
     CatalogSearchPluginsArgs, CatalogSearchPluginsResult, CatalogSearchSamplesArgs,

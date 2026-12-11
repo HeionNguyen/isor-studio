@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::crew::{AcpHarnessKind, CrewTurnEvent, QuickChoiceReply};
 use crate::format::{
     FormatError, MIXER_TOML_FILE, RACKS_DIR, SCORES_DIR, SESSION_TOML_FILE,
     validate_relative_isor_path,
@@ -234,11 +235,55 @@ pub fn validate_role_isor_write_path(role: CrewRole, rel_path: &str) -> Result<(
     Ok(())
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct RawCrewChatRequest {
+    prompt: String,
+    #[serde(default)]
+    explicit_target: Option<CrewRole>,
+}
+
 /// Request submitted from Zone 4 Studio Crew Dock to `isor-harness`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawCrewChatRequest")]
 pub struct CrewChatRequest {
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_target: Option<CrewRole>,
+}
+
+impl CrewChatRequest {
+    pub fn new(
+        prompt: impl Into<String>,
+        explicit_target: Option<CrewRole>,
+    ) -> Result<Self, FormatError> {
+        let prompt = prompt.into();
+        if prompt.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "crew_chat_request.prompt",
+            });
+        }
+        Ok(Self {
+            prompt,
+            explicit_target,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.prompt.trim().is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "crew_chat_request.prompt",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<RawCrewChatRequest> for CrewChatRequest {
+    type Error = FormatError;
+
+    fn try_from(raw: RawCrewChatRequest) -> Result<Self, Self::Error> {
+        Self::new(raw.prompt, raw.explicit_target)
+    }
 }
 
 /// Non-blocking mutation commands dispatched from GPUI or MCP/CLI to the Backend control plane.
@@ -450,6 +495,13 @@ pub enum ProjectCommand {
     SaveProject {
         path: PathBuf,
     },
+
+    // --- ACP Harness & Studio Crew Control Plane (Slice 07) ---
+    SetAcpHarness(AcpHarnessKind),
+    SelectQuickChoice(QuickChoiceReply),
+    CancelCrewTurn {
+        turn_id: Option<TurnId>,
+    },
 }
 
 /// Asynchronous events pushed from Backend to GPUI background subscribers.
@@ -462,4 +514,6 @@ pub enum BackendEvent {
     Diagnostic { message: String },
     ActionPillAdded(ActionPill),
     QuickChoicesReported(QuickChoicePrompt),
+    CrewTurn(CrewTurnEvent),
+    HarnessSelected(AcpHarnessKind),
 }
