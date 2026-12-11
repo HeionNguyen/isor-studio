@@ -866,3 +866,281 @@ async fn zero_orphan_processes_on_explicit_shutdown_and_raw_drop() {
     }
     let _ = std::fs::remove_dir_all(&proj_dir);
 }
+
+#[tokio::test]
+async fn raw_drop_studio_crew_backend_reaps_subprocesses_grandchildren_and_sockets() {
+    let proj_dir = temp_project_dir("raw-drop-crew");
+    let grandchild_dir = proj_dir.join("grandchildren");
+    std::fs::create_dir_all(&grandchild_dir).expect("create grandchild pid dir");
+    let session = open_saved_session_backend(&proj_dir);
+
+    let harness_cfg = AcpHarnessConfig::for_kind(AcpHarnessKind::AgyAcp)
+        .with_command_override(
+            mock_agent_bin(),
+            vec![
+                "--grandchild-dir".to_owned(),
+                grandchild_dir.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect("override mock-acp-agent with --grandchild-dir");
+
+    let crew = StudioCrewBackend::boot(
+        Arc::clone(&session),
+        StudioCrewConfig::new(harness_cfg)
+            .with_mcp_bridge_exe(mock_agent_bin())
+            .with_warm_producer_on_boot(true),
+    )
+    .await
+    .expect("boot StudioCrewBackend");
+    let events_rx = crew.subscribe_events();
+
+    // Also spawn `@composer` via a direct turn, then start an in-flight `@producer` permission turn
+    // so raw `drop(crew)` exercises active worker loop + live child PIDs + live grandchild PIDs + sockets.
+    let t_composer = crew
+        .submit_chat_turn(CrewChatRequest::new("@composer Write a 4-bar lead motif", None).unwrap())
+        .expect("submit @composer turn");
+    let _ = wait_for_turn_completed(&events_rx, t_composer, Duration::from_secs(5)).await;
+
+    let t_inflight = crew
+        .submit_chat_turn(
+            CrewChatRequest::new("Please request_permission before changing tempo", None).unwrap(),
+        )
+        .expect("submit in-flight permission turn");
+    let _ = wait_for_quick_choice_prompt(&events_rx, t_inflight, Duration::from_secs(5)).await;
+    assert_eq!(
+        crew.orchestrator().active_cluster_turn_id(),
+        Some(t_inflight)
+    );
+
+    let runtime_dir = crew.runtime_dir().to_path_buf();
+    let sock_paths: Vec<PathBuf> = [
+        CrewRole::Producer,
+        CrewRole::Composer,
+        CrewRole::Sound,
+        CrewRole::Mixer,
+    ]
+    .into_iter()
+    .map(|role| crew.socket_path(role).to_path_buf())
+    .collect();
+    for sock in &sock_paths {
+        assert!(sock.exists(), "expected socket {} to exist", sock.display());
+    }
+
+    let child_pids: Vec<u32> = crew.active_pids().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(child_pids.len(), 2, "expected warm @producer and @composer");
+
+    let mut grandchild_pids = Vec::new();
+    for role_slug in ["producer", "composer"] {
+        let pid_path = grandchild_dir.join(format!("{role_slug}.grandchild.pid"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_path.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let raw = std::fs::read_to_string(&pid_path).expect("read grandchild pid file");
+        let gpid: u32 = raw.trim().parse().expect("parse grandchild pid");
+        assert!(
+            !is_pid_reaped_esrch(gpid),
+            "grandchild pid {gpid} should be alive before drop"
+        );
+        grandchild_pids.push(gpid);
+    }
+
+    // Drop `StudioCrewBackend` directly WITHOUT awaiting `crew.shutdown().await`.
+    drop(crew);
+
+    for pid in child_pids {
+        assert!(
+            wait_for_pid_esrch(pid, Duration::from_secs(2)).await,
+            "ACP child pid {pid} survived raw StudioCrewBackend drop!"
+        );
+    }
+    for gpid in grandchild_pids {
+        assert!(
+            wait_for_pid_esrch(gpid, Duration::from_secs(2)).await,
+            "ACP grandchild pid {gpid} survived raw StudioCrewBackend drop!"
+        );
+    }
+    for sock in &sock_paths {
+        assert!(
+            !sock.exists(),
+            "socket {} leaked after raw StudioCrewBackend drop!",
+            sock.display()
+        );
+    }
+    assert!(
+        !runtime_dir.exists(),
+        "temp runtime_dir {} leaked after raw StudioCrewBackend drop!",
+        runtime_dir.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+#[tokio::test]
+async fn scoped_turn_cancel_foreign_quick_choice_rejection_and_shared_cluster_turn_id() {
+    let proj_dir = temp_project_dir("scoped-cancel-qc");
+    let session = open_saved_session_backend(&proj_dir);
+
+    let harness_cfg = AcpHarnessConfig::for_kind(AcpHarnessKind::AgyAcp)
+        .with_command_override(mock_agent_bin(), Vec::new())
+        .expect("override mock-acp-agent");
+    let crew = StudioCrewBackend::boot(
+        Arc::clone(&session),
+        StudioCrewConfig::new(harness_cfg).with_mcp_bridge_exe(mock_agent_bin()),
+    )
+    .await
+    .expect("boot StudioCrewBackend");
+    let events_rx = crew.subscribe_events();
+
+    // 1. Start `turn_1` (blocks non-blockingly on ACP `RequestPermissionRequest`) and queue `turn_2` behind it.
+    let turn_1 = crew
+        .submit_chat_turn(
+            CrewChatRequest::new("Please request_permission before changing tempo", None).unwrap(),
+        )
+        .expect("submit turn_1");
+    let _ = wait_for_quick_choice_prompt(&events_rx, turn_1, Duration::from_secs(5)).await;
+    assert_eq!(crew.orchestrator().active_cluster_turn_id(), Some(turn_1));
+
+    let turn_2 = crew
+        .submit_chat_turn(CrewChatRequest::new("Change tempo to 132 BPM", None).unwrap())
+        .expect("queue turn_2");
+
+    // 2. Cancelling an unrelated/unknown TurnId AND cancelling queued `turn_2` must NOT cancel active `turn_1`.
+    crew.send_command(ProjectCommand::CancelCrewTurn {
+        turn_id: Some(TurnId::new(999_999)),
+    })
+    .expect("cancel unknown turn_id");
+    crew.send_command(ProjectCommand::CancelCrewTurn {
+        turn_id: Some(turn_2),
+    })
+    .expect("cancel queued turn_2");
+
+    // 3. Clicking a foreign/unrecognized Quick-Choice option ID (e.g. from an advisory MCP prompt)
+    //    must return `false` and leave `turn_1`'s pending ACP permission request intact!
+    let foreign_reply = QuickChoiceReply::new(
+        Some(turn_1),
+        CrewRole::Producer,
+        "choice_foreign_mcp_chip",
+        "Unrelated Vibe Chip",
+    )
+    .expect("valid foreign QuickChoiceReply");
+    assert!(
+        !crew.orchestrator().resolve_quick_choice(&foreign_reply),
+        "foreign option_id must not resolve pending ACP permission prompt"
+    );
+
+    // 4. Selecting a valid option ID on `turn_1` now resolves `turn_1` cleanly to 86.0 BPM,
+    //    proving neither the foreign Quick-Choice nor `CancelCrewTurn(turn_2)` disturbed `turn_1`!
+    let valid_reply = QuickChoiceReply::new(
+        Some(turn_1),
+        CrewRole::Producer,
+        "opt_lofi_86",
+        "Midnight Lo-Fi (86 BPM)",
+    )
+    .expect("valid QuickChoiceReply");
+    crew.send_command(ProjectCommand::SelectQuickChoice(valid_reply))
+        .expect("resolve turn_1 with valid option_id");
+
+    let turn_1_events = wait_for_turn_completed(&events_rx, turn_1, Duration::from_secs(5)).await;
+    assert!(turn_1_events.iter().any(|ev| matches!(
+        ev,
+        BackendEvent::CrewTurn(CrewTurnEvent::TurnFinished { turn_id, .. }) if *turn_id == turn_1
+    )));
+    assert_eq!(session.snapshot().transport.bpm, 86.0);
+
+    // 5. Queued `turn_2` immediately drains as cancelled without altering the 86.0 BPM state,
+    //    and the shared `McpSocketCluster` active turn cell returns to `None` (`0`).
+    let turn_2_events = wait_for_turn_completed(&events_rx, turn_2, Duration::from_secs(5)).await;
+    assert!(turn_2_events.iter().any(|ev| matches!(
+        ev,
+        BackendEvent::CrewTurn(CrewTurnEvent::TurnFailed { turn_id, .. }) if *turn_id == turn_2
+    )));
+    assert_eq!(session.snapshot().transport.bpm, 86.0);
+    assert_eq!(crew.orchestrator().active_cluster_turn_id(), None);
+
+    // Verify `ActionPill` stamped by `McpSocketCluster` during `turn_1` carries `Some(turn_1)`.
+    assert!(
+        session
+            .recorded_action_pills()
+            .iter()
+            .any(|pill| pill.turn_id == Some(turn_1)),
+        "expected McpSocketCluster to stamp active turn_1 onto emitted ActionPill"
+    );
+
+    crew.shutdown().await.expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn pool_config_rejects_duplicate_roles_empty_paths_and_shared_socket_paths() {
+    let harness_cfg = AcpHarnessConfig::for_kind(AcpHarnessKind::AgyAcp);
+    let cwd = PathBuf::from("/tmp/isor-pool-cfg-test.isor");
+    let bridge = mock_agent_bin();
+
+    // 1. Duplicate role (`Producer` twice, `Mixer` missing) -> rejected.
+    let dup_roles = [
+        (CrewRole::Producer, PathBuf::from("/tmp/p.sock")),
+        (CrewRole::Composer, PathBuf::from("/tmp/c.sock")),
+        (CrewRole::Sound, PathBuf::from("/tmp/s.sock")),
+        (CrewRole::Producer, PathBuf::from("/tmp/p2.sock")),
+    ];
+    assert!(
+        AcpSessionPoolConfig::new(harness_cfg.clone(), cwd.clone(), bridge.clone(), dup_roles)
+            .is_err()
+    );
+
+    // 2. Empty socket path -> rejected.
+    let empty_sock = [
+        (CrewRole::Producer, PathBuf::from("/tmp/p.sock")),
+        (CrewRole::Composer, PathBuf::new()),
+        (CrewRole::Sound, PathBuf::from("/tmp/s.sock")),
+        (CrewRole::Mixer, PathBuf::from("/tmp/m.sock")),
+    ];
+    assert!(
+        AcpSessionPoolConfig::new(harness_cfg.clone(), cwd.clone(), bridge.clone(), empty_sock)
+            .is_err()
+    );
+
+    // 3. Two distinct roles sharing the exact same socket path -> rejected.
+    let shared_sock_path = [
+        (CrewRole::Producer, PathBuf::from("/tmp/p.sock")),
+        (CrewRole::Composer, PathBuf::from("/tmp/p.sock")),
+        (CrewRole::Sound, PathBuf::from("/tmp/s.sock")),
+        (CrewRole::Mixer, PathBuf::from("/tmp/m.sock")),
+    ];
+    assert!(
+        AcpSessionPoolConfig::new(
+            harness_cfg.clone(),
+            cwd.clone(),
+            bridge.clone(),
+            shared_sock_path,
+        )
+        .is_err()
+    );
+
+    // 4. All 4 distinct roles (even in reverse order) with distinct non-empty paths -> accepted.
+    let valid_permuted = [
+        (CrewRole::Mixer, PathBuf::from("/tmp/m.sock")),
+        (CrewRole::Sound, PathBuf::from("/tmp/s.sock")),
+        (CrewRole::Composer, PathBuf::from("/tmp/c.sock")),
+        (CrewRole::Producer, PathBuf::from("/tmp/p.sock")),
+    ];
+    let cfg = AcpSessionPoolConfig::new(harness_cfg, cwd, bridge, valid_permuted)
+        .expect("4 distinct roles with distinct non-empty paths must succeed");
+    assert_eq!(
+        cfg.socket_for_role(CrewRole::Producer),
+        Path::new("/tmp/p.sock")
+    );
+    assert_eq!(
+        cfg.socket_for_role(CrewRole::Composer),
+        Path::new("/tmp/c.sock")
+    );
+    assert_eq!(
+        cfg.socket_for_role(CrewRole::Sound),
+        Path::new("/tmp/s.sock")
+    );
+    assert_eq!(
+        cfg.socket_for_role(CrewRole::Mixer),
+        Path::new("/tmp/m.sock")
+    );
+}

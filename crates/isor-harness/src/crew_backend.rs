@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use isor_protocol::{
     AcpHarnessConfig, AcpHarnessKind, BackendEvent, CrewChatRequest, CrewRole, CrewTurnEvent,
@@ -13,7 +13,6 @@ use isor_protocol::{
     TurnId,
 };
 use isor_session::SessionBackend;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::acp_client::AcpCliProvider;
@@ -126,19 +125,40 @@ struct ActiveClusterTurnGuard<'a> {
     turn_id: TurnId,
 }
 
+impl<'a> ActiveClusterTurnGuard<'a> {
+    fn enter(
+        active_turn_cell: &'a AtomicU64,
+        turn_registry: &'a Mutex<BTreeMap<TurnId, Arc<TurnCancellationToken>>>,
+        turn_id: TurnId,
+    ) -> Self {
+        active_turn_cell.store(turn_id.as_u64(), Ordering::Release);
+        Self {
+            active_turn_cell,
+            turn_registry,
+            turn_id,
+        }
+    }
+}
+
 impl Drop for ActiveClusterTurnGuard<'_> {
     fn drop(&mut self) {
-        self.active_turn_cell.store(0, Ordering::Release);
+        let _ = self.active_turn_cell.compare_exchange(
+            self.turn_id.as_u64(),
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         let mut reg = lock_unpoisoned(self.turn_registry);
         let _ = reg.remove(&self.turn_id);
     }
 }
 
-/// Runtime coordinator owning [`McpSocketCluster`], [`AcpSessionPool`], [`CrewRouter`],
-/// and the non-blocking background FIFO turn/harness worker loop.
-pub struct CrewOrchestrator {
+/// Non-cyclic inner orchestrator state shared via [`Weak`] with the background worker loop
+/// so dropping all external [`StudioCrewBackend`] / [`CrewOrchestrator`] handles closes `op_tx`
+/// and triggers full RAII subprocess + socket teardown without leaking `worker_task`.
+struct CrewOrchestratorState {
     session: Arc<SessionBackend>,
-    cluster: AsyncMutex<Option<McpSocketCluster>>,
+    cluster: Mutex<Option<McpSocketCluster>>,
     sockets: [(CrewRole, PathBuf); 4],
     runtime_dir: PathBuf,
     cluster_active_turn: Arc<AtomicU64>,
@@ -146,10 +166,107 @@ pub struct CrewOrchestrator {
     router: Arc<CrewRouter>,
     staged_harness: Mutex<AcpHarnessKind>,
     turn_tokens: Arc<Mutex<BTreeMap<TurnId, Arc<TurnCancellationToken>>>>,
-    op_tx: Mutex<Option<async_channel::Sender<OrchestratorOp>>>,
-    worker_task: AsyncMutex<Option<JoinHandle<()>>>,
-    rt_handle: tokio::runtime::Handle,
     is_shut_down: AtomicBool,
+}
+
+impl CrewOrchestratorState {
+    fn cancel_turn(&self, turn_id: Option<TurnId>) {
+        let tokens: Vec<Arc<TurnCancellationToken>> = {
+            let guard = lock_unpoisoned(&self.turn_tokens);
+            match turn_id {
+                Some(id) => guard.get(&id).cloned().into_iter().collect(),
+                None => guard.values().cloned().collect(),
+            }
+        };
+        for token in tokens {
+            token.cancel();
+        }
+        let active_raw = self.cluster_active_turn.load(Ordering::Acquire);
+        let should_cancel_pool = match turn_id {
+            None => true,
+            Some(id) => active_raw != 0 && id.as_u64() == active_raw,
+        };
+        if should_cancel_pool {
+            self.pool.cancel_all_active();
+        }
+    }
+
+    async fn execute_op(&self, op: OrchestratorOp) {
+        if self.is_shut_down.load(Ordering::Acquire) {
+            return;
+        }
+        match op {
+            OrchestratorOp::SwitchHarness(kind) => {
+                let _ = self.pool.switch_harness(kind).await;
+            }
+            OrchestratorOp::UpdateProjectCwd(cwd_abs) => {
+                let _ = self.pool.set_project_cwd(cwd_abs).await;
+            }
+            OrchestratorOp::RunTurn {
+                turn_id,
+                req,
+                cancel_token,
+            } => {
+                let _turn_guard = ActiveClusterTurnGuard::enter(
+                    &self.cluster_active_turn,
+                    &self.turn_tokens,
+                    turn_id,
+                );
+
+                let (_, initial_role, _) = CrewRouter::classify_request(&req);
+                let res = self
+                    .router
+                    .execute_turn_with_cancel(turn_id, req, false, cancel_token)
+                    .await;
+
+                if let Err(err) = res {
+                    let role_opt = match &err {
+                        HarnessError::AcpSpawn { role, .. }
+                        | HarnessError::AcpProtocol { role, .. }
+                        | HarnessError::SessionClosed { role, .. } => Some(*role),
+                        HarnessError::TurnCancelled { .. } => Some(initial_role),
+                        _ => None,
+                    };
+                    let msg = err.to_string();
+                    self.session
+                        .emit_crew_turn_event(CrewTurnEvent::TurnFailed {
+                            turn_id,
+                            role: role_opt,
+                            message: Arc::from(if msg.trim().is_empty() {
+                                "Crew turn failed".to_owned()
+                            } else {
+                                msg
+                            }),
+                        });
+                }
+                self.session.emit_turn_completed(turn_id);
+            }
+        }
+    }
+}
+
+async fn run_worker_loop(
+    weak_state: Weak<CrewOrchestratorState>,
+    op_rx: async_channel::Receiver<OrchestratorOp>,
+) {
+    while let Ok(op) = op_rx.recv().await {
+        let Some(state) = weak_state.upgrade() else {
+            break;
+        };
+        if state.is_shut_down.load(Ordering::Acquire) {
+            break;
+        }
+        state.execute_op(op).await;
+    }
+}
+
+/// Runtime coordinator owning [`McpSocketCluster`], [`AcpSessionPool`], [`CrewRouter`],
+/// and the non-blocking background FIFO turn/harness worker loop.
+pub struct CrewOrchestrator {
+    state: Arc<CrewOrchestratorState>,
+    op_tx: Mutex<Option<async_channel::Sender<OrchestratorOp>>>,
+    worker_task: Mutex<Option<JoinHandle<()>>>,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl CrewOrchestrator {
@@ -172,6 +289,7 @@ impl CrewOrchestrator {
 
         let sockets = cluster.socket_paths().clone();
         let runtime_dir = cluster.runtime_dir().to_path_buf();
+        let cluster_active_turn = cluster.active_turn_id_handle();
         let project_cwd_abs = resolve_default_project_cwd(&session);
         let mcp_bridge_exe_abs = config
             .mcp_bridge_exe_abs
@@ -208,11 +326,10 @@ impl CrewOrchestrator {
         let (op_tx, op_rx) = async_channel::bounded::<OrchestratorOp>(ORCHESTRATOR_QUEUE_CAPACITY);
         let turn_tokens: Arc<Mutex<BTreeMap<TurnId, Arc<TurnCancellationToken>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
-        let cluster_active_turn = Arc::new(AtomicU64::new(0));
 
-        let orchestrator = Arc::new(Self {
+        let state = Arc::new(CrewOrchestratorState {
             session,
-            cluster: AsyncMutex::new(Some(cluster)),
+            cluster: Mutex::new(Some(cluster)),
             sockets,
             runtime_dir,
             cluster_active_turn,
@@ -220,98 +337,30 @@ impl CrewOrchestrator {
             router,
             staged_harness: Mutex::new(initial_kind),
             turn_tokens,
-            op_tx: Mutex::new(Some(op_tx)),
-            worker_task: AsyncMutex::new(None),
-            rt_handle: rt_handle.clone(),
             is_shut_down: AtomicBool::new(false),
         });
 
-        let orch_for_worker = Arc::clone(&orchestrator);
+        let weak_for_worker = Arc::downgrade(&state);
         let worker = rt_handle.spawn(async move {
-            orch_for_worker.run_worker_loop(op_rx).await;
+            run_worker_loop(weak_for_worker, op_rx).await;
         });
-        {
-            let mut guard = orchestrator.worker_task.lock().await;
-            *guard = Some(worker);
-        }
 
-        Ok(orchestrator)
-    }
-
-    async fn run_worker_loop(&self, op_rx: async_channel::Receiver<OrchestratorOp>) {
-        while let Ok(op) = op_rx.recv().await {
-            if self.is_shut_down.load(Ordering::Acquire) {
-                break;
-            }
-            match op {
-                OrchestratorOp::SwitchHarness(kind) => {
-                    let _ = self.pool.switch_harness(kind).await;
-                }
-                OrchestratorOp::UpdateProjectCwd(cwd_abs) => {
-                    let _ = self.pool.set_project_cwd(cwd_abs).await;
-                }
-                OrchestratorOp::RunTurn {
-                    turn_id,
-                    req,
-                    cancel_token,
-                } => {
-                    self.set_cluster_turn(Some(turn_id)).await;
-                    let _turn_guard = ActiveClusterTurnGuard {
-                        active_turn_cell: &self.cluster_active_turn,
-                        turn_registry: &self.turn_tokens,
-                        turn_id,
-                    };
-
-                    let (_, initial_role, _) = CrewRouter::classify_request(&req);
-                    let res = self
-                        .router
-                        .execute_turn_with_cancel(turn_id, req, false, cancel_token)
-                        .await;
-                    self.set_cluster_turn(None).await;
-
-                    if let Err(err) = res {
-                        let role_opt = match &err {
-                            HarnessError::AcpSpawn { role, .. }
-                            | HarnessError::AcpProtocol { role, .. }
-                            | HarnessError::SessionClosed { role, .. } => Some(*role),
-                            HarnessError::TurnCancelled { .. } => Some(initial_role),
-                            _ => None,
-                        };
-                        let msg = err.to_string();
-                        self.session
-                            .emit_crew_turn_event(CrewTurnEvent::TurnFailed {
-                                turn_id,
-                                role: role_opt,
-                                message: Arc::from(if msg.trim().is_empty() {
-                                    "Crew turn failed".to_owned()
-                                } else {
-                                    msg
-                                }),
-                            });
-                    }
-                    self.session.emit_turn_completed(turn_id);
-                }
-            }
-        }
-    }
-
-    async fn set_cluster_turn(&self, turn_id: Option<TurnId>) {
-        let raw = turn_id.map_or(0, TurnId::as_u64);
-        self.cluster_active_turn.store(raw, Ordering::Release);
-        let guard = self.cluster.lock().await;
-        if let Some(ref cluster) = *guard {
-            cluster.set_active_turn_id(turn_id);
-        }
+        Ok(Arc::new(Self {
+            state,
+            op_tx: Mutex::new(Some(op_tx)),
+            worker_task: Mutex::new(Some(worker)),
+            rt_handle,
+        }))
     }
 
     #[must_use]
-    pub const fn pool(&self) -> &Arc<AcpSessionPool> {
-        &self.pool
+    pub fn pool(&self) -> &Arc<AcpSessionPool> {
+        &self.state.pool
     }
 
     #[must_use]
-    pub const fn router(&self) -> &Arc<CrewRouter> {
-        &self.router
+    pub fn router(&self) -> &Arc<CrewRouter> {
+        &self.state.router
     }
 
     #[must_use]
@@ -321,26 +370,33 @@ impl CrewOrchestrator {
 
     #[must_use]
     pub fn runtime_dir(&self) -> &Path {
-        &self.runtime_dir
+        &self.state.runtime_dir
     }
 
     #[must_use]
     pub fn socket_path(&self, role: CrewRole) -> &Path {
-        for (r, p) in &self.sockets {
+        for (r, p) in &self.state.sockets {
             if *r == role {
                 return p.as_path();
             }
         }
-        self.sockets[0].1.as_path()
+        self.state.sockets[0].1.as_path()
     }
 
     #[must_use]
     pub fn staged_harness_kind(&self) -> AcpHarnessKind {
-        *lock_unpoisoned(&self.staged_harness)
+        *lock_unpoisoned(&self.state.staged_harness)
+    }
+
+    /// Reads the currently active Studio Crew [`TurnId`] shared with [`McpSocketCluster`].
+    #[must_use]
+    pub fn active_cluster_turn_id(&self) -> Option<TurnId> {
+        let raw = self.state.cluster_active_turn.load(Ordering::Acquire);
+        (raw != 0).then(|| TurnId::new(raw))
     }
 
     fn enqueue_op(&self, op: OrchestratorOp) -> Result<(), ProtocolError> {
-        if self.is_shut_down.load(Ordering::Acquire) {
+        if self.state.is_shut_down.load(Ordering::Acquire) {
             return Err(ProtocolError::ChannelClosed);
         }
         let guard = lock_unpoisoned(&self.op_tx);
@@ -357,7 +413,7 @@ impl CrewOrchestrator {
 
     pub fn enqueue_switch_harness(&self, kind: AcpHarnessKind) -> Result<(), ProtocolError> {
         {
-            let mut staged = lock_unpoisoned(&self.staged_harness);
+            let mut staged = lock_unpoisoned(&self.state.staged_harness);
             *staged = kind;
         }
         self.cancel_turn(None);
@@ -371,25 +427,17 @@ impl CrewOrchestrator {
 
     #[must_use]
     pub fn resolve_quick_choice(&self, reply: &QuickChoiceReply) -> bool {
-        self.pool.resolve_quick_choice(reply.role, &reply.option_id)
+        self.state
+            .pool
+            .resolve_quick_choice(reply.role, &reply.option_id)
     }
 
     pub fn cancel_turn(&self, turn_id: Option<TurnId>) {
-        let tokens: Vec<Arc<TurnCancellationToken>> = {
-            let guard = lock_unpoisoned(&self.turn_tokens);
-            match turn_id {
-                Some(id) => guard.get(&id).cloned().into_iter().collect(),
-                None => guard.values().cloned().collect(),
-            }
-        };
-        for token in tokens {
-            token.cancel();
-        }
-        self.pool.cancel_all_active();
+        self.state.cancel_turn(turn_id);
     }
 
     pub async fn shutdown(&self) -> Result<(), HarnessError> {
-        if self.is_shut_down.swap(true, Ordering::AcqRel) {
+        if self.state.is_shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         {
@@ -399,17 +447,18 @@ impl CrewOrchestrator {
         self.cancel_turn(None);
 
         let worker_opt = {
-            let mut guard = self.worker_task.lock().await;
+            let mut guard = lock_unpoisoned(&self.worker_task);
             guard.take()
         };
         if let Some(worker) = worker_opt {
             let _ = worker.await;
         }
 
-        let pool_res = self.pool.shutdown_all().await;
+        self.state.cluster_active_turn.store(0, Ordering::Release);
+        let pool_res = self.state.pool.shutdown_all().await;
 
         let cluster_opt = {
-            let mut guard = self.cluster.lock().await;
+            let mut guard = lock_unpoisoned(&self.state.cluster);
             guard.take()
         };
         let cluster_res = match cluster_opt {
@@ -419,6 +468,23 @@ impl CrewOrchestrator {
 
         pool_res?;
         cluster_res
+    }
+}
+
+impl Drop for CrewOrchestrator {
+    fn drop(&mut self) {
+        self.state.is_shut_down.store(true, Ordering::Release);
+        {
+            let mut tx_guard = lock_unpoisoned(&self.op_tx);
+            let _ = tx_guard.take();
+        }
+        self.state.cancel_turn(None);
+        if let Some(worker) = lock_unpoisoned(&self.worker_task).take() {
+            worker.abort();
+        }
+        self.state.cluster_active_turn.store(0, Ordering::Release);
+        self.state.pool.abort_all_sync();
+        let _ = lock_unpoisoned(&self.state.cluster).take();
     }
 }
 
@@ -508,7 +574,7 @@ impl StudioCrewBackend {
         cfg.validate()?;
         let kind = cfg.kind;
         {
-            let mut staged = lock_unpoisoned(&self.orchestrator.staged_harness);
+            let mut staged = lock_unpoisoned(&self.orchestrator.state.staged_harness);
             *staged = kind;
         }
         self.session
@@ -563,7 +629,7 @@ impl StudioBackendHandle for StudioCrewBackend {
             ));
         }
         req.validate()?;
-        if self.orchestrator.is_shut_down.load(Ordering::Acquire) {
+        if self.orchestrator.state.is_shut_down.load(Ordering::Acquire) {
             return Err(ProtocolError::BackendUnavailable(
                 "Studio Crew backend is shut down".to_owned(),
             ));
@@ -575,7 +641,7 @@ impl StudioBackendHandle for StudioCrewBackend {
 
         let cancel_token = Arc::new(TurnCancellationToken::new());
         {
-            let mut guard = lock_unpoisoned(&self.orchestrator.turn_tokens);
+            let mut guard = lock_unpoisoned(&self.orchestrator.state.turn_tokens);
             guard.insert(turn_id, Arc::clone(&cancel_token));
         }
 
@@ -593,7 +659,7 @@ impl StudioBackendHandle for StudioCrewBackend {
             req,
             cancel_token,
         }) {
-            let mut guard = lock_unpoisoned(&self.orchestrator.turn_tokens);
+            let mut guard = lock_unpoisoned(&self.orchestrator.state.turn_tokens);
             let _ = guard.remove(&turn_id);
             self.session
                 .emit_crew_turn_event(CrewTurnEvent::TurnFailed {

@@ -110,5 +110,11 @@ pub trait RoleSession: Send + Sync + 'static {
 
     fn is_alive(&self) -> bool;
 
+    /// Synchronously force-terminates and reaps any underlying OS subprocesses or process groups
+    /// when a session or pool is dropped without awaiting [`RoleSession::shutdown`].
+    fn abort_sync(&self) {
+        let _ = self.cancel();
+    }
+
     async fn shutdown(&mut self) -> Result<(), HarnessError>;
 }

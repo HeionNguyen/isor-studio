@@ -2220,6 +2220,13 @@ impl McpSocketCluster {
         (raw != 0).then(|| TurnId::new(raw))
     }
 
+    /// Returns a shared atomic handle to this cluster's active [`TurnId`] cell (`0` when idle)
+    /// so [`crate::CrewOrchestrator`] RAII turn guards can update and clear it lock-free.
+    #[must_use]
+    pub fn active_turn_id_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.active_turn_id)
+    }
+
     /// Signals shutdown, cancels all live `rmcp` sessions, awaits task exit within a bounded
     /// timeout, and unlinks all 4 `.sock` files.
     pub async fn shutdown_in_place(&mut self) -> Result<(), HarnessError> {

@@ -82,26 +82,66 @@ impl AcpSessionPoolConfig {
         mcp_bridge_exe_abs: PathBuf,
         sockets: [(CrewRole, PathBuf); 4],
     ) -> Result<Self, HarnessError> {
-        harness.validate()?;
-        if !project_cwd_abs.is_absolute() {
-            return Err(HarnessError::InvalidSessionConfig(format!(
-                "pool project_cwd_abs must be absolute, got '{}'",
-                project_cwd_abs.display()
-            )));
-        }
-        if !mcp_bridge_exe_abs.is_absolute() {
-            return Err(HarnessError::InvalidSessionConfig(format!(
-                "pool mcp_bridge_exe_abs must be absolute, got '{}'",
-                mcp_bridge_exe_abs.display()
-            )));
-        }
-        Ok(Self {
+        let cfg = Self {
             harness,
             project_cwd_abs,
             mcp_bridge_exe_abs,
             sockets,
             role_souls: ALL_CREW_ROLES.map(|role| default_role_soul(role).to_owned()),
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates harness settings, absolute paths, and 4 distinct role-locked non-empty socket bindings.
+    pub fn validate(&self) -> Result<(), HarnessError> {
+        self.harness.validate()?;
+        if !self.project_cwd_abs.is_absolute() {
+            return Err(HarnessError::InvalidSessionConfig(format!(
+                "pool project_cwd_abs must be absolute, got '{}'",
+                self.project_cwd_abs.display()
+            )));
+        }
+        if !self.mcp_bridge_exe_abs.is_absolute() {
+            return Err(HarnessError::InvalidSessionConfig(format!(
+                "pool mcp_bridge_exe_abs must be absolute, got '{}'",
+                self.mcp_bridge_exe_abs.display()
+            )));
+        }
+        for (role, sock_path) in &self.sockets {
+            if sock_path.as_os_str().is_empty() || sock_path.to_string_lossy().trim().is_empty() {
+                return Err(HarnessError::InvalidSessionConfig(format!(
+                    "pool socket path for role '{}' must not be empty",
+                    role.as_str()
+                )));
+            }
+        }
+        for expected_role in ALL_CREW_ROLES {
+            let count = self
+                .sockets
+                .iter()
+                .filter(|(role, _)| *role == expected_role)
+                .count();
+            if count != 1 {
+                return Err(HarnessError::InvalidSessionConfig(format!(
+                    "pool sockets must contain role '{}' exactly once, found {count}",
+                    expected_role.as_str()
+                )));
+            }
+        }
+        for i in 0..self.sockets.len() {
+            for j in (i + 1)..self.sockets.len() {
+                if self.sockets[i].1 == self.sockets[j].1 {
+                    return Err(HarnessError::InvalidSessionConfig(format!(
+                        "pool sockets for '{}' and '{}' must not share identical path '{}'",
+                        self.sockets[i].0.as_str(),
+                        self.sockets[j].0.as_str(),
+                        self.sockets[i].1.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -150,7 +190,6 @@ impl PoolInner {
 
 async fn teardown_shared_session(session_arc: Arc<Box<dyn RoleSession>>, grace_ms: u64) {
     let _ = session_arc.cancel();
-    let pid_opt = session_arc.pid();
 
     let mut current = session_arc;
     let deadline = Instant::now() + Duration::from_millis(grace_ms.max(50));
@@ -162,15 +201,7 @@ async fn teardown_shared_session(session_arc: Arc<Box<dyn RoleSession>>, grace_m
             }
             Err(still_shared) => {
                 if Instant::now() >= deadline {
-                    if let Some(pid) = pid_opt
-                        && let Ok(pgid) = libc::pid_t::try_from(pid)
-                        && pgid > 0
-                    {
-                        // SAFETY: `pgid` belongs to the ACP subprocess group leader spawned with `process_group(0)`.
-                        unsafe {
-                            let _ = libc::killpg(pgid, libc::SIGKILL);
-                        }
-                    }
+                    still_shared.abort_sync();
                     drop(still_shared);
                     return;
                 }
@@ -620,30 +651,36 @@ impl AcpSessionPool {
         }
         Ok(())
     }
-}
 
-impl Drop for AcpSessionPool {
-    fn drop(&mut self) {
+    /// Synchronously stops the background reaper and force-terminates + reaps all pooled role
+    /// sessions (`0` orphan OS processes even when dropped without awaiting `shutdown_all`).
+    pub fn abort_all_sync(&self) {
         self.core.reaper_stop.store(true, Ordering::Release);
         self.core.reaper_notify.notify_waiters();
         if let Some(handle) = lock_unpoisoned(&self.reaper_handle).take() {
             handle.abort();
         }
-        let mut guard = lock_unpoisoned(&self.core.inner);
-        guard.shut_down = true;
-        for slot in &mut guard.slots {
-            if let Some(entry) = slot.take() {
-                let _ = entry.session.cancel();
-                if let Some(pid) = entry.session.pid()
-                    && let Ok(pgid) = libc::pid_t::try_from(pid)
-                    && pgid > 0
-                {
-                    // SAFETY: `pgid` was created via `Command::process_group(0)`.
-                    unsafe {
-                        let _ = libc::killpg(pgid, libc::SIGKILL);
-                    }
+        let entries: Vec<PooledRoleEntry> = {
+            let mut guard = lock_unpoisoned(&self.core.inner);
+            guard.shut_down = true;
+            guard.generation = guard.generation.wrapping_add(1);
+            let mut taken = Vec::with_capacity(4);
+            for slot in &mut guard.slots {
+                if let Some(entry) = slot.take() {
+                    taken.push(entry);
                 }
             }
+            taken
+        };
+        for entry in entries {
+            let _ = entry.session.cancel();
+            entry.session.abort_sync();
         }
+    }
+}
+
+impl Drop for AcpSessionPool {
+    fn drop(&mut self) {
+        self.abort_all_sync();
     }
 }
