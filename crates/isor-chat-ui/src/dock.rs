@@ -7,8 +7,9 @@ use gpui::{
 };
 use isor_core::{BarBeat, ClipId, DEFAULT_SAMPLE_RATE, SamplePos, TempoMap, TrackId};
 use isor_protocol::{
-    AbSlot, ActionPill, BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    LoopRange, MusicalDiffBarState, ProjectCommand, SessionViewSnapshot, StudioBackendHandle,
+    AbSlot, AcpHarnessKind, ActionPill, BackendEvent, CrewChatRequest, CrewRole, CrewRoutingMode,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, LoopRange, MusicalDiffBarState, ProjectCommand,
+    SessionViewSnapshot, StudioBackendHandle,
 };
 use isor_ui_kit::{StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme};
 use serde::{Deserialize, Serialize};
@@ -17,13 +18,17 @@ use crate::action_pill::ActionPillCard;
 use crate::diff_bar::MusicalDiffBar;
 use crate::quick_choice::QuickChoiceCard;
 use crate::selectors::{
-    CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR, CREW_MENTION_AUTOCOMPLETE_SELECTOR,
-    KEY_CONTEXT_CHAT_INPUT, ZONE_4_CREW_DOCK_SELECTOR, crew_role_chip_selector,
+    CREW_CANCEL_TURN_BTN_SELECTOR, CREW_CHAT_INPUT_SELECTOR, CREW_CHAT_SEND_SELECTOR,
+    CREW_HARNESS_MENU_SELECTOR, CREW_HARNESS_SELECTOR, CREW_MENTION_AUTOCOMPLETE_SELECTOR,
+    CREW_ROUTING_BADGE_SELECTOR, CREW_STREAM_FEED_SELECTOR, KEY_CONTEXT_CHAT_INPUT,
+    ZONE_4_CREW_DOCK_SELECTOR, crew_harness_option_selector, crew_role_chip_selector,
     mention_autocomplete_item_selector,
 };
 use crate::state::{
-    ChatEntry, ChatFeedState, ChatInputKeyOutcome, ChatUiError, QuickChoiceSelection,
-    crew_role_accent_color, crew_role_domain_hint, crew_role_tag, crew_role_title,
+    ChatEntry, ChatFeedState, ChatInputKeyOutcome, ChatUiError, CrewToolBadge,
+    QuickChoiceSelection, crew_role_accent_color, crew_role_domain_hint, crew_role_tag,
+    crew_role_title, format_completed_roles_chain, format_crew_handoff,
+    format_routing_pipeline_hint,
 };
 
 /// Default logical width of Zone 4 Right Studio Crew Dock (`360px`).
@@ -82,6 +87,7 @@ impl TryFrom<RawCrewChatDockConfig> for CrewChatDockConfig {
 }
 
 type RoleTargetCallback = Box<dyn Fn(&Option<CrewRole>, &mut Window, &mut App) + 'static>;
+type HarnessSelectCallback = Box<dyn Fn(&AcpHarnessKind, &mut Window, &mut App) + 'static>;
 type AuditionCallback = Box<dyn Fn(&ActionPill, &mut Window, &mut App) + 'static>;
 type QuickChoiceCallback = Box<dyn Fn(&QuickChoiceSelection, &mut Window, &mut App) + 'static>;
 type SlotSelectCallback = Box<dyn Fn(&AbSlot, &mut Window, &mut App) + 'static>;
@@ -90,7 +96,7 @@ type AutocompleteSelectCallback = Box<dyn Fn(&CrewRole, &mut Window, &mut App) +
 type InputMouseDownCallback = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type InputKeyDownCallback = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
 
-/// Stateless, reusable Zone 4 Right Studio Crew & Musical Diff Dock (`RenderOnce`).
+/// Stateless `RenderOnce` Zone 4 Studio Crew Chat & Musical Diff Dock component.
 ///
 /// Used both by [`CrewChatDockView`] in `isor-chat-ui` and directly inside `IsorWorkspace` in
 /// `isor-workspace`, preserving all Zone 4 debug selectors and focus handles.
@@ -101,6 +107,9 @@ pub struct CrewChatDock {
     diff_state: MusicalDiffBarState,
     input_focus: FocusHandle,
     chat_focused: bool,
+    on_toggle_harness_menu: Option<ClickCallback>,
+    on_select_harness: Option<HarnessSelectCallback>,
+    on_cancel_turn: Option<ClickCallback>,
     on_select_role_target: Option<RoleTargetCallback>,
     on_audition_pill: Option<AuditionCallback>,
     on_select_quick_choice: Option<QuickChoiceCallback>,
@@ -133,6 +142,9 @@ impl CrewChatDock {
             diff_state,
             input_focus,
             chat_focused,
+            on_toggle_harness_menu: None,
+            on_select_harness: None,
+            on_cancel_turn: None,
             on_select_role_target: None,
             on_audition_pill: None,
             on_select_quick_choice: None,
@@ -144,6 +156,33 @@ impl CrewChatDock {
             on_input_key_down: None,
             on_send_click: None,
         }
+    }
+
+    #[must_use]
+    pub fn on_toggle_harness_menu(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle_harness_menu = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn on_select_harness(
+        mut self,
+        handler: impl Fn(&AcpHarnessKind, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_select_harness = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn on_cancel_turn(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_cancel_turn = Some(Box::new(handler));
+        self
     }
 
     #[must_use]
@@ -237,10 +276,301 @@ impl CrewChatDock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_crew_turn_entry(
+    turn_id: isor_protocol::TurnId,
+    role: CrewRole,
+    completed: bool,
+    failed: bool,
+    reused_warm: Option<bool>,
+    routing_mode: Option<CrewRoutingMode>,
+    message: &str,
+    thought: &str,
+    summary: Option<&Arc<str>>,
+    tool_activities: &[CrewToolBadge],
+    theme: &StudioTheme,
+) -> AnyElement {
+    let role_color = crew_role_accent_color(role, theme);
+    let card_border = if failed {
+        theme.accent_danger
+    } else {
+        role_color
+    };
+    let (status_label, status_fg) = if failed {
+        ("Failed", theme.accent_danger)
+    } else if completed {
+        ("Completed", theme.text_secondary)
+    } else {
+        ("Streaming...", role_color)
+    };
+
+    let mut left_badges = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.surface_input)
+                .border_1()
+                .border_color(role_color)
+                .text_size(px(10.0))
+                .text_color(role_color)
+                .child(crew_role_tag(role)),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(format!("#{}", turn_id.as_u64()))),
+        );
+
+    if let Some(mode) = routing_mode {
+        left_badges = left_badges.child(
+            div()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.panel_secondary)
+                .text_size(px(9.5))
+                .text_color(theme.text_secondary)
+                .child(mode.display_label()),
+        );
+    }
+
+    if let Some(warm) = reused_warm {
+        left_badges = left_badges.child(
+            div()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.panel_secondary)
+                .text_size(px(9.5))
+                .text_color(theme.text_muted)
+                .child(if warm { "Warm" } else { "Spawn" }),
+        );
+    }
+
+    let mut card = div()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(card_border)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(left_badges)
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(status_fg)
+                        .child(status_label),
+                ),
+        );
+
+    if !thought.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(thought.to_owned())),
+        );
+    }
+
+    if !message.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_primary)
+                .child(SharedString::from(message.to_owned())),
+        );
+    }
+
+    if !tool_activities.is_empty() {
+        let pills: Vec<_> = tool_activities
+            .iter()
+            .map(|badge| {
+                div()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(3.0))
+                    .bg(theme.surface_input)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(px(9.5))
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(format!(
+                        "{} · {}",
+                        badge.tool_name, badge.status
+                    )))
+                    .into_any_element()
+            })
+            .collect();
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(pills),
+        );
+    }
+
+    if let Some(sum) = summary
+        && sum.as_ref() != message
+    {
+        let sum_color = if failed {
+            theme.accent_danger
+        } else {
+            theme.text_secondary
+        };
+        card = card.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(sum_color)
+                .child(SharedString::from(sum.to_string())),
+        );
+    }
+
+    card.into_any_element()
+}
+
 impl RenderOnce for CrewChatDock {
     #[allow(clippy::too_many_lines)]
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = StudioTheme::global_or_default(cx);
+
+        let selected_harness = self.feed.selected_harness();
+        let harness_open = self.feed.is_harness_menu_open();
+        let harness_btn_label = SharedString::from(format!(
+            "{} {}",
+            selected_harness.short_label(),
+            if harness_open { "▴" } else { "▾" }
+        ));
+        let mut harness_btn = StudioButton::new(CREW_HARNESS_SELECTOR, harness_btn_label)
+            .size(StudioButtonSize::Compact)
+            .active(harness_open)
+            .debug_selector(CREW_HARNESS_SELECTOR);
+        if let Some(cb) = self.on_toggle_harness_menu {
+            harness_btn = harness_btn.on_click(move |evt, window, cx| {
+                cb(evt, window, cx);
+            });
+        }
+
+        let mut header = div()
+            .p(px(10.0))
+            .bg(theme.surface_chrome)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Studio Crew (1 Room · 2 Modes)"),
+                    )
+                    .child(harness_btn),
+            );
+
+        if harness_open {
+            let shared_harness_cb = self.on_select_harness.map(Arc::new);
+            let menu_rows: Vec<_> = AcpHarnessKind::all()
+                .into_iter()
+                .map(|kind| {
+                    let is_active = kind == selected_harness;
+                    let opt_sel = crew_harness_option_selector(kind);
+                    let row_bg = if is_active {
+                        theme.panel_active
+                    } else {
+                        theme.surface_elevated
+                    };
+                    let row_border = if is_active {
+                        theme.accent_primary
+                    } else {
+                        theme.border_subtle
+                    };
+                    let hover_bg = theme.panel_hover;
+
+                    let mut row = div()
+                        .id(opt_sel)
+                        .debug_selector(move || opt_sel.to_owned())
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(row_bg)
+                        .border_1()
+                        .border_color(row_border)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |style| style.bg(hover_bg))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if is_active {
+                                    theme.accent_primary
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(kind.short_label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .child(kind.display_label()),
+                        );
+
+                    if let Some(ref cb) = shared_harness_cb {
+                        let cb = Arc::clone(cb);
+                        row = row.on_click(move |_, window, cx| {
+                            cb(&kind, window, cx);
+                        });
+                    }
+
+                    row.into_any_element()
+                })
+                .collect();
+
+            header = header.child(
+                div()
+                    .id(CREW_HARNESS_MENU_SELECTOR)
+                    .debug_selector(|| CREW_HARNESS_MENU_SELECTOR.to_owned())
+                    .p(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(theme.panel_primary)
+                    .border_1()
+                    .border_color(theme.border_focus)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(menu_rows),
+            );
+        }
 
         let role_options: [(Option<CrewRole>, &str); 5] = [
             (None, "Auto"),
@@ -270,6 +600,91 @@ impl RenderOnce for CrewChatDock {
             })
             .collect();
 
+        header = header.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(role_buttons),
+        );
+
+        let routing_mode = self.feed.active_routing_mode();
+        let has_active_turn = self.feed.has_active_turn();
+        if routing_mode.is_some() || has_active_turn {
+            let mut status_left = div().flex().flex_row().items_center().gap(px(6.0));
+            if let Some(mode) = routing_mode {
+                let mode_accent = match mode {
+                    CrewRoutingMode::FastPath => theme.accent_play,
+                    CrewRoutingMode::ParallelCrew => theme.accent_preview_b,
+                    CrewRoutingMode::DirectBypass => theme.accent_loop,
+                };
+                status_left = status_left
+                    .child(
+                        div()
+                            .id(CREW_ROUTING_BADGE_SELECTOR)
+                            .debug_selector(|| CREW_ROUTING_BADGE_SELECTOR.to_owned())
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.0))
+                            .bg(theme.surface_input)
+                            .border_1()
+                            .border_color(mode_accent)
+                            .text_size(px(10.0))
+                            .text_color(mode_accent)
+                            .child(mode.display_label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .child(SharedString::from(format_routing_pipeline_hint(
+                                mode,
+                                self.feed.active_roles(),
+                            ))),
+                    );
+            } else if !self.feed.active_roles().is_empty() {
+                let active_tags: Vec<&'static str> = self
+                    .feed
+                    .active_roles()
+                    .iter()
+                    .map(|role| crew_role_tag(*role))
+                    .collect();
+                status_left = status_left.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(format!(
+                            "Active: {}",
+                            active_tags.join(" + ")
+                        ))),
+                );
+            }
+
+            let mut status_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(status_left);
+
+            if has_active_turn {
+                let mut cancel_btn = StudioButton::new(CREW_CANCEL_TURN_BTN_SELECTOR, "Cancel")
+                    .variant(StudioButtonVariant::Danger)
+                    .size(StudioButtonSize::Compact)
+                    .debug_selector(CREW_CANCEL_TURN_BTN_SELECTOR);
+                if let Some(cb) = self.on_cancel_turn {
+                    cancel_btn = cancel_btn.on_click(move |evt, window, cx| {
+                        cb(evt, window, cx);
+                    });
+                }
+                status_row = status_row.child(cancel_btn);
+            }
+
+            header = header.child(status_row);
+        }
+
         let shared_audition_cb = self.on_audition_pill.map(Arc::new);
         let shared_qc_cb = self.on_select_quick_choice.map(Arc::new);
         let active_audition_id = self.feed.active_audition_pill_id();
@@ -298,7 +713,8 @@ impl RenderOnce for CrewChatDock {
                     ChatEntry::UserPrompt { prompt, target } => {
                         let prefix = target.map_or("You", crew_role_tag);
                         div()
-                            .p(px(8.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
                             .rounded(px(4.0))
                             .bg(theme.panel_secondary)
                             .border_1()
@@ -312,25 +728,116 @@ impl RenderOnce for CrewChatDock {
                         turn_id,
                         role,
                         completed,
-                    } => div()
-                        .p(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(theme.surface_elevated)
-                        .border_1()
-                        .border_color(theme.accent_primary)
-                        .text_size(px(11.0))
-                        .text_color(theme.accent_primary)
-                        .child(SharedString::from(format!(
-                            "[{} · Turn #{}] {}",
-                            crew_role_tag(*role),
-                            turn_id.as_u64(),
-                            if *completed {
-                                "Completed"
+                        failed,
+                        reused_warm,
+                        routing_mode,
+                        message,
+                        thought,
+                        summary,
+                        tool_activities,
+                    } => render_crew_turn_entry(
+                        *turn_id,
+                        *role,
+                        *completed,
+                        *failed,
+                        *reused_warm,
+                        *routing_mode,
+                        message,
+                        thought,
+                        summary.as_ref(),
+                        tool_activities,
+                        &theme,
+                    ),
+                    ChatEntry::CrewHandoff {
+                        turn_id: _,
+                        from,
+                        targets,
+                        parallel,
+                        hop,
+                    } => {
+                        let accent = crew_role_accent_color(*from, &theme);
+                        let hop_badge = if *parallel {
+                            format!("Parallel Hop #{hop}")
+                        } else {
+                            format!("Hop #{hop}")
+                        };
+                        let chain = format_crew_handoff(*from, targets, *parallel);
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme.panel_secondary)
+                            .border_1()
+                            .border_color(accent)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(chain)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(accent)
+                                    .child(SharedString::from(hop_badge)),
+                            )
+                            .into_any_element()
+                    }
+                    ChatEntry::CrewTurnSummary {
+                        turn_id,
+                        mode,
+                        completed_roles,
+                        has_pending_preview,
+                    } => {
+                        let roles_chain = format_completed_roles_chain(*mode, completed_roles);
+                        let status_tail = if *has_pending_preview {
+                            "Preview B Ready"
+                        } else {
+                            "Done"
+                        };
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(theme.surface_chrome)
+                            .border_1()
+                            .border_color(if *has_pending_preview {
+                                theme.accent_preview_b
                             } else {
-                                "Working..."
-                            }
-                        )))
-                        .into_any_element(),
+                                theme.border_subtle
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(SharedString::from(format!(
+                                        "Turn #{} · {} ({roles_chain})",
+                                        turn_id.as_u64(),
+                                        mode.display_label(),
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(if *has_pending_preview {
+                                        theme.accent_preview_b
+                                    } else {
+                                        theme.accent_play
+                                    })
+                                    .child(status_tail),
+                            )
+                            .into_any_element()
+                    }
                     ChatEntry::ActionPill(pill) => {
                         let mut card = ActionPillCard::new(pill.clone())
                             .active_audition(active_audition_id == Some(pill.id));
@@ -357,7 +864,8 @@ impl RenderOnce for CrewChatDock {
                         card.into_any_element()
                     }
                     ChatEntry::Diagnostic { message } => div()
-                        .p(px(8.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
                         .rounded(px(4.0))
                         .bg(theme.surface_input)
                         .border_1()
@@ -382,38 +890,17 @@ impl RenderOnce for CrewChatDock {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .child(header)
             .child(
                 div()
-                    .p(px(10.0))
-                    .bg(theme.surface_chrome)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child("Studio Crew (1 Room · 2 Modes)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(4.0))
-                            .children(role_buttons),
-                    ),
-            )
-            .child(
-                div()
+                    .id(CREW_STREAM_FEED_SELECTOR)
+                    .debug_selector(|| CREW_STREAM_FEED_SELECTOR.to_owned())
                     .flex_1()
                     .min_h_0()
                     .p(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .overflow_hidden()
                     .children(feed_items),
             );
@@ -438,8 +925,8 @@ impl RenderOnce for CrewChatDock {
             dock = dock.child(diff_bar);
         }
 
-        let candidates = self.feed.mention_candidates();
-        if !candidates.is_empty() {
+        if self.feed.is_autocomplete_open() {
+            let candidates = self.feed.mention_candidates();
             let highlighted_role = self.feed.selected_autocomplete_role();
             let shared_auto_cb = self.on_select_autocomplete.map(Arc::new);
             let rows: Vec<_> = candidates
@@ -526,6 +1013,25 @@ impl RenderOnce for CrewChatDock {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Direct 1-Hop @bot Target"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(theme.text_muted)
+                                    .child("↑↓ · Tab/Enter · Esc"),
+                            ),
+                    )
                     .children(rows),
             );
         }
@@ -622,8 +1128,8 @@ pub struct AuditionSelection {
     pub seek_sample: Option<SamplePos>,
 }
 
-/// Self-contained stateful GPUI `Entity` view wrapping [`CrewChatDock`] and a [`StudioBackendHandle`]
-/// over non-blocking `cx.background_executor()` channels.
+/// Standalone GPUI [`Entity`](gpui::Entity) view driving Zone 4 Studio Crew Chat & Musical Diff
+/// against any [`StudioBackendHandle`].
 pub struct CrewChatDockView {
     dispatch_tx: async_channel::Sender<DockDispatchJob>,
     sample_rate: u32,
@@ -737,6 +1243,11 @@ impl CrewChatDockView {
     }
 
     #[must_use]
+    pub const fn selected_harness(&self) -> AcpHarnessKind {
+        self.feed.selected_harness()
+    }
+
+    #[must_use]
     pub fn diff_bar_state(&self) -> MusicalDiffBarState {
         MusicalDiffBarState::from_snapshot(&self.snapshot)
     }
@@ -776,6 +1287,37 @@ impl CrewChatDockView {
             self.last_error = Some(format!("command queue unavailable: {err}"));
             cx.notify();
         }
+    }
+
+    pub fn toggle_harness_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_open = self.feed.toggle_harness_menu();
+        cx.notify();
+        is_open
+    }
+
+    pub fn set_acp_harness(&mut self, kind: AcpHarnessKind, cx: &mut Context<Self>) {
+        self.feed.set_selected_harness(kind);
+        self.dispatch_command(ProjectCommand::SetAcpHarness(kind), cx);
+        cx.notify();
+    }
+
+    pub fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
+        let turn_id = self.feed.active_turn_id();
+        self.feed.record_turn_cancelled(turn_id);
+        self.dispatch_command(ProjectCommand::CancelCrewTurn { turn_id }, cx);
+        cx.notify();
+    }
+
+    pub fn select_quick_choice(
+        &mut self,
+        selection: &QuickChoiceSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .feed
+            .mark_quick_choice_selected(selection.card_index, selection.option.id.as_ref());
+        self.dispatch_command(ProjectCommand::SelectQuickChoice(selection.to_reply()), cx);
+        cx.notify();
     }
 
     pub fn submit_chat_request(&mut self, req: CrewChatRequest, cx: &mut Context<Self>) {
@@ -853,7 +1395,40 @@ impl CrewChatDockView {
             BackendEvent::QuickChoicesReported(prompt) => {
                 self.feed.record_quick_choices(prompt);
             }
+            BackendEvent::CrewTurn(turn_event) => {
+                self.feed.apply_crew_turn_event(turn_event);
+            }
+            BackendEvent::HarnessSelected(kind) => {
+                self.feed.set_selected_harness(kind);
+            }
         }
+    }
+
+    fn on_toggle_harness_menu_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.toggle_harness_menu(cx);
+    }
+
+    fn on_select_harness_click(
+        &mut self,
+        kind: &AcpHarnessKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_acp_harness(*kind, cx);
+    }
+
+    fn on_cancel_turn_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_turn(cx);
     }
 
     fn on_select_role_target(
@@ -881,10 +1456,7 @@ impl CrewChatDockView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = self
-            .feed
-            .mark_quick_choice_selected(selection.card_index, selection.option.id.as_ref());
-        self.submit_chat_request(selection.to_chat_request(), cx);
+        self.select_quick_choice(selection, cx);
     }
 
     fn on_select_ab_slot(&mut self, slot: &AbSlot, _window: &mut Window, cx: &mut Context<Self>) {
@@ -931,9 +1503,11 @@ impl CrewChatDockView {
             ChatInputKeyOutcome::DraftChanged
             | ChatInputKeyOutcome::AutocompleteMoved(_)
             | ChatInputKeyOutcome::AutocompleteAccepted(_) => {
+                cx.stop_propagation();
                 cx.notify();
             }
             ChatInputKeyOutcome::Submitted(req) => {
+                cx.stop_propagation();
                 self.submit_chat_request(req, cx);
             }
         }
@@ -964,6 +1538,9 @@ impl Render for CrewChatDockView {
             self.input_focus.clone(),
             chat_focused,
         )
+        .on_toggle_harness_menu(cx.listener(Self::on_toggle_harness_menu_click))
+        .on_select_harness(cx.listener(Self::on_select_harness_click))
+        .on_cancel_turn(cx.listener(Self::on_cancel_turn_click))
         .on_select_role_target(cx.listener(Self::on_select_role_target))
         .on_audition_pill(cx.listener(Self::on_audition_pill_click))
         .on_select_quick_choice(cx.listener(Self::on_select_quick_choice))

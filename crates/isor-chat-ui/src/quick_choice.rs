@@ -57,6 +57,7 @@ impl RenderOnce for QuickChoiceCard {
         let card_id = SharedString::from(card_sel.clone());
         let shared_callback = self.on_select.map(Arc::new);
 
+        let has_selection = self.selected_option_id.is_some();
         let chips: Vec<_> = self
             .prompt
             .options
@@ -71,7 +72,7 @@ impl RenderOnce for QuickChoiceCard {
                     SharedString::from(format!("qc-{}-{}", self.card_index, opt.id.as_ref()));
 
                 let (bg, border, label_fg) = if is_selected {
-                    (theme.panel_active, role_color, theme.text_primary)
+                    (theme.panel_active, role_color, role_color)
                 } else {
                     (
                         theme.panel_secondary,
@@ -80,6 +81,11 @@ impl RenderOnce for QuickChoiceCard {
                     )
                 };
                 let hover_bg = theme.panel_hover;
+                let display_label = if is_selected {
+                    format!("✓ {}", opt.label)
+                } else {
+                    opt.label.to_string()
+                };
 
                 let mut chip = div()
                     .id(chip_elem_id)
@@ -99,7 +105,7 @@ impl RenderOnce for QuickChoiceCard {
                         div()
                             .text_size(px(11.0))
                             .text_color(label_fg)
-                            .child(SharedString::from(opt.label.to_string())),
+                            .child(SharedString::from(display_label)),
                     );
 
                 if let Some(ref desc) = opt.description {
@@ -144,24 +150,46 @@ impl RenderOnce for QuickChoiceCard {
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_between()
                     .gap(px(6.0))
                     .child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(theme.surface_input)
-                            .border_1()
-                            .border_color(role_color)
-                            .text_size(px(10.0))
-                            .text_color(role_color)
-                            .child(crew_role_tag(self.prompt.role)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(theme.surface_input)
+                                    .border_1()
+                                    .border_color(role_color)
+                                    .text_size(px(10.0))
+                                    .text_color(role_color)
+                                    .child(crew_role_tag(self.prompt.role)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Quick Choice"),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(theme.text_secondary)
-                            .child("Quick Choice"),
+                            .text_size(px(9.5))
+                            .text_color(if has_selection {
+                                role_color
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(if has_selection {
+                                "Answered"
+                            } else {
+                                "Non-blocking"
+                            }),
                     ),
             )
             .child(
