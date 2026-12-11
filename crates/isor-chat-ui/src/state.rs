@@ -561,11 +561,11 @@ impl ChatFeedState {
                 initial_role,
                 harness,
             } => {
-                self.selected_harness = harness;
-                self.harness_menu_open = false;
                 if self.last_cancelled_turn_id == Some(turn_id) {
                     return;
                 }
+                self.selected_harness = harness;
+                self.harness_menu_open = false;
                 self.active_turn_id = Some(turn_id);
                 self.active_routing_mode = Some(mode);
                 self.active_roles.clear();
@@ -682,36 +682,7 @@ impl ChatFeedState {
                 if self.active_turn_id == Some(turn_id) {
                     self.remove_active_role(role);
                 }
-                let target_idx = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(idx, entry)| match entry {
-                        ChatEntry::CrewTurn {
-                            turn_id: id,
-                            role: r,
-                            completed: false,
-                            failed: false,
-                            ..
-                        } if *id == turn_id && *r == role => Some(idx),
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        self.entries
-                            .iter()
-                            .enumerate()
-                            .rev()
-                            .find_map(|(idx, entry)| match entry {
-                                ChatEntry::CrewTurn {
-                                    turn_id: id,
-                                    role: r,
-                                    ..
-                                } if *id == turn_id && *r == role => Some(idx),
-                                _ => None,
-                            })
-                    })
-                    .unwrap_or_else(|| self.upsert_open_crew_turn_idx(turn_id, role));
+                let target_idx = self.resolve_or_upsert_crew_turn_idx(turn_id, role);
 
                 if let Some(ChatEntry::CrewTurn {
                     completed,
@@ -732,6 +703,13 @@ impl ChatFeedState {
                 completed_roles,
                 has_pending_preview,
             } => {
+                if self.active_turn_id == Some(turn_id) {
+                    self.active_turn_id = None;
+                    self.active_roles.clear();
+                }
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
                 for entry in self.entries.iter_mut().rev() {
                     if let ChatEntry::CrewTurn {
                         turn_id: id,
@@ -746,10 +724,6 @@ impl ChatFeedState {
                     }
                 }
                 self.active_routing_mode = Some(mode);
-                if self.active_turn_id == Some(turn_id) {
-                    self.active_turn_id = None;
-                    self.active_roles.clear();
-                }
                 self.entries.push(ChatEntry::CrewTurnSummary {
                     turn_id,
                     mode,
@@ -766,21 +740,24 @@ impl ChatFeedState {
                     self.active_turn_id = None;
                     self.active_roles.clear();
                 }
+                if self.last_cancelled_turn_id == Some(turn_id) {
+                    return;
+                }
                 if let Some(failed_role) = role {
-                    let idx = self.upsert_open_crew_turn_idx(turn_id, failed_role);
+                    let target_idx = self.resolve_or_upsert_crew_turn_idx(turn_id, failed_role);
                     if let Some(ChatEntry::CrewTurn {
                         completed,
                         failed,
                         summary,
                         ..
-                    }) = self.entries.get_mut(idx)
+                    }) = self.entries.get_mut(target_idx)
                     {
                         *completed = false;
                         *failed = true;
                         *summary = Some(message);
                     }
                     for (entry_idx, entry) in self.entries.iter_mut().enumerate() {
-                        if entry_idx != idx
+                        if entry_idx != target_idx
                             && let ChatEntry::CrewTurn {
                                 turn_id: id,
                                 completed,
@@ -822,16 +799,17 @@ impl ChatFeedState {
     }
 
     pub fn record_quick_choices(&mut self, prompt: QuickChoicePrompt) {
-        let already_pending = self.entries.iter().rev().any(|entry| {
-            matches!(
-                entry,
-                ChatEntry::QuickChoice {
-                    prompt: existing,
-                    selected_option_id: None,
-                } if *existing == prompt
-            )
+        if prompt.turn_id.is_some() && prompt.turn_id == self.last_cancelled_turn_id {
+            return;
+        }
+        let already_recorded = self.entries.iter().rev().any(|entry| match entry {
+            ChatEntry::QuickChoice {
+                prompt: existing,
+                selected_option_id,
+            } => *existing == prompt && (prompt.turn_id.is_some() || selected_option_id.is_none()),
+            _ => false,
         });
-        if already_pending {
+        if already_recorded {
             return;
         }
         self.entries.push(ChatEntry::QuickChoice {
@@ -960,6 +938,38 @@ impl ChatFeedState {
 
     fn remove_active_role(&mut self, role: CrewRole) {
         self.active_roles.retain(|existing| *existing != role);
+    }
+
+    fn resolve_or_upsert_crew_turn_idx(&mut self, turn_id: TurnId, role: CrewRole) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, entry)| match entry {
+                ChatEntry::CrewTurn {
+                    turn_id: id,
+                    role: r,
+                    completed: false,
+                    failed: false,
+                    ..
+                } if *id == turn_id && *r == role => Some(idx),
+                _ => None,
+            })
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, entry)| match entry {
+                        ChatEntry::CrewTurn {
+                            turn_id: id,
+                            role: r,
+                            ..
+                        } if *id == turn_id && *r == role => Some(idx),
+                        _ => None,
+                    })
+            })
+            .unwrap_or_else(|| self.upsert_open_crew_turn_idx(turn_id, role))
     }
 
     fn upsert_open_crew_turn_idx(&mut self, turn_id: TurnId, role: CrewRole) -> usize {
