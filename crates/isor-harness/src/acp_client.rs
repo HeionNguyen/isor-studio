@@ -236,7 +236,7 @@ pub struct AcpCliRoleSession {
     driver_task: Option<JoinHandle<Result<(), agent_client_protocol::Error>>>,
     stderr_task: Option<JoinHandle<()>>,
     child: Mutex<Option<Child>>,
-    pg_guard: ProcessGroupGuard,
+    pg_guard: Mutex<ProcessGroupGuard>,
 }
 
 impl AcpCliRoleSession {
@@ -603,8 +603,58 @@ impl AcpCliRoleSession {
             driver_task: Some(driver_task),
             stderr_task: Some(stderr_task),
             child: Mutex::new(Some(child)),
-            pg_guard,
+            pg_guard: Mutex::new(pg_guard),
         })
+    }
+
+    fn signal_pg(&self, sig: libc::c_int) {
+        lock_unpoisoned(&self.pg_guard).signal_group(sig);
+    }
+
+    fn is_pg_alive(&self) -> bool {
+        lock_unpoisoned(&self.pg_guard).is_group_alive()
+    }
+
+    fn disarm_pg(&self) {
+        lock_unpoisoned(&self.pg_guard).disarm();
+    }
+
+    fn kill_and_reap_sync_inner(&self) {
+        self.alive.store(false, Ordering::Release);
+        {
+            let mut guard = lock_unpoisoned(&self.slot);
+            guard.active_prompt = None;
+            guard.cancel_all_permissions();
+        }
+
+        self.signal_pg(libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_millis(200);
+
+        let child_opt = {
+            let mut guard = lock_unpoisoned(&self.child);
+            guard.take()
+        };
+        if let Some(mut child) = child_opt
+            && child.id().is_some()
+        {
+            let _ = child.start_kill();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        }
+
+        while self.is_pg_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.disarm_pg();
     }
 
     fn check_child_still_running(&self) -> bool {
@@ -617,7 +667,12 @@ impl AcpCliRoleSession {
         };
         match child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_)) | Err(_) => {
+            Ok(Some(_)) => {
+                *guard = None;
+                self.alive.store(false, Ordering::Release);
+                false
+            }
+            Err(_) => {
                 self.alive.store(false, Ordering::Release);
                 false
             }
@@ -715,14 +770,10 @@ impl RoleSession for AcpCliRoleSession {
             return false;
         }
         let mut guard = lock_unpoisoned(&self.slot);
-        let idx = guard
-            .pending_permissions
-            .iter()
-            .position(|entry| {
-                entry.valid_option_ids.is_empty()
-                    || entry.valid_option_ids.iter().any(|id| id == trimmed)
-            })
-            .or_else(|| (!guard.pending_permissions.is_empty()).then_some(0));
+        let idx = guard.pending_permissions.iter().position(|entry| {
+            entry.valid_option_ids.is_empty()
+                || entry.valid_option_ids.iter().any(|id| id == trimmed)
+        });
 
         let Some(pos) = idx else {
             return false;
@@ -735,6 +786,10 @@ impl RoleSession for AcpCliRoleSession {
 
     fn is_alive(&self) -> bool {
         self.check_child_still_running()
+    }
+
+    fn abort_sync(&self) {
+        self.kill_and_reap_sync_inner();
     }
 
     async fn shutdown(&mut self) -> Result<(), HarnessError> {
@@ -757,7 +812,7 @@ impl RoleSession for AcpCliRoleSession {
             guard.take()
         };
 
-        self.pg_guard.signal_group(libc::SIGTERM);
+        self.signal_pg(libc::SIGTERM);
         let grace = Duration::from_millis(self.shutdown_grace_ms);
         let deadline = Instant::now() + grace;
 
@@ -767,20 +822,20 @@ impl RoleSession for AcpCliRoleSession {
             {
                 child_opt = None;
             }
-            if child_opt.is_none() && !self.pg_guard.is_group_alive() {
-                self.pg_guard.disarm();
+            if child_opt.is_none() && !self.is_pg_alive() {
+                self.disarm_pg();
                 break;
             }
             if Instant::now() >= deadline {
-                self.pg_guard.signal_group(libc::SIGKILL);
+                self.signal_pg(libc::SIGKILL);
                 if let Some(mut child) = child_opt.take() {
                     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 }
                 let kill_deadline = Instant::now() + Duration::from_millis(150);
-                while self.pg_guard.is_group_alive() && Instant::now() < kill_deadline {
+                while self.is_pg_alive() && Instant::now() < kill_deadline {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                self.pg_guard.disarm();
+                self.disarm_pg();
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -795,12 +850,6 @@ impl RoleSession for AcpCliRoleSession {
 
 impl Drop for AcpCliRoleSession {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        {
-            let mut guard = lock_unpoisoned(&self.slot);
-            guard.active_prompt = None;
-            guard.cancel_all_permissions();
-        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -810,26 +859,6 @@ impl Drop for AcpCliRoleSession {
         if let Some(stderr_task) = self.stderr_task.take() {
             stderr_task.abort();
         }
-
-        let had_unwaited_child = {
-            let mut guard = lock_unpoisoned(&self.child);
-            guard.take()
-        };
-
-        if let Some(mut child) = had_unwaited_child {
-            self.pg_guard.signal_group(libc::SIGKILL);
-            let _ = child.start_kill();
-            if let Ok(cpid) = libc::pid_t::try_from(self.pid)
-                && cpid > 0
-            {
-                let mut status: libc::c_int = 0;
-                // SAFETY: `cpid` is our direct child process which just received uncatchable `SIGKILL`;
-                // reaping its exit status prevents leaving a zombie entry in the OS process table.
-                unsafe {
-                    let _ = libc::waitpid(cpid, &raw mut status, 0);
-                }
-            }
-            self.pg_guard.disarm();
-        }
+        self.kill_and_reap_sync_inner();
     }
 }

@@ -207,8 +207,27 @@ pub async fn run_mock_acp_agent_stdio() -> Result<(), HarnessError> {
     Ok(())
 }
 
+fn find_cli_flag_value(flag: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    for window in args.windows(2) {
+        if window[0] == flag && !window[1].trim().is_empty() {
+            return Some(window[1].trim().to_owned());
+        }
+    }
+    let prefix = format!("{flag}=");
+    for arg in &args {
+        if let Some(rest) = arg.strip_prefix(&prefix)
+            && !rest.trim().is_empty()
+        {
+            return Some(rest.trim().to_owned());
+        }
+    }
+    None
+}
+
 async fn maybe_spawn_test_grandchild(role: CrewRole) -> Option<Child> {
-    let dir_raw = std::env::var("ISOR_MOCK_GRANDCHILD_DIR").ok()?;
+    let dir_raw = find_cli_flag_value("--grandchild-dir")
+        .or_else(|| std::env::var("ISOR_MOCK_GRANDCHILD_DIR").ok())?;
     let dir = PathBuf::from(dir_raw.trim());
     if dir.as_os_str().is_empty() {
         return None;
