@@ -84,4 +84,4 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) — `<name>.isor/` TOML schemas, `IsorScore` symbolic grammar, Groove/Humanizer engine, WAV/FLAC/Stem/MIDI I/O.
 - [`docs/05-ARCHITECTURE-ROADMAP.md`](docs/05-ARCHITECTURE-ROADMAP.md) — Ordered vertical architecture milestones (`Slice 00` – `Slice 12`) across Shared, Backend, and GPUI layers.
 - [`docs/06-DEVELOPMENT-GUIDE.md`](docs/06-DEVELOPMENT-GUIDE.md) — macOS build environment (`sccache`, `cargo-nextest`), headless verification gates, and contributor workflow.
-- [`CHANGELOG.md`](CHANGELOG.md) — Chronological engineering changelog across vertical architecture slices (`Slice 00` – `Slice 07`).
+- [`CHANGELOG.md`](CHANGELOG.md) — Chronological engineering changelog across vertical architecture slices (`Slice 00` – `Slice 08`).
