@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{
     FormatError, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_RELEASE_MS, MAX_SIDECHAIN_DB,
-    MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB, round_bpm,
-    round_db_f32, round_norm_f64, validate_f32_range, validate_f64_range,
-    validate_relative_isor_path,
+    MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS, MIN_SIDECHAIN_DB,
+    TRUE_PEAK_WARNING_THRESHOLD_DBTP, round_bpm, round_db_f32, round_norm_f64, validate_f32_range,
+    validate_f64_range, validate_relative_isor_path,
 };
 use crate::media::AudioClipSnapshot;
 use crate::rack::{CoreRackSpec, MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE};
@@ -1234,6 +1234,145 @@ pub fn valid_sidechain_sources(
     valid
 }
 
+fn dedup_track_ids(ids: Vec<TrackId>) -> Vec<TrackId> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn normalize_optional_summary(summary: Option<Arc<str>>) -> Option<Arc<str>> {
+    summary.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == raw.len() {
+            Some(raw)
+        } else {
+            Some(Arc::from(trimmed))
+        }
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct RawPreviewAcousticUpdate {
+    #[serde(default)]
+    integrated_lufs: Option<f32>,
+    #[serde(default)]
+    true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    clipped_samples: u64,
+    #[serde(default)]
+    base_integrated_lufs: Option<f32>,
+    #[serde(default)]
+    base_true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    low_end_masking_count: u32,
+    #[serde(default)]
+    low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default)]
+    clipping_tracks: Vec<TrackId>,
+    #[serde(default)]
+    masking_tracks: Vec<TrackId>,
+}
+
+/// Validated A/B acoustic comparison update applied atomically to a pending preview branch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawPreviewAcousticUpdate")]
+pub struct PreviewAcousticUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    pub clipped_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    pub low_end_masking_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipping_tracks: Vec<TrackId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masking_tracks: Vec<TrackId>,
+}
+
+impl PreviewAcousticUpdate {
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if let Some(lufs) = self.integrated_lufs {
+            validate_f32_range("diff.integrated_lufs", lufs, -200.0, 48.0)?;
+        }
+        if let Some(tp) = self.true_peak_dbtp {
+            validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
+        }
+        if let Some(base_lufs) = self.base_integrated_lufs {
+            validate_f32_range("diff.base_integrated_lufs", base_lufs, -200.0, 48.0)?;
+        }
+        if let Some(base_tp) = self.base_true_peak_dbtp {
+            validate_f32_range("diff.base_true_peak_dbtp", base_tp, -200.0, 48.0)?;
+        }
+        Ok(())
+    }
+
+    /// Validates and canonicalizes all numeric fields, trimming optional summary text and
+    /// deduplicating track ID lists in deterministic order.
+    pub fn normalized(self) -> Result<Self, FormatError> {
+        self.validate()?;
+        Ok(Self {
+            integrated_lufs: self.integrated_lufs.map(round_db_f32),
+            true_peak_dbtp: self.true_peak_dbtp.map(round_db_f32),
+            clipped_samples: self.clipped_samples,
+            base_integrated_lufs: self.base_integrated_lufs.map(round_db_f32),
+            base_true_peak_dbtp: self.base_true_peak_dbtp.map(round_db_f32),
+            low_end_masking_count: self.low_end_masking_count,
+            low_end_masking_summary: normalize_optional_summary(self.low_end_masking_summary),
+            clipping_tracks: dedup_track_ids(self.clipping_tracks),
+            masking_tracks: dedup_track_ids(self.masking_tracks),
+        })
+    }
+
+    #[must_use]
+    pub fn from_diff_summary(diff: &MusicalDiffSummary) -> Self {
+        Self {
+            integrated_lufs: diff.integrated_lufs,
+            true_peak_dbtp: diff.true_peak_dbtp,
+            clipped_samples: diff.clipped_samples,
+            base_integrated_lufs: diff.base_integrated_lufs,
+            base_true_peak_dbtp: diff.base_true_peak_dbtp,
+            low_end_masking_count: diff.low_end_masking_count,
+            low_end_masking_summary: diff.low_end_masking_summary.clone(),
+            clipping_tracks: diff.clipping_tracks.clone(),
+            masking_tracks: diff.masking_tracks.clone(),
+        }
+    }
+}
+
+impl TryFrom<RawPreviewAcousticUpdate> for PreviewAcousticUpdate {
+    type Error = FormatError;
+
+    fn try_from(raw: RawPreviewAcousticUpdate) -> Result<Self, Self::Error> {
+        Self {
+            integrated_lufs: raw.integrated_lufs,
+            true_peak_dbtp: raw.true_peak_dbtp,
+            clipped_samples: raw.clipped_samples,
+            base_integrated_lufs: raw.base_integrated_lufs,
+            base_true_peak_dbtp: raw.base_true_peak_dbtp,
+            low_end_masking_count: raw.low_end_masking_count,
+            low_end_masking_summary: raw.low_end_masking_summary,
+            clipping_tracks: raw.clipping_tracks,
+            masking_tracks: raw.masking_tracks,
+        }
+        .normalized()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct RawMusicalDiffSummary {
     base_revision: RevisionId,
@@ -1243,19 +1382,47 @@ struct RawMusicalDiffSummary {
     integrated_lufs: Option<f32>,
     #[serde(default)]
     true_peak_dbtp: Option<f32>,
+    #[serde(default)]
     clipped_samples: u64,
+    #[serde(default)]
+    base_integrated_lufs: Option<f32>,
+    #[serde(default)]
+    base_true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    low_end_masking_count: u32,
+    #[serde(default)]
+    low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default)]
+    clipping_tracks: Vec<TrackId>,
+    #[serde(default)]
+    masking_tracks: Vec<TrackId>,
 }
 
-/// Acoustic & structural summary displayed on the Sticky Musical Diff A/B Bar.
+/// Acoustic & structural summary displayed on the Sticky Musical Diff A/B Bar and Mixer Console.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawMusicalDiffSummary")]
 pub struct MusicalDiffSummary {
     pub base_revision: RevisionId,
     pub preview_revision: RevisionId,
     pub summary: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub true_peak_dbtp: Option<f32>,
+    #[serde(default)]
     pub clipped_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_true_peak_dbtp: Option<f32>,
+    #[serde(default)]
+    pub low_end_masking_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_end_masking_summary: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipping_tracks: Vec<TrackId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masking_tracks: Vec<TrackId>,
 }
 
 impl MusicalDiffSummary {
@@ -1271,7 +1438,68 @@ impl MusicalDiffSummary {
         if let Some(tp) = self.true_peak_dbtp {
             validate_f32_range("diff.true_peak_dbtp", tp, -200.0, 48.0)?;
         }
+        if let Some(base_lufs) = self.base_integrated_lufs {
+            validate_f32_range("diff.base_integrated_lufs", base_lufs, -200.0, 48.0)?;
+        }
+        if let Some(base_tp) = self.base_true_peak_dbtp {
+            validate_f32_range("diff.base_true_peak_dbtp", base_tp, -200.0, 48.0)?;
+        }
         Ok(())
+    }
+
+    /// Loudness change (`Preview B - Original A`) in Loudness Units (`LU`), rounded to `0.1`.
+    #[must_use]
+    pub fn lufs_delta(&self) -> Option<f32> {
+        match (self.integrated_lufs, self.base_integrated_lufs) {
+            (Some(preview), Some(base)) => Some(round_db_f32(preview - base)),
+            _ => None,
+        }
+    }
+
+    /// True-peak change (`Preview B - Original A`) in `dB`, rounded to `0.1`.
+    #[must_use]
+    pub fn true_peak_delta_dbtp(&self) -> Option<f32> {
+        match (self.true_peak_dbtp, self.base_true_peak_dbtp) {
+            (Some(preview), Some(base)) => Some(round_db_f32(preview - base)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when master samples clipped, true peak exceeds `-0.3 dBTP`, or any track is flagged clipping.
+    #[must_use]
+    pub fn has_peak_warning(&self) -> bool {
+        self.clipped_samples > 0
+            || self
+                .true_peak_dbtp
+                .is_some_and(|tp| tp > TRUE_PEAK_WARNING_THRESHOLD_DBTP)
+            || !self.clipping_tracks.is_empty()
+    }
+
+    /// Returns `true` when master bus samples clipped or master true peak exceeds `-0.3 dBTP`.
+    #[must_use]
+    pub fn has_master_peak_warning(&self) -> bool {
+        self.clipped_samples > 0
+            || self
+                .true_peak_dbtp
+                .is_some_and(|tp| tp > TRUE_PEAK_WARNING_THRESHOLD_DBTP)
+    }
+
+    /// Returns `true` when one or more low-end masking alerts (`40..=160 Hz`) are active.
+    #[must_use]
+    pub fn has_low_end_masking(&self) -> bool {
+        self.low_end_masking_count > 0 || !self.masking_tracks.is_empty()
+    }
+
+    /// Returns `true` if `track_id` is flagged as clipping in the latest preview acoustic report.
+    #[must_use]
+    pub fn is_track_clipping(&self, track_id: &TrackId) -> bool {
+        self.clipping_tracks.iter().any(|id| id == track_id)
+    }
+
+    /// Returns `true` if `track_id` participates in an active low-end masking alert (`40..=160 Hz`).
+    #[must_use]
+    pub fn is_track_masking(&self, track_id: &TrackId) -> bool {
+        self.masking_tracks.iter().any(|id| id == track_id)
     }
 }
 
@@ -1286,6 +1514,12 @@ impl TryFrom<RawMusicalDiffSummary> for MusicalDiffSummary {
             integrated_lufs: raw.integrated_lufs.map(round_db_f32),
             true_peak_dbtp: raw.true_peak_dbtp.map(round_db_f32),
             clipped_samples: raw.clipped_samples,
+            base_integrated_lufs: raw.base_integrated_lufs.map(round_db_f32),
+            base_true_peak_dbtp: raw.base_true_peak_dbtp.map(round_db_f32),
+            low_end_masking_count: raw.low_end_masking_count,
+            low_end_masking_summary: normalize_optional_summary(raw.low_end_masking_summary),
+            clipping_tracks: dedup_track_ids(raw.clipping_tracks),
+            masking_tracks: dedup_track_ids(raw.masking_tracks),
         };
         diff.validate()?;
         Ok(diff)

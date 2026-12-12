@@ -41,7 +41,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::analysis::compute_acoustic_metrics_for_state;
+use crate::analysis::compute_acoustic_comparison_for_states;
 use crate::catalog::McpCatalogStore;
 use crate::error::HarnessError;
 use crate::preview_guard::PreviewFileGuard;
@@ -201,6 +201,9 @@ fn map_harness_error(tool: McpToolId, err: HarnessError) -> Result<CallToolRespo
         HarnessError::Format(fe) => map_protocol_error(tool, ProtocolError::Format(fe)),
         HarnessError::Core(ce) => map_protocol_error(tool, ProtocolError::Core(ce)),
         HarnessError::Session(se) => map_protocol_error(tool, ProtocolError::from(se)),
+        HarnessError::Analysis(ae) => {
+            map_protocol_error(tool, ProtocolError::from(HarnessError::Analysis(ae)))
+        }
         other => Err(ErrorData::internal_error(other.to_string(), None)),
     }
 }
@@ -1575,14 +1578,16 @@ impl RoleScopedMcpServer {
         &self,
         args: AnalysisBounceMetricsArgs,
     ) -> Result<CallToolResponse, ErrorData> {
-        // Snapshot immutable `SessionState` synchronously and drop `SessionBackend`'s lock BEFORE
-        // running offline DSP bounce + BS.1770/True-Peak/masking analysis.
-        let (state, revision_id, has_pending_preview) = self.backend.preview_or_base_state();
+        // Snapshot immutable `SessionState`s synchronously under a single short lock and drop
+        // `SessionBackend`'s mutex BEFORE running offline DSP bounce + `isor-analysis` evaluation.
+        let (active_state, base_state, revision_id, has_pending_preview) =
+            self.backend.preview_and_base_states();
         let args_for_worker = args.clone();
 
         let bounce_res = tokio::task::spawn_blocking(move || {
-            compute_acoustic_metrics_for_state(
-                &state,
+            compute_acoustic_comparison_for_states(
+                &active_state,
+                base_state.as_ref(),
                 revision_id,
                 has_pending_preview,
                 &args_for_worker,
@@ -1596,22 +1601,20 @@ impl RoleScopedMcpServer {
             )
         })?;
 
-        let report = match bounce_res {
-            Ok(rep) => rep,
+        let outcome = match bounce_res {
+            Ok(outcome) => outcome,
             Err(err) => return map_harness_error(McpToolId::AnalysisBounceMetrics, err),
         };
 
-        if has_pending_preview
-            && let Err(err) = self.backend.update_preview_acoustic_metrics_if_active(
-                Some(report.integrated_lufs),
-                Some(report.true_peak_dbtp),
-                report.clipped_samples,
-            )
-        {
+        if let Err(err) = self.backend.record_acoustic_analysis_result(
+            revision_id,
+            has_pending_preview.then_some(outcome.preview_update),
+            outcome.sieve_alerts,
+        ) {
             return map_protocol_error(McpToolId::AnalysisBounceMetrics, err);
         }
 
-        encode_structured_ok(&report)
+        encode_structured_ok(&outcome.report)
     }
 
     fn execute_mixer_set_strips(

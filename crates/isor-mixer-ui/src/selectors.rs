@@ -536,6 +536,9 @@ pub const MIXER_MASTER_CEILING_UP_SELECTOR: &str = "mixer-master-ceiling-up";
 /// Master bus limiter ceiling preset cycle selector.
 pub const MIXER_MASTER_CEILING_CYCLE_SELECTOR: &str = "mixer-master-ceiling-cycle";
 
+/// Master bus acoustic clipping / true-peak warning badge selector.
+pub const MIXER_MASTER_CLIP_BADGE_SELECTOR: &str = "mixer-master-clip-badge";
+
 pub const MIXER_STRIP_SELECTORS: [&str; MAX_SELECTOR_TRACK_STRIPS] = [
     "mixer-strip-0",
     "mixer-strip-1",
@@ -688,6 +691,44 @@ pub const MIXER_FADER_SELECTORS: [&str; MAX_SELECTOR_TRACK_STRIPS] = [
     "mixer-strip-fader-15",
 ];
 
+pub const MIXER_CLIP_BADGE_SELECTORS: [&str; MAX_SELECTOR_TRACK_STRIPS] = [
+    "mixer-strip-clip-0",
+    "mixer-strip-clip-1",
+    "mixer-strip-clip-2",
+    "mixer-strip-clip-3",
+    "mixer-strip-clip-4",
+    "mixer-strip-clip-5",
+    "mixer-strip-clip-6",
+    "mixer-strip-clip-7",
+    "mixer-strip-clip-8",
+    "mixer-strip-clip-9",
+    "mixer-strip-clip-10",
+    "mixer-strip-clip-11",
+    "mixer-strip-clip-12",
+    "mixer-strip-clip-13",
+    "mixer-strip-clip-14",
+    "mixer-strip-clip-15",
+];
+
+pub const MIXER_MASKING_BADGE_SELECTORS: [&str; MAX_SELECTOR_TRACK_STRIPS] = [
+    "mixer-strip-mask-0",
+    "mixer-strip-mask-1",
+    "mixer-strip-mask-2",
+    "mixer-strip-mask-3",
+    "mixer-strip-mask-4",
+    "mixer-strip-mask-5",
+    "mixer-strip-mask-6",
+    "mixer-strip-mask-7",
+    "mixer-strip-mask-8",
+    "mixer-strip-mask-9",
+    "mixer-strip-mask-10",
+    "mixer-strip-mask-11",
+    "mixer-strip-mask-12",
+    "mixer-strip-mask-13",
+    "mixer-strip-mask-14",
+    "mixer-strip-mask-15",
+];
+
 #[must_use]
 pub const fn mixer_strip_selector(track_idx: usize) -> Option<&'static str> {
     if track_idx < MAX_SELECTOR_TRACK_STRIPS {
@@ -755,6 +796,24 @@ pub const fn mixer_pan_selector(track_idx: usize) -> Option<&'static str> {
 pub const fn mixer_fader_selector(track_idx: usize) -> Option<&'static str> {
     if track_idx < MAX_SELECTOR_TRACK_STRIPS {
         Some(MIXER_FADER_SELECTORS[track_idx])
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub const fn mixer_clip_badge_selector(track_idx: usize) -> Option<&'static str> {
+    if track_idx < MAX_SELECTOR_TRACK_STRIPS {
+        Some(MIXER_CLIP_BADGE_SELECTORS[track_idx])
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub const fn mixer_masking_badge_selector(track_idx: usize) -> Option<&'static str> {
+    if track_idx < MAX_SELECTOR_TRACK_STRIPS {
+        Some(MIXER_MASKING_BADGE_SELECTORS[track_idx])
     } else {
         None
     }

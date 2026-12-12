@@ -1,6 +1,5 @@
 //! ACP subprocess pool, 4-role Studio Crew router, Musical Context Sieve, and embedded MCP server.
 
-use isor_analysis as _;
 use isor_catalog as _;
 
 pub mod acp_client;
@@ -21,7 +20,10 @@ pub use acp_client::{
     AcpCliProvider, AcpCliRoleSession, ProcessGroupGuard, SCOPED_MCP_SERVER_NAME,
     build_scoped_mcp_server,
 };
-pub use analysis::{build_bounce_view_snapshot, compute_acoustic_metrics_for_state};
+pub use analysis::{
+    BounceAnalysisOutcome, build_bounce_view_snapshot, compute_acoustic_comparison_for_states,
+    compute_acoustic_metrics_for_state,
+};
 pub use catalog::McpCatalogStore;
 pub use crew_backend::{CrewOrchestrator, StudioCrewBackend, StudioCrewConfig};
 pub use error::HarnessError;

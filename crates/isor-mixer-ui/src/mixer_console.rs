@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use gpui::prelude::*;
-use gpui::{App, ElementId, SharedString, Window, div, px};
+use gpui::{App, ElementId, Rgba, SharedString, Window, div, px};
 use isor_core::TrackId;
 use isor_protocol::{
-    MAX_CEILING_DBTP, MIN_CEILING_DBTP, MasterTelemetryMeterView, ProjectCommand,
-    RealtimeTelemetryReader, SessionViewSnapshot, SidechainRoute, TrackKind, TrackSnapshot,
-    round_db_f32, round_norm_f32, valid_sidechain_sources,
+    MAX_CEILING_DBTP, MIN_CEILING_DBTP, MasterTelemetryMeterView, MusicalDiffSummary,
+    ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot, SidechainRoute,
+    TRUE_PEAK_WARNING_THRESHOLD_DBTP, TrackKind, TrackSnapshot, round_db_f32, round_norm_f32,
+    valid_sidechain_sources,
 };
 use isor_ui_kit::{
     Fader, PeakMeter, RotaryKnob, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme,
@@ -20,8 +21,9 @@ use crate::meter_probe::{MixerMeterPaintElement, MixerMeterPaintProbe};
 use crate::selectors::{
     MIXER_CONSOLE_ROOT_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
     MIXER_MASTER_CEILING_DOWN_SELECTOR, MIXER_MASTER_CEILING_UP_SELECTOR,
-    MIXER_MASTER_FADER_SELECTOR, MIXER_MASTER_STRIP_SELECTOR, mixer_fader_selector,
-    mixer_hpf_selector, mixer_mute_selector, mixer_pan_selector, mixer_select_selector,
+    MIXER_MASTER_CLIP_BADGE_SELECTOR, MIXER_MASTER_FADER_SELECTOR, MIXER_MASTER_STRIP_SELECTOR,
+    mixer_clip_badge_selector, mixer_fader_selector, mixer_hpf_selector,
+    mixer_masking_badge_selector, mixer_mute_selector, mixer_pan_selector, mixer_select_selector,
     mixer_sidechain_selector, mixer_solo_selector, mixer_strip_selector,
 };
 
@@ -139,11 +141,41 @@ fn format_sidechain_label(
     let source_label = tracks
         .iter()
         .find(|t| t.id == route.source_track_id)
-        .map_or_else(
-            || route.source_track_id.as_str(),
-            |t| t.name.as_ref(),
-        );
+        .map_or_else(|| route.source_track_id.as_str(), |t| t.name.as_ref());
     SharedString::from(format!("SC: {source_label}"))
+}
+
+fn track_strip_border_color(is_clipping: bool, is_selected: bool, theme: &StudioTheme) -> Rgba {
+    if is_clipping {
+        theme.accent_danger
+    } else if is_selected {
+        theme.border_focus
+    } else {
+        theme.border_subtle
+    }
+}
+
+fn master_strip_border_color(has_master_warning: bool, theme: &StudioTheme) -> Rgba {
+    if has_master_warning {
+        theme.accent_danger
+    } else {
+        theme.border_strong
+    }
+}
+
+fn format_master_clip_badge_label(diff: &MusicalDiffSummary) -> Option<&'static str> {
+    if !diff.has_master_peak_warning() {
+        return None;
+    }
+    let has_tp_over = diff
+        .true_peak_dbtp
+        .is_some_and(|tp| tp > TRUE_PEAK_WARNING_THRESHOLD_DBTP);
+    match (diff.clipped_samples > 0, has_tp_over) {
+        (true, true) => Some("TP! CLIP"),
+        (true, false) => Some("CLIP"),
+        (false, true) => Some("TP!"),
+        (false, false) => None,
+    }
 }
 
 /// Zone 3 Tab 3 stateless GPUI component rendering per-track vertical channel strips, acyclic
@@ -248,6 +280,8 @@ impl RenderOnce for MixerConsoleView {
             .gap(px(8.0))
             .overflow_x_scroll();
 
+        let pending_diff = self.snapshot.pending_diff.as_deref();
+
         for (track_idx, track) in self.snapshot.tracks.iter().enumerate() {
             let is_selected = self.selected_track_id.as_ref() == Some(&track.id);
             strips_row = strips_row.child(render_track_strip(
@@ -255,6 +289,7 @@ impl RenderOnce for MixerConsoleView {
                 track,
                 &self.snapshot.tracks,
                 is_selected,
+                pending_diff,
                 Arc::clone(&self.telemetry),
                 shared_cmd.as_ref(),
                 shared_select.as_ref(),
@@ -290,11 +325,14 @@ fn render_track_strip(
     track: &TrackSnapshot,
     all_tracks: &[Arc<TrackSnapshot>],
     is_selected: bool,
+    pending_diff: Option<&MusicalDiffSummary>,
     telemetry: Arc<dyn RealtimeTelemetryReader>,
     shared_cmd: Option<&Arc<CommandCallback>>,
     shared_select: Option<&Arc<TrackSelectCallback>>,
     theme: &StudioTheme,
 ) -> gpui::Stateful<gpui::Div> {
+    let is_clipping = pending_diff.is_some_and(|diff| diff.is_track_clipping(&track.id));
+    let is_masking = pending_diff.is_some_and(|diff| diff.is_track_masking(&track.id));
     let mut select_btn = StudioButton::new(
         SharedString::from(format!("mixer-select-track-{track_idx}")),
         SharedString::from(track.name.to_string()),
@@ -326,17 +364,15 @@ fn render_track_strip(
         .text_color(theme.accent_primary)
         .child(format_strip_device_badge(track));
 
-    let mut mute_btn = StudioButton::new(
-        SharedString::from(format!("mixer-mute-{track_idx}")),
-        "M",
-    )
-    .size(StudioButtonSize::Compact)
-    .active(track.mute)
-    .variant(if track.mute {
-        StudioButtonVariant::Danger
-    } else {
-        StudioButtonVariant::Neutral
-    });
+    let mut mute_btn =
+        StudioButton::new(SharedString::from(format!("mixer-mute-{track_idx}")), "M")
+            .size(StudioButtonSize::Compact)
+            .active(track.mute)
+            .variant(if track.mute {
+                StudioButtonVariant::Danger
+            } else {
+                StudioButtonVariant::Neutral
+            });
     if let Some(sel) = mixer_mute_selector(track_idx) {
         mute_btn = mute_btn.debug_selector(sel);
     }
@@ -353,17 +389,15 @@ fn render_track_strip(
         });
     }
 
-    let mut solo_btn = StudioButton::new(
-        SharedString::from(format!("mixer-solo-{track_idx}")),
-        "S",
-    )
-    .size(StudioButtonSize::Compact)
-    .active(track.solo)
-    .variant(if track.solo {
-        StudioButtonVariant::ToggleActive
-    } else {
-        StudioButtonVariant::Neutral
-    });
+    let mut solo_btn =
+        StudioButton::new(SharedString::from(format!("mixer-solo-{track_idx}")), "S")
+            .size(StudioButtonSize::Compact)
+            .active(track.solo)
+            .variant(if track.solo {
+                StudioButtonVariant::ToggleActive
+            } else {
+                StudioButtonVariant::Neutral
+            });
     if let Some(sel) = mixer_solo_selector(track_idx) {
         solo_btn = solo_btn.debug_selector(sel);
     }
@@ -500,7 +534,9 @@ fn render_track_strip(
     let gain_label = SharedString::from(format_gain_db(track.gain_db));
 
     let mut strip = div()
-        .id(SharedString::from(format!("mixer-channel-strip-{track_idx}")))
+        .id(SharedString::from(format!(
+            "mixer-channel-strip-{track_idx}"
+        )))
         .flex()
         .flex_col()
         .items_center()
@@ -516,11 +552,7 @@ fn render_track_strip(
             theme.surface_elevated
         })
         .border_1()
-        .border_color(if is_selected {
-            theme.border_focus
-        } else {
-            theme.border_subtle
-        })
+        .border_color(track_strip_border_color(is_clipping, is_selected, theme))
         .child(
             div()
                 .flex()
@@ -528,7 +560,52 @@ fn render_track_strip(
                 .gap(px(4.0))
                 .child(select_btn)
                 .child(badge),
-        )
+        );
+
+    if is_clipping || is_masking {
+        let mut warnings_row = div().flex().items_center().justify_center().gap(px(4.0));
+        if is_clipping {
+            let mut clip_badge = div()
+                .id(SharedString::from(format!(
+                    "mixer-strip-clip-badge-{track_idx}"
+                )))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.surface_input)
+                .border_1()
+                .border_color(theme.accent_danger)
+                .text_size(px(8.5))
+                .text_color(theme.accent_danger)
+                .child("CLIP");
+            if let Some(sel) = mixer_clip_badge_selector(track_idx) {
+                clip_badge = clip_badge.debug_selector(move || sel.to_owned());
+            }
+            warnings_row = warnings_row.child(clip_badge);
+        }
+        if is_masking {
+            let mut mask_badge = div()
+                .id(SharedString::from(format!(
+                    "mixer-strip-mask-badge-{track_idx}"
+                )))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.surface_input)
+                .border_1()
+                .border_color(theme.accent_solo)
+                .text_size(px(8.5))
+                .text_color(theme.accent_solo)
+                .child("LOW-END");
+            if let Some(sel) = mixer_masking_badge_selector(track_idx) {
+                mask_badge = mask_badge.debug_selector(move || sel.to_owned());
+            }
+            warnings_row = warnings_row.child(mask_badge);
+        }
+        strip = strip.child(warnings_row);
+    }
+
+    strip = strip
         .child(
             div()
                 .flex()
@@ -630,7 +707,13 @@ fn render_master_strip(
         .w(px(12.0))
         .h(px(80.0));
 
-    div()
+    let master_clip_label = snapshot
+        .pending_diff
+        .as_deref()
+        .and_then(format_master_clip_badge_label);
+    let has_master_warning = master_clip_label.is_some();
+
+    let mut master_strip = div()
         .id("mixer-master-strip")
         .debug_selector(|| MIXER_MASTER_STRIP_SELECTOR.to_owned())
         .flex()
@@ -644,7 +727,7 @@ fn render_master_strip(
         .rounded(px(5.0))
         .bg(theme.surface_chrome)
         .border_1()
-        .border_color(theme.border_strong)
+        .border_color(master_strip_border_color(has_master_warning, theme))
         .child(
             div()
                 .text_size(px(11.0))
@@ -660,7 +743,26 @@ fn render_master_strip(
                 .text_size(px(9.0))
                 .text_color(theme.accent_play)
                 .child("TRUE PEAK LIMITER"),
-        )
+        );
+
+    if let Some(label) = master_clip_label {
+        master_strip = master_strip.child(
+            div()
+                .id(MIXER_MASTER_CLIP_BADGE_SELECTOR)
+                .debug_selector(|| MIXER_MASTER_CLIP_BADGE_SELECTOR.to_owned())
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme.surface_input)
+                .border_1()
+                .border_color(theme.accent_danger)
+                .text_size(px(9.0))
+                .text_color(theme.accent_danger)
+                .child(label),
+        );
+    }
+
+    master_strip
         .child(
             div()
                 .flex()
@@ -684,4 +786,75 @@ fn render_master_strip(
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(format_gain_db(master_gain_db))),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use isor_core::RevisionId;
+    use isor_protocol::{MusicalDiffSummary, TRUE_PEAK_WARNING_THRESHOLD_DBTP};
+    use isor_ui_kit::StudioTheme;
+
+    use super::{
+        format_master_clip_badge_label, master_strip_border_color, track_strip_border_color,
+    };
+
+    fn diff_with(true_peak_dbtp: Option<f32>, clipped_samples: u64) -> MusicalDiffSummary {
+        MusicalDiffSummary {
+            base_revision: RevisionId::new(1),
+            preview_revision: RevisionId::new(2),
+            summary: Arc::from("Mix check"),
+            integrated_lufs: Some(-14.0),
+            true_peak_dbtp,
+            clipped_samples,
+            base_integrated_lufs: None,
+            base_true_peak_dbtp: None,
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn strip_and_master_border_colors_prioritize_clipping_accent() {
+        let theme = StudioTheme::dark_metal();
+        assert_eq!(
+            track_strip_border_color(true, false, &theme),
+            theme.accent_danger
+        );
+        assert_eq!(
+            track_strip_border_color(true, true, &theme),
+            theme.accent_danger
+        );
+        assert_eq!(
+            track_strip_border_color(false, true, &theme),
+            theme.border_focus
+        );
+        assert_eq!(
+            track_strip_border_color(false, false, &theme),
+            theme.border_subtle
+        );
+        assert_eq!(master_strip_border_color(true, &theme), theme.accent_danger);
+        assert_eq!(
+            master_strip_border_color(false, &theme),
+            theme.border_strong
+        );
+    }
+
+    #[test]
+    fn master_clip_badge_label_respects_threshold_and_clipped_samples() {
+        let clean = diff_with(Some(TRUE_PEAK_WARNING_THRESHOLD_DBTP), 0);
+        assert_eq!(format_master_clip_badge_label(&clean), None);
+
+        let tp_only = diff_with(Some(-0.2), 0);
+        assert_eq!(format_master_clip_badge_label(&tp_only), Some("TP!"));
+
+        let clip_only = diff_with(Some(-1.0), 4);
+        assert_eq!(format_master_clip_badge_label(&clip_only), Some("CLIP"));
+
+        let both = diff_with(Some(0.4), 12);
+        assert_eq!(format_master_clip_badge_label(&both), Some("TP! CLIP"));
+    }
 }

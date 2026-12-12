@@ -27,6 +27,9 @@ pub const AB_ACOUSTIC_METRICS_SELECTOR: &str = "ab-acoustic-metrics";
 /// Debug selector mounted only when `MusicalDiffBarState::has_peak_warning` is `true`.
 pub const AB_PEAK_WARNING_BADGE_SELECTOR: &str = "ab-peak-warning-badge";
 
+/// Debug selector mounted only when `MusicalDiffBarState::has_low_end_masking_warning` is `true`.
+pub const AB_MASKING_WARNING_BADGE_SELECTOR: &str = "ab-masking-warning-badge";
+
 /// Debug selector mounted when `MusicalDiffBarState::undo_redo_locked` is `true`.
 pub const AB_UNDO_LOCK_BADGE_SELECTOR: &str = "ab-undo-lock-badge";
 

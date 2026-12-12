@@ -6,24 +6,27 @@ use isor_core::{
     SamplePos, Scale, ScaleMode, SectionId, Tick, TimeSignature, TrackId,
 };
 use isor_protocol::{
-    AbSlot, AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget,
-    AnalysisBounceMetricsArgs, AutomationCurveShape, AutomationLaneSnapshot, AutomationPointSpec,
-    BackendEvent, CatalogSearchPluginsArgs, CatalogSearchSamplesArgs, ChordSetProgressionArgs,
-    ChordTrackTomlDto, CoreFxKind, CoreInstrumentKind, CrewRole, FormatError, InspectRangeArgs,
-    KeySignatureTomlDto, ListStarterPresetsArgs, LoopRange, LowEndMaskingAlert, MacroBinding,
-    MacroTargetDevice, MacroTargetRef, MasterBusTomlDto, McpMutationResult, McpToolId,
-    MixerConfigureRoutingArgs, MixerSetStripsArgs, MixerStripTomlDto, MixerTomlDto,
-    MixerWriteAutomationArgs, MockStudioBackend, MusicalContextSieve, MusicalDiffBarState,
-    MusicalSieveQuery, PluginFormatFilter, PluginSearchKind, ProjectCommand, ProtocolError,
-    QuickChoiceOption, QuickChoicePrompt, RackConfigureChainArgs, RackFxSpec, RackInstrumentSpec,
-    RackParamUpdate, RackSetParamsAndMacrosArgs, ReportQuickChoicesArgs, SIEVE_HEADER_V1,
-    SIEVE_MAX_TOKENS_CAP, ScoreClipTransform, ScoreCompileFailureDto, ScoreDeleteClipArgs,
-    ScoreToolDiagnostic, ScoreTransformClipArgs, ScoreWriteClipArgs, SectionTomlDto,
-    SectionUpsertMapArgs, SendRoute, SessionSetGlobalsArgs, SessionTomlDto, SessionViewSnapshot,
-    SidechainSourceTomlDto, SieveAcousticAlert, StarterPresetCategory, StudioBackendHandle,
-    TrackKind, TrackManageRosterArgs, TrackPeakMetric, TrackSnapshot, TrackTomlDto, TurnId,
-    draft2020_12_object_schema, estimate_sieve_tokens, parse_chord_progression_dsl, schemars,
-    serde_json, validate_role_isor_write_path,
+    AbSlot, AcousticMetricsReport, AcousticReport, AcousticWarningKind, AcousticWarningSeverity,
+    ActionPill, ActionPillId, ActionPillTarget, AnalysisBounceMetricsArgs, AutomationCurveShape,
+    AutomationLaneSnapshot, AutomationPointSpec, BackendEvent, CatalogSearchPluginsArgs,
+    CatalogSearchSamplesArgs, ChordSetProgressionArgs, ChordTrackTomlDto, CoreFxKind,
+    CoreInstrumentKind, CrewRole, FormatError, InspectRangeArgs, KeySignatureTomlDto,
+    LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, ListStarterPresetsArgs, LoopRange,
+    LowEndMaskingAlert, MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusTomlDto,
+    McpMutationResult, McpToolId, MixerConfigureRoutingArgs, MixerSetStripsArgs, MixerStripTomlDto,
+    MixerTomlDto, MixerWriteAutomationArgs, MockStudioBackend, MusicalContextSieve,
+    MusicalDiffBarState, MusicalDiffSummary, MusicalSieveQuery, PluginFormatFilter,
+    PluginSearchKind, PreviewAcousticUpdate, ProjectCommand, ProtocolError, QuickChoiceOption,
+    QuickChoicePrompt, RackConfigureChainArgs, RackFxSpec, RackInstrumentSpec, RackParamUpdate,
+    RackSetParamsAndMacrosArgs, ReportQuickChoicesArgs, SIEVE_HEADER_V1, SIEVE_MAX_TOKENS_CAP,
+    ScoreClipTransform, ScoreCompileFailureDto, ScoreDeleteClipArgs, ScoreToolDiagnostic,
+    ScoreTransformClipArgs, ScoreWriteClipArgs, SectionTomlDto, SectionUpsertMapArgs, SendRoute,
+    SessionSetGlobalsArgs, SessionTomlDto, SessionViewSnapshot, SidechainSourceTomlDto,
+    SieveAcousticAlert, StarterPresetCategory, StudioBackendHandle,
+    TRUE_PEAK_WARNING_THRESHOLD_DBTP, TrackAcousticWarning, TrackKind, TrackManageRosterArgs,
+    TrackPeakMetric, TrackSnapshot, TrackTomlDto, TurnId, draft2020_12_object_schema,
+    estimate_sieve_tokens, parse_chord_progression_dsl, schemars, serde_json,
+    validate_role_isor_write_path,
 };
 
 #[test]
@@ -1320,4 +1323,221 @@ fn mock_studio_backend_handles_new_commands_action_pills_quick_choices_and_diff_
     assert!(backend.snapshot().tracks[0].sends.is_empty());
 
     let _ = BTreeMap::<String, f64>::new();
+}
+
+#[test]
+fn slice08_acoustic_report_ab_diff_deltas_warnings_and_backward_compat() {
+    assert_eq!(TRUE_PEAK_WARNING_THRESHOLD_DBTP, -0.3);
+    assert_eq!(LOW_END_MASKING_MIN_HZ, 40);
+    assert_eq!(LOW_END_MASKING_MAX_HZ, 160);
+
+    let trk_drums = TrackId::new("trk_drums").expect("drums id");
+    let trk_bass = TrackId::new("trk_bass").expect("bass id");
+    let trk_keys = TrackId::new("trk_keys").expect("keys id");
+
+    // 1. Backward-compatible deserialization of legacy JSON without Slice 08 optional fields
+    let legacy_peak: TrackPeakMetric =
+        serde_json::from_str(r#"{"track_id":"trk_drums","peak_dbfs":-2.4,"rms_dbfs":-9.1}"#)
+            .expect("legacy TrackPeakMetric");
+    assert_eq!(legacy_peak.true_peak_dbtp, None);
+    assert_eq!(legacy_peak.clipped_samples, 0);
+    assert!(!legacy_peak.is_clipping());
+
+    let legacy_mask: LowEndMaskingAlert = serde_json::from_str(
+        r#"{"track_a":"trk_drums","track_b":"trk_bass","band_hz":[45,140],"bar_start":1,"bar_end":5,"suggestion":"HPF"}"#,
+    )
+    .expect("legacy LowEndMaskingAlert");
+    assert_eq!(legacy_mask.peak_clash_hz, None);
+    assert_eq!(legacy_mask.overlap_db, None);
+
+    let legacy_diff: MusicalDiffSummary = serde_json::from_str(
+        r#"{"base_revision":1,"preview_revision":2,"summary":"Legacy diff","integrated_lufs":-14.0,"true_peak_dbtp":-1.0,"clipped_samples":0}"#,
+    )
+    .expect("legacy MusicalDiffSummary");
+    assert_eq!(legacy_diff.lufs_delta(), None);
+    assert_eq!(legacy_diff.true_peak_delta_dbtp(), None);
+    assert!(!legacy_diff.has_peak_warning());
+    assert!(!legacy_diff.has_low_end_masking());
+
+    // 2. Spectral masking validation (`40..=160 Hz`) and `TrackPeakMetric::is_clipping()` (`-0.3 dBTP`)
+    assert!(
+        LowEndMaskingAlert::new(
+            trk_drums.clone(),
+            trk_bass.clone(),
+            (40, 160),
+            1,
+            5,
+            "Apply HPF"
+        )
+        .expect("alert")
+        .with_spectral_details(Some(25.0), Some(-12.0))
+        .is_err(),
+        "peak_clash_hz below 40 Hz must fail validation"
+    );
+    assert!(
+        LowEndMaskingAlert::new(
+            trk_drums.clone(),
+            trk_bass.clone(),
+            (40, 160),
+            1,
+            5,
+            "Apply HPF"
+        )
+        .expect("alert")
+        .with_spectral_details(Some(200.0), Some(-12.0))
+        .is_err(),
+        "peak_clash_hz above 160 Hz must fail validation"
+    );
+    assert!(
+        TrackAcousticWarning::new(
+            trk_drums.clone(),
+            AcousticWarningKind::Clipping,
+            AcousticWarningSeverity::Critical,
+            "   "
+        )
+        .is_err(),
+        "blank TrackAcousticWarning detail must fail validation"
+    );
+
+    let drums_hot =
+        TrackPeakMetric::new_detailed(trk_drums.clone(), -0.5, -6.0, Some(-0.2), 0).expect("hot");
+    assert!(
+        drums_hot.is_clipping(),
+        "true_peak_dbtp > -0.3 dBTP must flag clipping"
+    );
+    let bass_safe =
+        TrackPeakMetric::new_detailed(trk_bass.clone(), -3.0, -10.5, Some(-0.3), 0).expect("safe");
+    assert!(
+        !bass_safe.is_clipping(),
+        "true_peak_dbtp == -0.3 dBTP with 0 clips must not flag clipping"
+    );
+
+    // 3. Unified `AcousticReport` + `PreviewAcousticUpdate::from_reports` + `MockStudioBackend`
+    let base_report: AcousticReport = AcousticReport::new(
+        1,
+        5,
+        -15.9,
+        -14.5,
+        -0.2,
+        4,
+        vec![drums_hot.clone()],
+        Vec::new(),
+    )
+    .expect("base report");
+
+    let masking = LowEndMaskingAlert::new(
+        trk_drums.clone(),
+        trk_bass.clone(),
+        (40, 160),
+        1,
+        5,
+        "Apply HPF @ 120Hz or sidechain ducking on trk_bass",
+    )
+    .expect("masking")
+    .with_spectral_details(Some(60.0), Some(-14.2))
+    .expect("spectral details");
+
+    let preview_report: AcousticReport = AcousticReport::new(
+        1,
+        5,
+        -14.1,
+        -12.8,
+        -1.1,
+        0,
+        vec![drums_hot, bass_safe],
+        vec![masking],
+    )
+    .expect("preview report");
+
+    assert!(!preview_report.has_peak_warning());
+    assert!(preview_report.has_low_end_masking());
+    assert_eq!(preview_report.clipping_track_ids(), vec![trk_drums.clone()]);
+    assert_eq!(
+        preview_report.masking_track_ids(),
+        vec![trk_drums.clone(), trk_bass.clone()]
+    );
+    let warnings = preview_report.track_warnings();
+    assert!(warnings.iter().any(|w| {
+        w.track_id == trk_drums
+            && w.kind == AcousticWarningKind::TruePeakOver
+            && w.severity == AcousticWarningSeverity::Critical
+    }));
+    assert!(warnings.iter().any(|w| {
+        w.track_id == trk_bass
+            && w.kind == AcousticWarningKind::LowEndMasking
+            && w.severity == AcousticWarningSeverity::Warning
+    }));
+
+    let initial = SessionViewSnapshot {
+        tracks: Arc::from([
+            Arc::new(TrackSnapshot::new(trk_drums.clone(), "Drums", TrackKind::Midi).expect("d")),
+            Arc::new(TrackSnapshot::new(trk_bass.clone(), "Bass", TrackKind::Midi).expect("b")),
+            Arc::new(TrackSnapshot::new(trk_keys.clone(), "Keys", TrackKind::Midi).expect("k")),
+        ]),
+        ..SessionViewSnapshot::default()
+    };
+    let backend = MockStudioBackend::new(initial);
+    backend
+        .send_command(ProjectCommand::BeginPreview {
+            summary: "@mixer balanced chorus".to_owned(),
+        })
+        .expect("begin preview");
+    backend
+        .set_preview_acoustic_reports(&preview_report, Some(&base_report))
+        .expect("apply preview reports");
+
+    let snap = backend.snapshot();
+    let diff = snap.pending_diff.as_ref().expect("pending diff");
+    assert_eq!(diff.integrated_lufs, Some(-14.1));
+    assert_eq!(diff.base_integrated_lufs, Some(-15.9));
+    assert_eq!(diff.lufs_delta(), Some(1.8));
+    assert_eq!(diff.true_peak_dbtp, Some(-1.1));
+    assert_eq!(diff.base_true_peak_dbtp, Some(-0.2));
+    assert_eq!(diff.true_peak_delta_dbtp(), Some(-0.9));
+    assert_eq!(diff.low_end_masking_count, 1);
+    assert!(diff.has_low_end_masking());
+    assert!(diff.has_peak_warning());
+    assert!(!diff.has_master_peak_warning());
+    assert!(diff.is_track_clipping(&trk_drums));
+    assert!(!diff.is_track_clipping(&trk_keys));
+    assert!(diff.is_track_masking(&trk_drums));
+    assert!(diff.is_track_masking(&trk_bass));
+    assert!(!diff.is_track_masking(&trk_keys));
+
+    let bar_state = MusicalDiffBarState::from_snapshot(&snap);
+    assert_eq!(bar_state.lufs_delta, Some(1.8));
+    assert_eq!(bar_state.true_peak_delta_dbtp, Some(-0.9));
+    assert!(bar_state.has_peak_warning);
+    assert!(bar_state.has_low_end_masking_warning);
+    assert_eq!(bar_state.low_end_masking_count, 1);
+    assert!(bar_state.low_end_masking_summary.is_some());
+
+    // Authoritative recomputation on wire deserialization (tampered booleans/deltas ignored)
+    let mut tampered = serde_json::to_value(&bar_state).expect("serialize bar state");
+    tampered["has_peak_warning"] = serde_json::json!(false);
+    tampered["has_low_end_masking_warning"] = serde_json::json!(false);
+    tampered["lufs_delta"] = serde_json::json!(99.0);
+    let roundtrip: MusicalDiffBarState =
+        serde_json::from_value(tampered).expect("deserialize bar state");
+    assert_eq!(roundtrip, bar_state);
+
+    // Clean PreviewAcousticUpdate clears all warnings
+    backend
+        .set_preview_acoustic_update(PreviewAcousticUpdate {
+            integrated_lufs: Some(-14.0),
+            true_peak_dbtp: Some(-1.2),
+            clipped_samples: 0,
+            base_integrated_lufs: Some(-15.5),
+            base_true_peak_dbtp: Some(-0.4),
+            low_end_masking_count: 0,
+            low_end_masking_summary: None,
+            clipping_tracks: Vec::new(),
+            masking_tracks: Vec::new(),
+        })
+        .expect("apply clean update");
+    let clean_bar = MusicalDiffBarState::from_snapshot(&backend.snapshot());
+    assert!(!clean_bar.has_peak_warning);
+    assert!(!clean_bar.has_low_end_masking_warning);
+    assert_eq!(clean_bar.lufs_delta, Some(1.5));
+    assert_eq!(clean_bar.true_peak_delta_dbtp, Some(-0.8));
 }

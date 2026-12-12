@@ -386,8 +386,8 @@ impl CrewRouter {
             return Err(HarnessError::TurnCancelled { turn_id });
         }
 
-        let sieve_query =
-            MusicalSieveQuery::new(None, Vec::new(), Vec::new(), self.sieve_max_tokens)?;
+        let alerts = self.backend.latest_acoustic_alerts();
+        let sieve_query = MusicalSieveQuery::new(None, Vec::new(), alerts, self.sieve_max_tokens)?;
         let sieve = build_musical_context_sieve_from_backend(&self.backend, &sieve_query)?;
 
         let formatted_prompt = match handoff_origin {
