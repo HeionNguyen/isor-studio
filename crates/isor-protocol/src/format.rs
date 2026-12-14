@@ -9,6 +9,7 @@ use isor_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::catalog::{DRUM_PAD_COUNT, DrumPadBinding, validate_sha256_hex};
 use crate::media::{AudioClipSnapshot, validate_sample_rate, validate_sha256_asset_id};
 
 use crate::rack::{
@@ -1366,6 +1367,114 @@ impl TryFrom<RawMixerTomlDto> for MixerTomlDto {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize)]
+struct RawDrumPadTomlDto {
+    pad_index: u8,
+    sample_path: String,
+    #[serde(default)]
+    sample_name: Option<String>,
+    #[serde(default)]
+    sample_sha256: Option<String>,
+}
+
+/// Validated `[[instrument.drum_pads]]` entry in `<name>.isor/racks/<track_id>.rack.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawDrumPadTomlDto")]
+pub struct DrumPadTomlDto {
+    pub pad_index: u8,
+    pub sample_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_sha256: Option<String>,
+}
+
+impl DrumPadTomlDto {
+    pub fn new(
+        pad_index: u8,
+        sample_path: impl Into<String>,
+        sample_name: Option<String>,
+        sample_sha256: Option<String>,
+    ) -> Result<Self, FormatError> {
+        if usize::from(pad_index) >= DRUM_PAD_COUNT {
+            return Err(FormatError::OutOfRange {
+                field: "instrument.drum_pads.pad_index",
+                value: f64::from(pad_index),
+                min: 0.0,
+                max: (DRUM_PAD_COUNT - 1) as f64,
+            });
+        }
+        let sample_path = sample_path.into();
+        let trimmed_path = sample_path.trim();
+        if trimmed_path.is_empty() {
+            return Err(FormatError::EmptyField {
+                field: "instrument.drum_pads.sample_path",
+            });
+        }
+        let sample_path = if trimmed_path.len() == sample_path.len() {
+            sample_path
+        } else {
+            trimmed_path.to_owned()
+        };
+        let sample_name = match sample_name {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(FormatError::EmptyField {
+                        field: "instrument.drum_pads.sample_name",
+                    });
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let sample_sha256 = match sample_sha256 {
+            Some(hash) => Some(validate_sha256_hex(
+                &hash,
+                "instrument.drum_pads.sample_sha256",
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            pad_index,
+            sample_path,
+            sample_name,
+            sample_sha256,
+        })
+    }
+
+    pub fn to_binding(&self) -> Result<DrumPadBinding, FormatError> {
+        DrumPadBinding::new(
+            self.pad_index,
+            Arc::<str>::from(self.sample_path.as_str()),
+            self.sample_name.as_deref().map(Arc::from),
+            self.sample_sha256.as_deref().map(Arc::from),
+        )
+    }
+
+    pub fn from_binding(binding: &DrumPadBinding) -> Result<Self, FormatError> {
+        Self::new(
+            binding.pad_index,
+            binding.sample_path.as_ref(),
+            binding.sample_name.as_ref().map(ToString::to_string),
+            binding.sample_sha256.as_ref().map(ToString::to_string),
+        )
+    }
+}
+
+impl TryFrom<RawDrumPadTomlDto> for DrumPadTomlDto {
+    type Error = FormatError;
+
+    fn try_from(raw: RawDrumPadTomlDto) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.pad_index,
+            raw.sample_path,
+            raw.sample_name,
+            raw.sample_sha256,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct RawInstrumentTomlDto {
     kind: String,
     #[serde(default)]
@@ -1374,8 +1483,14 @@ struct RawInstrumentTomlDto {
     sfz: Option<String>,
     #[serde(default)]
     params: BTreeMap<String, f64>,
+    #[serde(default)]
+    drum_pads: Vec<DrumPadTomlDto>,
 }
 
+/// Validated `[instrument]` table in `<name>.isor/racks/<track_id>.rack.toml`.
+///
+/// Scalar fields (`kind`, `preset`, `sfz`) strictly precede `params` and `drum_pads`
+/// so TOML serialization never emits `ValueAfterTable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawInstrumentTomlDto")]
 pub struct InstrumentTomlDto {
@@ -1386,6 +1501,8 @@ pub struct InstrumentTomlDto {
     pub sfz: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drum_pads: Vec<DrumPadTomlDto>,
 }
 
 impl InstrumentTomlDto {
@@ -1394,14 +1511,24 @@ impl InstrumentTomlDto {
         preset: Option<String>,
         params: BTreeMap<String, f64>,
     ) -> Result<Self, FormatError> {
-        Self::with_sfz(kind, preset, None, params)
+        Self::with_sfz_and_drum_pads(kind, preset, None, params, Vec::new())
     }
 
     pub fn with_sfz(
         kind: impl Into<String>,
         preset: Option<String>,
         sfz: Option<String>,
+        params: BTreeMap<String, f64>,
+    ) -> Result<Self, FormatError> {
+        Self::with_sfz_and_drum_pads(kind, preset, sfz, params, Vec::new())
+    }
+
+    pub fn with_sfz_and_drum_pads(
+        kind: impl Into<String>,
+        preset: Option<String>,
+        sfz: Option<String>,
         mut params: BTreeMap<String, f64>,
+        drum_pads: Vec<DrumPadTomlDto>,
     ) -> Result<Self, FormatError> {
         let kind = kind.into();
         let parsed_kind = RackInstrumentKind::parse(&kind)?;
@@ -1428,11 +1555,30 @@ impl InstrumentTomlDto {
             validate_f64_range("instrument.params", *val, -1_000_000.0, 1_000_000.0)?;
             *val = round_norm_f64(*val);
         }
+        let mut seen_pads = BTreeSet::new();
+        let mut normalized_pads = Vec::with_capacity(drum_pads.len());
+        for pad in drum_pads {
+            let clean = DrumPadTomlDto::new(
+                pad.pad_index,
+                pad.sample_path,
+                pad.sample_name,
+                pad.sample_sha256,
+            )?;
+            if !seen_pads.insert(clean.pad_index) {
+                return Err(FormatError::DuplicateId {
+                    kind: "DrumPadIndex",
+                    id: clean.pad_index.to_string(),
+                });
+            }
+            normalized_pads.push(clean);
+        }
+        normalized_pads.sort_by_key(|p| p.pad_index);
         Ok(Self {
             kind: parsed_kind.wire_id().to_owned(),
             preset,
             sfz,
             params,
+            drum_pads: normalized_pads,
         })
     }
 }
@@ -1441,7 +1587,7 @@ impl TryFrom<RawInstrumentTomlDto> for InstrumentTomlDto {
     type Error = FormatError;
 
     fn try_from(raw: RawInstrumentTomlDto) -> Result<Self, Self::Error> {
-        Self::with_sfz(raw.kind, raw.preset, raw.sfz, raw.params)
+        Self::with_sfz_and_drum_pads(raw.kind, raw.preset, raw.sfz, raw.params, raw.drum_pads)
     }
 }
 
@@ -1658,11 +1804,12 @@ impl RackTomlDto {
                 found: self.schema_version,
             });
         }
-        self.instrument = InstrumentTomlDto::with_sfz(
+        self.instrument = InstrumentTomlDto::with_sfz_and_drum_pads(
             self.instrument.kind.clone(),
             self.instrument.preset.clone(),
             self.instrument.sfz.clone(),
             self.instrument.params.clone(),
+            self.instrument.drum_pads.clone(),
         )?;
         let mut fx_ids = BTreeSet::new();
         let mut normalized_fx = Vec::with_capacity(self.fx_chain.len());
@@ -1715,11 +1862,25 @@ impl RackTomlDto {
                 found: self.schema_version,
             });
         }
-        let instrument = RackInstrumentSpec::new(
+        let mut drum_pad_samples = BTreeMap::new();
+        for pad in &self.instrument.drum_pads {
+            let binding = pad.to_binding()?;
+            if drum_pad_samples
+                .insert(binding.pad_index, binding)
+                .is_some()
+            {
+                return Err(FormatError::DuplicateId {
+                    kind: "DrumPadIndex",
+                    id: pad.pad_index.to_string(),
+                });
+            }
+        }
+        let instrument = RackInstrumentSpec::with_drum_pad_samples(
             RackInstrumentKind::parse(&self.instrument.kind)?,
             self.instrument.preset.as_deref().map(Arc::from),
             self.instrument.sfz.as_deref().map(Arc::from),
             self.instrument.params.clone(),
+            drum_pad_samples,
         )?;
         let mut fx_chain = Vec::with_capacity(self.fx_chain.len());
         for fx in &self.fx_chain {
@@ -1757,11 +1918,16 @@ impl RackTomlDto {
         spec: &CoreRackSpec,
     ) -> Result<Self, FormatError> {
         spec.validate()?;
-        let instrument = InstrumentTomlDto::with_sfz(
+        let mut drum_pads = Vec::with_capacity(spec.instrument.drum_pad_samples.len());
+        for binding in spec.instrument.drum_pad_samples.values() {
+            drum_pads.push(DrumPadTomlDto::from_binding(binding)?);
+        }
+        let instrument = InstrumentTomlDto::with_sfz_and_drum_pads(
             spec.instrument.kind.wire_id(),
             spec.instrument.preset.as_ref().map(ToString::to_string),
             spec.instrument.sfz.as_ref().map(ToString::to_string),
             spec.instrument.params.clone(),
+            drum_pads,
         )?;
         let mut fx_chain = Vec::with_capacity(spec.fx_chain.len());
         for fx in spec.fx_chain.iter() {

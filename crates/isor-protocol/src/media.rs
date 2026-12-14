@@ -2,21 +2,29 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use isor_core::{
-    AssetId, ClipId, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TempoMap, Tick, TrackId,
-};
+use isor_core::{AssetId, ClipId, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TempoMap, Tick, TrackId};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::format::{
-    FormatError, MAX_GAIN_DB, MIN_GAIN_DB, round_db_f32, validate_f32_range,
-};
+use crate::format::{FormatError, MAX_GAIN_DB, MIN_GAIN_DB, round_db_f32, validate_f32_range};
 
 /// Canonical 4-level multi-resolution waveform mipmap decimation factors (`frames / bucket`).
 pub const CANONICAL_MIPMAP_FACTORS: [u32; 4] = [64, 256, 1024, 4096];
 
 /// Monotonically increasing identifier for asynchronous media import/export jobs.
 #[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct JobId(pub u64);
@@ -74,7 +82,10 @@ fn sanitize_sample(sample: f32) -> f32 {
     }
 }
 
-pub(crate) fn validate_sample_rate(field: &'static str, sample_rate: u32) -> Result<(), FormatError> {
+pub(crate) fn validate_sample_rate(
+    field: &'static str,
+    sample_rate: u32,
+) -> Result<(), FormatError> {
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
         return Err(FormatError::OutOfRange {
             field,
@@ -594,10 +605,7 @@ impl DecodedAudioBuffer {
         })
     }
 
-    pub fn new_mono(
-        sample_rate: u32,
-        mono: impl Into<Arc<[f32]>>,
-    ) -> Result<Self, FormatError> {
+    pub fn new_mono(sample_rate: u32, mono: impl Into<Arc<[f32]>>) -> Result<Self, FormatError> {
         validate_sample_rate("audio_buffer.sample_rate", sample_rate)?;
         let left = mono.into();
         let right = Arc::clone(&left);
@@ -792,7 +800,8 @@ impl AudioClipSnapshot {
     /// Exclusive end tick on the timeline under `tempo_map`.
     #[must_use]
     pub fn end_tick(&self, tempo_map: &TempoMap) -> Tick {
-        self.start_tick.saturating_add(self.duration_ticks(tempo_map))
+        self.start_tick
+            .saturating_add(self.duration_ticks(tempo_map))
     }
 }
 
@@ -1236,7 +1245,9 @@ impl JobProgress {
 
     pub fn validate(&self) -> Result<(), FormatError> {
         if self.job_id.as_u64() == 0 {
-            return Err(FormatError::InvalidJobSpec("job_progress job_id must be >= 1"));
+            return Err(FormatError::InvalidJobSpec(
+                "job_progress job_id must be >= 1",
+            ));
         }
         if self.completed_units > self.total_units {
             return Err(FormatError::InvalidJobSpec(

@@ -6,6 +6,7 @@ use isor_core::DeviceId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{DRUM_PAD_COUNT, DrumPadBinding};
 use crate::format::{FormatError, MAX_MACRO_SLOTS, round_norm_f64, validate_f64_range};
 use crate::snapshot::TrackKind;
 
@@ -1406,11 +1407,13 @@ struct RawRackInstrumentSpec {
     sfz: Option<Arc<str>>,
     #[serde(default)]
     params: BTreeMap<String, f64>,
+    #[serde(default)]
+    drum_pad_samples: BTreeMap<u8, DrumPadBinding>,
 }
 
 /// Validated primary instrument configuration for a track's [`CoreRackSpec`].
 ///
-/// Scalar fields (`kind`, `preset`, `sfz`) precede `params` so TOML output never triggers `ValueAfterTable`.
+/// Scalar fields (`kind`, `preset`, `sfz`) precede `params` and `drum_pad_samples` so TOML output never triggers `ValueAfterTable`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawRackInstrumentSpec")]
 pub struct RackInstrumentSpec {
@@ -1421,6 +1424,8 @@ pub struct RackInstrumentSpec {
     pub sfz: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drum_pad_samples: BTreeMap<u8, DrumPadBinding>,
 }
 
 impl RackInstrumentSpec {
@@ -1429,6 +1434,16 @@ impl RackInstrumentSpec {
         preset: Option<Arc<str>>,
         sfz: Option<Arc<str>>,
         params: BTreeMap<String, f64>,
+    ) -> Result<Self, FormatError> {
+        Self::with_drum_pad_samples(kind, preset, sfz, params, BTreeMap::new())
+    }
+
+    pub fn with_drum_pad_samples(
+        kind: RackInstrumentKind,
+        preset: Option<Arc<str>>,
+        sfz: Option<Arc<str>>,
+        params: BTreeMap<String, f64>,
+        drum_pad_samples: BTreeMap<u8, DrumPadBinding>,
     ) -> Result<Self, FormatError> {
         kind.validate()?;
         let normalized_preset = match preset {
@@ -1460,11 +1475,36 @@ impl RackInstrumentSpec {
         };
         let normalized_params =
             validate_and_normalize_params(&params, "instrument.params.key", "instrument.params")?;
+        let mut normalized_pads = BTreeMap::new();
+        for (pad_key, binding) in drum_pad_samples {
+            if usize::from(pad_key) >= DRUM_PAD_COUNT {
+                return Err(FormatError::OutOfRange {
+                    field: "instrument.drum_pad_samples.pad_index",
+                    value: f64::from(pad_key),
+                    min: 0.0,
+                    max: (DRUM_PAD_COUNT - 1) as f64,
+                });
+            }
+            let clean = DrumPadBinding::new(
+                binding.pad_index,
+                binding.sample_path,
+                binding.sample_name,
+                binding.sample_sha256,
+            )?;
+            if clean.pad_index != pad_key {
+                return Err(FormatError::InvalidToolArguments {
+                    field: "instrument.drum_pad_samples",
+                    reason: "drum pad map key must match binding.pad_index",
+                });
+            }
+            normalized_pads.insert(pad_key, clean);
+        }
         Ok(Self {
             kind,
             preset: normalized_preset,
             sfz: normalized_sfz,
             params: normalized_params,
+            drum_pad_samples: normalized_pads,
         })
     }
 
@@ -1475,15 +1515,37 @@ impl RackInstrumentSpec {
             preset: None,
             sfz: None,
             params: BTreeMap::new(),
+            drum_pad_samples: BTreeMap::new(),
         }
     }
 
+    /// Assigns a validated custom sample binding to `binding.pad_index` (`0..16`).
+    pub fn set_drum_pad_sample(&mut self, binding: DrumPadBinding) -> Result<(), FormatError> {
+        binding.validate()?;
+        self.drum_pad_samples.insert(binding.pad_index, binding);
+        Ok(())
+    }
+
+    /// Clears a custom sample override on `pad_index` (`0..16`), returning `true` if one was removed.
+    pub fn clear_drum_pad_sample(&mut self, pad_index: u8) -> Result<bool, FormatError> {
+        if usize::from(pad_index) >= DRUM_PAD_COUNT {
+            return Err(FormatError::OutOfRange {
+                field: "instrument.drum_pad_samples.pad_index",
+                value: f64::from(pad_index),
+                min: 0.0,
+                max: (DRUM_PAD_COUNT - 1) as f64,
+            });
+        }
+        Ok(self.drum_pad_samples.remove(&pad_index).is_some())
+    }
+
     pub fn validate(&self) -> Result<(), FormatError> {
-        let _ = Self::new(
+        let _ = Self::with_drum_pad_samples(
             self.kind.clone(),
             self.preset.clone(),
             self.sfz.clone(),
             self.params.clone(),
+            self.drum_pad_samples.clone(),
         )?;
         Ok(())
     }
@@ -1493,7 +1555,13 @@ impl TryFrom<RawRackInstrumentSpec> for RackInstrumentSpec {
     type Error = FormatError;
 
     fn try_from(raw: RawRackInstrumentSpec) -> Result<Self, Self::Error> {
-        Self::new(raw.kind, raw.preset, raw.sfz, raw.params)
+        Self::with_drum_pad_samples(
+            raw.kind,
+            raw.preset,
+            raw.sfz,
+            raw.params,
+            raw.drum_pad_samples,
+        )
     }
 }
 
@@ -1894,6 +1962,7 @@ impl CoreRackSpec {
             preset: Some(Arc::from(preset)),
             sfz: None,
             params: BTreeMap::new(),
+            drum_pad_samples: BTreeMap::new(),
         };
 
         match inst_kind {

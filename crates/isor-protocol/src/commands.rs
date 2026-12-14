@@ -11,6 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::catalog::{
+    SampleAuditionState, SampleCatalogQuery, SampleCatalogState, SampleSearchResponse,
+};
 use crate::crew::{AcpHarnessKind, CrewTurnEvent, QuickChoiceReply};
 use crate::format::{
     FormatError, MIXER_TOML_FILE, RACKS_DIR, SCORES_DIR, SESSION_TOML_FILE,
@@ -502,6 +505,35 @@ pub enum ProjectCommand {
     CancelCrewTurn {
         turn_id: Option<TurnId>,
     },
+
+    // --- Local Semantic Sample Catalog & Drum Pad Assignment (Slice 09) ---
+    AddSampleFolder {
+        path: PathBuf,
+    },
+    RemoveSampleFolder {
+        folder_id: String,
+    },
+    RescanSampleCatalog {
+        job_id: Option<JobId>,
+    },
+    QuerySampleCatalog(SampleCatalogQuery),
+    AuditionSample {
+        sample_id: Option<String>,
+        path: PathBuf,
+        gain_db: f32,
+    },
+    StopSampleAudition,
+    SetDrumPadSample {
+        track_id: TrackId,
+        pad_index: u8,
+        sample_path: PathBuf,
+        sample_name: Option<String>,
+        sample_sha256: Option<String>,
+    },
+    ClearDrumPadSample {
+        track_id: TrackId,
+        pad_index: u8,
+    },
 }
 
 /// Asynchronous events pushed from Backend to GPUI background subscribers.
@@ -516,4 +548,7 @@ pub enum BackendEvent {
     QuickChoicesReported(QuickChoicePrompt),
     CrewTurn(CrewTurnEvent),
     HarnessSelected(AcpHarnessKind),
+    SampleCatalogUpdated(SampleCatalogState),
+    SampleSearchResults(SampleSearchResponse),
+    SampleAuditionStateChanged(SampleAuditionState),
 }

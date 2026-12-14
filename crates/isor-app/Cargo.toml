@@ -21,8 +21,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+assert_no_alloc = { workspace = true }
 gpui = { workspace = true, features = ["test-support"] }
 isor-analysis = { workspace = true }
+isor-catalog = { workspace = true }
 isor-chat-ui = { workspace = true }
 isor-mixer-ui = { workspace = true }
 serde = { workspace = true }

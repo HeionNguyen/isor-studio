@@ -6,6 +6,7 @@ use isor_core::{DEFAULT_SAMPLE_RATE, Pitch, SamplePos, TrackId};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::ProtocolError;
+use crate::media::DecodedAudioBuffer;
 use crate::midi::{LiveMidiMessage, LiveMidiSource, MidiChannel};
 use crate::snapshot::{AbSlot, SessionViewSnapshot, TransportMeta};
 
@@ -327,14 +328,20 @@ impl AtomicTelemetryBank {
             .store(pack_live_midi_message(message), Ordering::Release);
         match message {
             LiveMidiMessage::NoteOn { .. } => {
-                let _ = saturating_inc_u32(&self.active_live_notes, Ordering::AcqRel, Ordering::Acquire);
+                let _ = saturating_inc_u32(
+                    &self.active_live_notes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 self.midi_in_active.store(true, Ordering::Release);
             }
             LiveMidiMessage::NoteOff { .. } => {
-                let remaining =
-                    saturating_dec_u32(&self.active_live_notes, Ordering::AcqRel, Ordering::Acquire);
-                self.midi_in_active
-                    .store(remaining > 0, Ordering::Release);
+                let remaining = saturating_dec_u32(
+                    &self.active_live_notes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.midi_in_active.store(remaining > 0, Ordering::Release);
             }
             LiveMidiMessage::ControlChange { .. } | LiveMidiMessage::PitchBend { .. } => {
                 self.midi_in_active.store(true, Ordering::Release);
@@ -565,5 +572,19 @@ pub trait EngineBridge: Send + Sync + 'static {
         Err(ProtocolError::BackendUnavailable(
             "offline multitrack stem rendering is not supported by this engine bridge".to_owned(),
         ))
+    }
+
+    /// Triggers one-shot stereo/mono sample audition playback on the monitor bus without blocking RT.
+    fn trigger_sample_audition(
+        &self,
+        _buffer: Arc<DecodedAudioBuffer>,
+        _gain_db: f32,
+    ) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    /// Immediately stops any active one-shot sample audition playback.
+    fn stop_sample_audition(&self) -> Result<(), ProtocolError> {
+        Ok(())
     }
 }
