@@ -6,16 +6,18 @@ pub mod actions;
 pub mod backend_bridge;
 pub mod computer_midi;
 pub mod export_dialog;
+pub mod sample_browser;
 pub mod shell;
 pub mod state;
 pub mod transport_bar;
 
 pub use actions::{
-    AcceptPreviewAction, BlurChat, CloseExportDialog, FocusChat, KEY_CONTEXT_CHAT_INPUT,
-    KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_EXPORT_DIALOG, KEY_CONTEXT_PENDING_PREVIEW,
+    AcceptPreviewAction, BlurChat, CloseExportDialog, CloseSampleBrowser, FocusChat,
+    KEY_CONTEXT_CHAT_INPUT, KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_EXPORT_DIALOG,
+    KEY_CONTEXT_PENDING_PREVIEW, KEY_CONTEXT_SAMPLE_BROWSER, KEY_CONTEXT_SAMPLE_BROWSER_INPUT,
     KEY_CONTEXT_WORKSPACE, OpenExportDialog, Redo, ReturnToStart, RevertPreviewAction,
     ToggleAbPreview, ToggleBottomDrawer, ToggleComputerKeyboard, ToggleCrewDock, ToggleLoop,
-    TogglePlay, Undo, register_workspace_keybindings,
+    TogglePlay, ToggleSampleBrowser, Undo, register_workspace_keybindings,
 };
 pub use backend_bridge::{DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend};
 pub use computer_midi::{
@@ -43,6 +45,31 @@ pub use isor_chat_ui::{
     action_pill_selector, crew_harness_option_selector, crew_role_chip_selector,
     format_diff_acoustic_metrics, format_masking_warning_badge, format_peak_warning_badge,
     mention_autocomplete_item_selector, quick_choice_card_selector, quick_choice_option_selector,
+};
+pub use sample_browser::{
+    MAX_SELECTOR_SAMPLE_FOLDERS, MAX_SELECTOR_SAMPLE_RESULTS,
+    SAMPLE_BROWSER_ADD_FOLDER_BTN_SELECTOR, SAMPLE_BROWSER_ASSIGN_BTN_SELECTORS,
+    SAMPLE_BROWSER_AUDITION_BTN_SELECTORS, SAMPLE_BROWSER_BRIGHTNESS_BADGE_SELECTORS,
+    SAMPLE_BROWSER_CANCEL_RESCAN_BTN_SELECTOR, SAMPLE_BROWSER_CAT_BASS_SELECTOR,
+    SAMPLE_BROWSER_CAT_CLAP_SELECTOR, SAMPLE_BROWSER_CAT_FX_SELECTOR,
+    SAMPLE_BROWSER_CAT_HIHAT_SELECTOR, SAMPLE_BROWSER_CAT_KEYS_SELECTOR,
+    SAMPLE_BROWSER_CAT_KICK_SELECTOR, SAMPLE_BROWSER_CAT_LOOP_SELECTOR,
+    SAMPLE_BROWSER_CAT_OTHER_SELECTOR, SAMPLE_BROWSER_CAT_SNARE_SELECTOR,
+    SAMPLE_BROWSER_CATEGORY_ALL_SELECTOR, SAMPLE_BROWSER_CLOSE_BTN_SELECTOR,
+    SAMPLE_BROWSER_DRAG_HANDLE_SELECTORS, SAMPLE_BROWSER_FOLDER_INPUT_SELECTOR,
+    SAMPLE_BROWSER_FOLDER_ROW_SELECTORS, SAMPLE_BROWSER_PROGRESS_BAR_SELECTOR,
+    SAMPLE_BROWSER_REMOVE_FOLDER_SELECTORS, SAMPLE_BROWSER_RESCAN_BTN_SELECTOR,
+    SAMPLE_BROWSER_RESULT_ROW_SELECTORS, SAMPLE_BROWSER_ROOT_SELECTOR,
+    SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR, SAMPLE_BROWSER_STATUS_SELECTOR,
+    SAMPLE_BROWSER_STOP_AUDITION_BTN_SELECTOR, SAMPLE_BROWSER_TARGET_PAD_NEXT_SELECTOR,
+    SAMPLE_BROWSER_TARGET_PAD_PREV_SELECTOR, SAMPLE_BROWSER_TARGET_PAD_READOUT_SELECTOR,
+    SAMPLE_BROWSER_WIDTH_PX, SampleBrowserState, SampleTextInputOutcome, TOP_SAMPLES_BTN_SELECTOR,
+    format_sample_bpm, format_sample_brightness_badge, format_sample_lufs, format_target_pad_label,
+    handle_text_input_key_down, sample_browser_assign_btn_selector,
+    sample_browser_audition_btn_selector, sample_browser_brightness_badge_selector,
+    sample_browser_category_selector, sample_browser_drag_handle_selector,
+    sample_browser_folder_row_selector, sample_browser_remove_folder_selector,
+    sample_browser_result_row_selector,
 };
 pub use shell::{
     DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX, DEFAULT_WORKSPACE_WINDOW_WIDTH_PX, IsorWorkspace,

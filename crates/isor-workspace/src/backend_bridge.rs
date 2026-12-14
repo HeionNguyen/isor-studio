@@ -48,6 +48,7 @@ pub(crate) enum BackendDispatchJob {
 #[derive(Clone, Debug)]
 pub(crate) struct BackendDispatchError {
     pub(crate) export_job_id: Option<JobId>,
+    pub(crate) rescan_job_id: Option<JobId>,
     pub(crate) message: String,
 }
 
@@ -55,6 +56,7 @@ impl BackendDispatchError {
     pub(crate) fn general(message: String) -> Self {
         Self {
             export_job_id: None,
+            rescan_job_id: None,
             message,
         }
     }
@@ -62,6 +64,15 @@ impl BackendDispatchError {
     pub(crate) fn export_failed(job_id: JobId, message: String) -> Self {
         Self {
             export_job_id: Some(job_id),
+            rescan_job_id: None,
+            message,
+        }
+    }
+
+    pub(crate) fn rescan_failed(job_id: JobId, message: String) -> Self {
+        Self {
+            export_job_id: None,
+            rescan_job_id: Some(job_id),
             message,
         }
     }
