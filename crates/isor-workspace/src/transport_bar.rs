@@ -20,6 +20,7 @@ use isor_ui_kit::{
 
 use crate::actions::{Redo, ToggleCrewDock, Undo};
 use crate::export_dialog::TOP_EXPORT_BTN_SELECTOR;
+use crate::sample_browser::TOP_SAMPLES_BTN_SELECTOR;
 use crate::shell::IsorWorkspace;
 use crate::state::{TOP_BAR_HEIGHT_PX, scale_mode_label};
 
@@ -1187,6 +1188,16 @@ pub(crate) fn render_zone1_transport_bar(
                         .debug_selector("top-ab-indicator")
                         .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
                             ws.dispatch_project_command(ProjectCommand::ToggleAbSlot, cx);
+                        })),
+                )
+                .child(
+                    StudioButton::new(TOP_SAMPLES_BTN_SELECTOR, "Samples")
+                        .size(StudioButtonSize::Compact)
+                        .variant(StudioButtonVariant::Ghost)
+                        .active(ws.is_sample_browser_open())
+                        .debug_selector(TOP_SAMPLES_BTN_SELECTOR)
+                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
+                            ws.toggle_sample_browser(cx);
                         })),
                 )
                 .child(

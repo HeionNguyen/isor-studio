@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -15,11 +16,12 @@ use isor_chat_ui::{
 };
 use isor_core::{ClipId, RevisionId, SamplePos, TrackId};
 use isor_protocol::{
-    AbSlot, AcousticMetricsReport, ActionPill, ActionPillId, ActionPillTarget, CrewRole,
-    LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, LoopRange, LowEndMaskingAlert, McpToolId,
-    MockStudioBackend, MusicalDiffBarState, PreviewAcousticUpdate, ProjectCommand,
-    QuickChoiceOption, QuickChoicePrompt, SessionViewSnapshot, StudioBackendHandle, TrackKind,
-    TrackPeakMetric, TrackSnapshot, TurnId,
+    AbSlot, AcousticMetricsReport, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget,
+    CatalogIndexStatus, CrewRole, LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, LoopRange,
+    LowEndMaskingAlert, McpToolId, MockStudioBackend, MusicalDiffBarState, PreviewAcousticUpdate,
+    ProjectCommand, QuickChoiceOption, QuickChoicePrompt, SampleAuditionState, SampleCatalogQuery,
+    SampleCatalogState, SampleFolderSpec, SampleMatch, SampleSearchResponse, SessionViewSnapshot,
+    StudioBackendHandle, TrackKind, TrackPeakMetric, TrackSnapshot, TurnId,
 };
 
 fn demo_chat_snapshot() -> SessionViewSnapshot {
@@ -804,4 +806,91 @@ fn musical_diff_bar_renders_ab_deltas_true_peak_threshold_and_masking_badges_acr
             .debug_bounds(AB_MASKING_WARNING_BADGE_SELECTOR)
             .is_none()
     );
+}
+
+#[gpui::test]
+fn chat_dock_handles_extended_backend_events_cleanly(cx: &mut TestAppContext) {
+    let initial_snap = demo_chat_snapshot();
+    let backend = Arc::new(MockStudioBackend::new(initial_snap.clone()));
+
+    let (view, vcx): (Entity<CrewChatDockView>, &mut VisualTestContext) =
+        cx.add_window_view(|window, cx| {
+            CrewChatDockView::from_arc(Arc::clone(&backend), initial_snap, window, cx)
+        });
+    vcx.run_until_parked();
+
+    let baseline_revision = view.read_with(vcx, |dock, _| dock.snapshot().revision_id);
+    let baseline_entries = view.read_with(vcx, |dock, _| dock.feed().entries().len());
+    let baseline_harness = view.read_with(vcx, |dock, _| dock.selected_harness());
+
+    let folder = SampleFolderSpec::new(
+        "fld_drums",
+        PathBuf::from("/samples/drums"),
+        true,
+        12,
+        Some(1_700_000_000_000),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let status =
+        CatalogIndexStatus::new(false, None, 12, 12, 12, 0, None).unwrap_or_else(|e| panic!("{e}"));
+    let catalog_state =
+        SampleCatalogState::new(vec![folder], status).unwrap_or_else(|e| panic!("{e}"));
+
+    let sample = SampleMatch::new(
+        "smp_kick_01",
+        "Warm 909 Kick",
+        "/samples/drums/warm_909_kick.wav",
+        Some("kick".to_string()),
+        Some(124.0),
+        Some("C".to_string()),
+        0.95,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let search_response =
+        SampleSearchResponse::new(SampleCatalogQuery::default(), vec![sample], 142)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+    let playing_audition = SampleAuditionState::playing(
+        Some("smp_kick_01".to_string()),
+        PathBuf::from("/samples/drums/warm_909_kick.wav"),
+        Some(Arc::from("Warm 909 Kick")),
+        -3.0,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    backend.emit_sample_catalog_updated(catalog_state);
+    backend.emit_sample_search_results(search_response);
+    backend.emit_sample_audition_state(playing_audition);
+    backend.emit_sample_audition_state(SampleAuditionState::stopped());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |dock, _| dock.snapshot().revision_id),
+        baseline_revision
+    );
+    assert_eq!(
+        view.read_with(vcx, |dock, _| dock.feed().entries().len()),
+        baseline_entries
+    );
+    assert_eq!(
+        view.read_with(vcx, |dock, _| dock.selected_harness()),
+        baseline_harness
+    );
+    assert_eq!(
+        view.read_with(vcx, |dock, _| dock.last_error().map(str::to_string)),
+        None
+    );
+
+    // Ensure subsequent events handled by CrewChatDockView continue flowing normally.
+    backend.emit_harness_selected(AcpHarnessKind::Codex);
+    backend
+        .send_command(ProjectCommand::SetBpm(128.0))
+        .unwrap_or_else(|e| panic!("{e}"));
+    vcx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(vcx, |dock, _| dock.selected_harness()),
+        AcpHarnessKind::Codex
+    );
+    assert!((view.read_with(vcx, |dock, _| dock.snapshot().transport.bpm) - 128.0).abs() < 1e-6);
 }

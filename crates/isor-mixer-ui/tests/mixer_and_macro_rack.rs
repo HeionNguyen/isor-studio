@@ -1,28 +1,34 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
-    Subscription, Task, TestAppContext, VisualTestContext, WeakEntity, Window, div, point, px,
-    size,
+    Bounds, Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, SharedString, Subscription, Task, TestAppContext, VisualTestContext, WeakEntity,
+    Window, div, point, px, size,
 };
-use isor_core::TrackId;
+use isor_core::{Pitch, TrackId};
 use isor_mixer_ui::{
-    CHORUS_DELAY_SYNC_PARAM_KEY, MACRO_RACK_EMPTY_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
+    CHORUS_DELAY_SYNC_PARAM_KEY, DEFAULT_DRUM_PAD_AUDITION_VELOCITY, DRUM_PAD_GRID_SELECTOR,
+    MACRO_RACK_EMPTY_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
     MIXER_MASTER_CEILING_DOWN_SELECTOR, MIXER_MASTER_CEILING_UP_SELECTOR,
     MIXER_MASTER_CLIP_BADGE_SELECTOR, MIXER_MASTER_FADER_SELECTOR, MacroRackView, MixerConsoleView,
-    MixerMeterPaintProbe, add_fx_selector, arm_mixer_wake_frames, fx_bypass_selector,
-    fx_delay_div_selector, fx_move_left_selector, fx_move_right_selector, fx_param_knob_selector,
-    fx_remove_selector, instrument_param_knob_selector, instrument_select_selector,
-    macro_knob_selector, mixer_clip_badge_selector, mixer_fader_selector, mixer_hpf_selector,
+    MixerMeterPaintProbe, add_fx_selector, arm_mixer_wake_frames, drum_pad_audition_selector,
+    drum_pad_cell_selector, drum_pad_clear_selector, drum_pad_display_label,
+    drum_pad_midi_note_label, fx_bypass_selector, fx_delay_div_selector, fx_move_left_selector,
+    fx_move_right_selector, fx_param_knob_selector, fx_remove_selector,
+    instrument_param_knob_selector, instrument_select_selector, macro_knob_selector,
+    mixer_clip_badge_selector, mixer_fader_selector, mixer_hpf_selector,
     mixer_masking_badge_selector, mixer_mute_selector, mixer_pan_selector, mixer_select_selector,
     mixer_sidechain_selector, mixer_solo_selector,
 };
 use isor_protocol::{
-    BackendEvent, CoreFxKind, CoreInstrumentKind, DelaySyncDivision, MockStudioBackend,
-    PreviewAcousticUpdate, ProjectCommand, RealtimeTelemetryReader, SessionViewSnapshot,
-    StereoPeakRms, StudioBackendHandle, TrackKind, TrackSnapshot,
+    BackendEvent, CoreFxKind, CoreInstrumentKind, DEFAULT_AUDITION_GAIN_DB,
+    DEFAULT_DRUM_PAD_LABELS, DRUM_PAD_BASE_MIDI_NOTE, DRUM_PAD_COUNT, DelaySyncDivision,
+    LiveMidiMessage, LiveMidiSource, MidiChannel, MockStudioBackend, PreviewAcousticUpdate,
+    ProjectCommand, RealtimeTelemetryReader, SampleCategory, SampleDragPayload,
+    SessionViewSnapshot, StereoPeakRms, StudioBackendHandle, TrackKind, TrackSnapshot,
 };
 use isor_ui_kit::StudioTheme;
 
@@ -658,6 +664,10 @@ fn pure_helpers_and_external_plugin_rack_cards_render_cleanly(cx: &mut TestAppCo
             .is_some()
     );
     assert!(
+        vcx.debug_bounds(DRUM_PAD_GRID_SELECTOR).is_none(),
+        "external plugin instrument card must not mount the IsorDrum 16-pad grid"
+    );
+    assert!(
         vcx.debug_bounds(isor_mixer_ui::fx_card_selector(0).expect("fx 0"))
             .is_some()
     );
@@ -915,4 +925,401 @@ fn mixer_acoustic_warning_badges_target_flagged_strips_clear_cleanly_and_keep_ze
     assert_snapshot_acoustic_badges(cx, reflagged_snap, true, &[1], &[]);
     assert_snapshot_acoustic_badges(cx, accepted_snap, false, &[], &[]);
     assert_snapshot_acoustic_badges(cx, reverted_snap, false, &[], &[]);
+}
+
+const TEST_SAMPLE_DRAG_SOURCE_SELECTOR: &str = "test-sample-drag-source";
+
+struct DragChipPreview {
+    label: SharedString,
+}
+
+impl Render for DragChipPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(6.0)).py(px(2.0)).child(self.label.clone())
+    }
+}
+
+struct DrumPadDropHarness {
+    backend: MockStudioBackend,
+    snapshot: SessionViewSnapshot,
+    selected_track_id: Option<TrackId>,
+    drag_payload: SampleDragPayload,
+    _events_task: Task<()>,
+}
+
+impl DrumPadDropHarness {
+    fn new(
+        backend: MockStudioBackend,
+        selected_track_id: Option<TrackId>,
+        drag_payload: SampleDragPayload,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if !cx.has_global::<StudioTheme>() {
+            cx.set_global(StudioTheme::dark_metal());
+        }
+        let snapshot = backend.snapshot();
+        let rx = backend.subscribe_events();
+        let events_task = cx.spawn(
+            async move |weak: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Ok(evt) = rx.recv().await {
+                    let ok = weak.update(cx, |this, cx| {
+                        if let BackendEvent::SnapshotUpdated(next) = evt
+                            && next.revision_id >= this.snapshot.revision_id
+                        {
+                            this.snapshot = next;
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            },
+        );
+        Self {
+            backend,
+            snapshot,
+            selected_track_id,
+            drag_payload,
+            _events_task: events_task,
+        }
+    }
+
+    fn select_track(&mut self, track_id: &TrackId, cx: &mut Context<Self>) {
+        self.selected_track_id = Some(track_id.clone());
+        cx.notify();
+    }
+
+    fn dispatch(&mut self, cmd: &ProjectCommand, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let cloned = cmd.clone();
+        cx.background_spawn(async move {
+            let _ = backend.send_command(cloned);
+        })
+        .detach();
+    }
+
+    fn selected_track(&self) -> Option<Arc<TrackSnapshot>> {
+        let target = self.selected_track_id.as_ref()?;
+        self.snapshot
+            .tracks
+            .iter()
+            .find(|t| &t.id == target)
+            .cloned()
+    }
+}
+
+impl Render for DrumPadDropHarness {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let payload = self.drag_payload.clone();
+        let chip_label = SharedString::from(payload.name.to_string());
+        let drag_source = div()
+            .id("test-sample-drag-source")
+            .debug_selector(|| TEST_SAMPLE_DRAG_SOURCE_SELECTOR.to_owned())
+            .h(px(28.0))
+            .w(px(220.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .on_drag(payload, move |dragged, _offset, _window, cx| {
+                let name = SharedString::from(dragged.name.to_string());
+                cx.new(|_| DragChipPreview { label: name })
+            })
+            .child(chip_label);
+
+        let macro_rack = MacroRackView::new("test-drum-macro-rack", self.selected_track())
+            .on_command(cx.listener(|this, cmd: &ProjectCommand, _w, cx| {
+                this.dispatch(cmd, cx);
+            }));
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(1440.0))
+            .h(px(460.0))
+            .child(drag_source)
+            .child(div().flex_1().child(macro_rack))
+    }
+}
+
+fn simulate_drag_drop(
+    vcx: &mut VisualTestContext,
+    source_selector: &'static str,
+    target_selector: &'static str,
+) {
+    let source_bounds = vcx
+        .debug_bounds(source_selector)
+        .unwrap_or_else(|| panic!("expected drag source selector '{source_selector}'"));
+    let target_bounds = vcx
+        .debug_bounds(target_selector)
+        .unwrap_or_else(|| panic!("expected drop target selector '{target_selector}'"));
+    let from = center_of(source_bounds);
+    let to = center_of(target_bounds);
+
+    vcx.simulate_event(MouseDownEvent {
+        position: from,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(MouseMoveEvent {
+        position: to,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    vcx.simulate_event(MouseUpEvent {
+        position: to,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn drum_16_pad_grid_renders_accepts_sample_drop_auditions_and_clears(cx: &mut TestAppContext) {
+    // Pure helper & selector bounds verification.
+    assert_eq!(drum_pad_midi_note_label(0), "01 / C2");
+    assert_eq!(drum_pad_midi_note_label(2), "03 / D2");
+    assert_eq!(drum_pad_midi_note_label(15), "16 / D#3");
+    assert_eq!(drum_pad_cell_selector(DRUM_PAD_COUNT), None);
+    assert_eq!(drum_pad_audition_selector(DRUM_PAD_COUNT), None);
+    assert_eq!(drum_pad_clear_selector(DRUM_PAD_COUNT), None);
+
+    let backend = MockStudioBackend::new(build_three_track_snapshot());
+    let trk_a_id = TrackId::new("trk_a").expect("trk_a");
+    let trk_b_id = TrackId::new("trk_b").expect("trk_b");
+    let sample_sha = "a".repeat(64);
+    let sample_path = PathBuf::from("/samples/warm_vinyl_snare.wav");
+    let drag_payload = SampleDragPayload::new(
+        "smp_snare_01",
+        "Warm Vinyl Snare",
+        sample_path.clone(),
+        Some(Arc::from(sample_sha.as_str())),
+        Some(SampleCategory::Snare),
+    )
+    .expect("valid sample drag payload");
+
+    // 1. Non-Drum track (`trk_b`, defaults to Poly) MUST NOT mount the 16-pad grid.
+    let (harness, vcx) = cx.add_window_view(|_window, cx| {
+        DrumPadDropHarness::new(
+            backend.clone(),
+            Some(trk_b_id.clone()),
+            drag_payload.clone(),
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds(DRUM_PAD_GRID_SELECTOR).is_none(),
+        "drum pad grid must not mount for non-Drum instrument (Poly)"
+    );
+    for pad in 0..DRUM_PAD_COUNT {
+        let cell_sel = drum_pad_cell_selector(pad).expect("cell selector");
+        assert!(
+            vcx.debug_bounds(cell_sel).is_none(),
+            "pad {pad} must not mount for non-Drum instrument"
+        );
+    }
+
+    // Switch `trk_b` across Keys and Loop: still must not mount the drum pad grid.
+    click_selector(vcx, instrument_select_selector(CoreInstrumentKind::Keys));
+    assert!(vcx.debug_bounds(DRUM_PAD_GRID_SELECTOR).is_none());
+    click_selector(vcx, instrument_select_selector(CoreInstrumentKind::Loop));
+    assert!(vcx.debug_bounds(DRUM_PAD_GRID_SELECTOR).is_none());
+
+    // 2. Select `trk_a` (`Drums A`, percussion -> `CoreInstrumentKind::Drum`).
+    harness.update(vcx, |this, cx| {
+        this.select_track(&trk_a_id, cx);
+    });
+    vcx.simulate_resize(size(px(1442.0), px(480.0)));
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds(DRUM_PAD_GRID_SELECTOR).is_some(),
+        "drum pad grid must mount for CoreInstrumentKind::Drum track"
+    );
+
+    let initial_drum_rack = backend.snapshot().tracks[0].resolved_rack();
+    for (pad, expected_label) in DEFAULT_DRUM_PAD_LABELS.iter().enumerate() {
+        let cell_sel = drum_pad_cell_selector(pad).expect("cell selector");
+        let audition_sel = drum_pad_audition_selector(pad).expect("audition selector");
+        let clear_sel = drum_pad_clear_selector(pad).expect("clear selector");
+        assert!(
+            vcx.debug_bounds(cell_sel).is_some(),
+            "pad cell {pad} selector should be laid out"
+        );
+        assert!(
+            vcx.debug_bounds(audition_sel).is_some(),
+            "pad audition {pad} selector should be laid out"
+        );
+        assert!(
+            vcx.debug_bounds(clear_sel).is_none(),
+            "pad clear {pad} selector must stay hidden until custom sample is bound"
+        );
+        assert_eq!(
+            drum_pad_display_label(&initial_drum_rack, pad),
+            *expected_label,
+            "unbound pad {pad} should show default studio label"
+        );
+    }
+
+    // 3. Audition unbound default studio pad 2 (`Snare`, MIDI 38) -> emits `SendLiveMidi` NoteOn.
+    let pad_idx: usize = 2;
+    let pad_u8: u8 = 2;
+    click_selector(
+        vcx,
+        drum_pad_audition_selector(pad_idx).expect("pad 2 audition"),
+    );
+    let expected_pitch = Pitch::from_midi(DRUM_PAD_BASE_MIDI_NOTE + pad_u8).expect("MIDI 38");
+    let live_midi = backend.recorded_live_midi();
+    assert_eq!(live_midi.len(), 1);
+    assert_eq!(live_midi[0].target_track_id, Some(trk_a_id.clone()));
+    assert_eq!(
+        live_midi[0].message,
+        LiveMidiMessage::NoteOn {
+            channel: MidiChannel::CH1,
+            pitch: expected_pitch,
+            velocity: DEFAULT_DRUM_PAD_AUDITION_VELOCITY,
+        }
+    );
+    assert_eq!(live_midi[0].source, LiveMidiSource::ComputerKeyboard);
+    assert!(
+        !backend.sample_audition_state().is_playing,
+        "default studio pad audition should send live MIDI rather than file audition"
+    );
+
+    // 4. Drag & drop `SampleDragPayload` onto pad 2 -> emits `SetDrumPadSample` & updates UI state.
+    simulate_drag_drop(
+        vcx,
+        TEST_SAMPLE_DRAG_SOURCE_SELECTOR,
+        drum_pad_cell_selector(pad_idx).expect("pad 2 cell"),
+    );
+
+    let recorded_after_drop = backend.recorded_commands();
+    assert!(
+        recorded_after_drop.iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::SetDrumPadSample {
+                track_id,
+                pad_index,
+                sample_path: path,
+                sample_name,
+                sample_sha256,
+            } if *track_id == trk_a_id
+                && *pad_index == pad_u8
+                && *path == sample_path
+                && sample_name.as_deref() == Some("Warm Vinyl Snare")
+                && sample_sha256.as_deref() == Some(sample_sha.as_str())
+        )),
+        "dropping SampleDragPayload onto pad 2 must dispatch ProjectCommand::SetDrumPadSample"
+    );
+
+    let bound_rack = backend.snapshot().tracks[0].resolved_rack();
+    let binding = bound_rack
+        .instrument
+        .drum_pad_samples
+        .get(&pad_u8)
+        .expect("pad 2 custom binding persisted in snapshot");
+    assert_eq!(binding.display_name(), "Warm Vinyl Snare");
+    assert_eq!(
+        drum_pad_display_label(&bound_rack, pad_idx),
+        "Warm Vinyl Snare"
+    );
+
+    vcx.simulate_resize(size(px(1444.0), px(480.0)));
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds(drum_pad_clear_selector(pad_idx).expect("pad 2 clear"))
+            .is_some(),
+        "clear button must mount for pad 2 once a custom sample is bound"
+    );
+    assert!(
+        vcx.debug_bounds(drum_pad_clear_selector(0).expect("pad 0 clear"))
+            .is_none(),
+        "untouched pad 0 must not mount a clear button"
+    );
+
+    // 5. Audition custom-bound pad 2 -> emits `ProjectCommand::AuditionSample`.
+    let live_midi_before_custom_audition = backend.recorded_live_midi().len();
+    click_selector(
+        vcx,
+        drum_pad_audition_selector(pad_idx).expect("pad 2 audition"),
+    );
+    assert_eq!(
+        backend.recorded_live_midi().len(),
+        live_midi_before_custom_audition,
+        "custom-bound pad audition should emit AuditionSample rather than SendLiveMidi"
+    );
+    assert!(
+        backend.recorded_commands().iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::AuditionSample {
+                sample_id: None,
+                path,
+                gain_db,
+            } if *path == sample_path && (*gain_db - DEFAULT_AUDITION_GAIN_DB).abs() < f32::EPSILON
+        )),
+        "clicking audition on custom-bound pad 2 must emit ProjectCommand::AuditionSample"
+    );
+    let audition_state = backend.sample_audition_state();
+    assert!(audition_state.is_playing);
+    assert_eq!(audition_state.path, Some(sample_path));
+
+    // 6. Click revert-to-default (`x`) on pad 2 -> emits `ClearDrumPadSample` & restores default label.
+    click_selector(vcx, drum_pad_clear_selector(pad_idx).expect("pad 2 clear"));
+    assert!(
+        backend.recorded_commands().iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::ClearDrumPadSample {
+                track_id,
+                pad_index,
+            } if *track_id == trk_a_id && *pad_index == pad_u8
+        )),
+        "clicking revert on pad 2 must emit ProjectCommand::ClearDrumPadSample"
+    );
+
+    let cleared_snap = backend.snapshot();
+    let cleared_rack = cleared_snap.tracks[0].resolved_rack();
+    assert!(
+        !cleared_rack
+            .instrument
+            .drum_pad_samples
+            .contains_key(&pad_u8),
+        "pad 2 binding should be cleared from snapshot"
+    );
+    assert_eq!(
+        drum_pad_display_label(&cleared_rack, pad_idx),
+        DEFAULT_DRUM_PAD_LABELS[pad_idx],
+        "cleared pad 2 should revert to default studio label 'Snare'"
+    );
+
+    // Verify in a fresh window (free of gpui 0.2.2's retained debug_bounds map) that the clear
+    // button is unmounted again after revert, while clicking audition emits live MIDI again.
+    let fresh_backend = MockStudioBackend::new(cleared_snap);
+    let (_fresh_harness, fresh_vcx) = cx.add_window_view(|_window, cx| {
+        DrumPadDropHarness::new(
+            fresh_backend.clone(),
+            Some(trk_a_id.clone()),
+            drag_payload,
+            cx,
+        )
+    });
+    fresh_vcx.simulate_resize(size(px(1440.0), px(480.0)));
+    fresh_vcx.run_until_parked();
+    assert!(
+        fresh_vcx
+            .debug_bounds(drum_pad_clear_selector(pad_idx).expect("pad 2 clear"))
+            .is_none(),
+        "clear button must unmount once pad 2 reverts to default"
+    );
+    click_selector(
+        fresh_vcx,
+        drum_pad_audition_selector(pad_idx).expect("pad 2 audition"),
+    );
+    assert_eq!(fresh_backend.recorded_live_midi().len(), 1);
+    assert!(!fresh_backend.sample_audition_state().is_playing);
 }

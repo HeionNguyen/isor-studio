@@ -33,6 +33,10 @@ actions!(
         OpenExportDialog,
         /// Closes the offline Export modal dialog (`Escape` when open).
         CloseExportDialog,
+        /// Toggles the collapsible Local Sample Browser & Folder Manager panel (`Cmd+B`).
+        ToggleSampleBrowser,
+        /// Closes the Local Sample Browser panel (`Escape` when open and not typing in chat).
+        CloseSampleBrowser,
     ]
 );
 
@@ -51,6 +55,12 @@ pub const KEY_CONTEXT_COMPUTER_KEYBOARD: &str = "ComputerKeyboard";
 /// Key context flag added when the modal `ExportDialog` overlay is open.
 pub const KEY_CONTEXT_EXPORT_DIALOG: &str = "ExportDialogOpen";
 
+/// Key context flag added when the Local Sample Browser & Folder Manager panel is open.
+pub const KEY_CONTEXT_SAMPLE_BROWSER: &str = "SampleBrowserOpen";
+
+/// Key context tag attached to text input fields inside the Sample Browser panel.
+pub const KEY_CONTEXT_SAMPLE_BROWSER_INPUT: &str = "SampleBrowserInput";
+
 struct WorkspaceKeybindingsInstalled;
 
 impl Global for WorkspaceKeybindingsInstalled {}
@@ -62,19 +72,32 @@ pub fn register_workspace_keybindings(cx: &mut App) {
     }
     cx.set_global(WorkspaceKeybindingsInstalled);
     cx.bind_keys([
-        KeyBinding::new("space", TogglePlay, Some("IsorWorkspace && !ChatInput")),
-        KeyBinding::new("home", ReturnToStart, Some("IsorWorkspace && !ChatInput")),
-        KeyBinding::new("enter", ReturnToStart, Some("IsorWorkspace && !ChatInput")),
+        KeyBinding::new(
+            "space",
+            TogglePlay,
+            Some("IsorWorkspace && !ChatInput && !SampleBrowserInput"),
+        ),
+        KeyBinding::new(
+            "home",
+            ReturnToStart,
+            Some("IsorWorkspace && !ChatInput && !SampleBrowserInput"),
+        ),
+        KeyBinding::new(
+            "enter",
+            ReturnToStart,
+            Some("IsorWorkspace && !ChatInput && !SampleBrowserInput"),
+        ),
         KeyBinding::new(
             "l",
             ToggleLoop,
-            Some("IsorWorkspace && !ChatInput && !ComputerKeyboard"),
+            Some("IsorWorkspace && !ChatInput && !SampleBrowserInput && !ComputerKeyboard"),
         ),
         KeyBinding::new("cmd-k", ToggleComputerKeyboard, Some("IsorWorkspace")),
         KeyBinding::new("cmd-z", Undo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-z", Redo, Some("IsorWorkspace")),
         KeyBinding::new("cmd-e", ToggleBottomDrawer, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-e", OpenExportDialog, Some("IsorWorkspace")),
+        KeyBinding::new("cmd-b", ToggleSampleBrowser, Some("IsorWorkspace")),
         KeyBinding::new("cmd-j", ToggleCrewDock, Some("IsorWorkspace")),
         KeyBinding::new("cmd-shift-j", FocusChat, Some("IsorWorkspace")),
         KeyBinding::new("alt-tab", ToggleAbPreview, Some("IsorWorkspace")),
@@ -86,12 +109,19 @@ pub fn register_workspace_keybindings(cx: &mut App) {
         KeyBinding::new(
             "escape",
             CloseExportDialog,
-            Some("IsorWorkspace && ExportDialogOpen"),
+            Some("IsorWorkspace && ExportDialogOpen && !ChatInput"),
+        ),
+        KeyBinding::new(
+            "escape",
+            CloseSampleBrowser,
+            Some("IsorWorkspace && SampleBrowserOpen && !ExportDialogOpen && !ChatInput"),
         ),
         KeyBinding::new(
             "escape",
             RevertPreviewAction,
-            Some("IsorWorkspace && HasPendingPreview && !ChatInput && !ExportDialogOpen"),
+            Some(
+                "IsorWorkspace && HasPendingPreview && !ChatInput && !ExportDialogOpen && !SampleBrowserOpen",
+            ),
         ),
         KeyBinding::new("escape", BlurChat, Some("ChatInput")),
     ]);
