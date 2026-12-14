@@ -1,10 +1,8 @@
 //! Control-plane `GraphCompiler` translating `SessionViewSnapshot` into pre-allocated `CompiledGraph`s.
 
-use core::f32::consts::PI;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use crate::dsp_tables::{
-    ChorusDelayBuffers, LushReverbBuffers, compile_keys_sfz_regions, default_loop_audio_buffer,
+    ChorusDelayBuffers, DRUM_PAD_COUNT, DrumPadSample, LushReverbBuffers, compile_keys_sfz_regions,
+    default_loop_audio_buffer, load_custom_drum_pad_sample,
 };
 use crate::error::EngineError;
 use crate::graph::{
@@ -21,12 +19,16 @@ use crate::rt::instruments::{
     IsorDrum, IsorDrumParams, IsorKeys, IsorKeysParams, IsorLoop, IsorLoopParams, IsorPoly,
     IsorPolyParams, RtInstrument,
 };
+use core::f32::consts::PI;
 use isor_core::{BarBeat, TempoMap, Tick, TimeSignature};
 use isor_protocol::{
-    AudioClipSnapshot, CompiledMidiClip, CoreFxKind, CoreInstrumentKind, CoreRackSpec, LoopRange,
-    MIN_GAIN_DB, RackFxKind, RackInstrumentKind, SessionViewSnapshot, TrackKind, TrackSnapshot,
-    TransportMeta, topological_sidechain_order,
+    AudioClipSnapshot, CompiledMidiClip, CoreFxKind, CoreInstrumentKind, CoreRackSpec,
+    DrumPadBinding, LoopRange, MIN_GAIN_DB, RackFxKind, RackInstrumentKind, SessionViewSnapshot,
+    TrackKind, TrackSnapshot, TransportMeta, topological_sidechain_order,
 };
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 /// Control-plane compiler producing self-contained `Box<CompiledGraph>` instances.
 #[derive(Debug, Default)]
@@ -259,11 +261,21 @@ fn compile_track(
     })
 }
 
-fn compile_rack_instrument(rack: &CoreRackSpec, sample_rate: u32, session_bpm: f64) -> RtInstrument {
+fn compile_rack_instrument(
+    rack: &CoreRackSpec,
+    sample_rate: u32,
+    session_bpm: f64,
+) -> RtInstrument {
     let eff = rack.effective_instrument_params();
     match rack.instrument.kind {
         RackInstrumentKind::Core(CoreInstrumentKind::Drum) => {
-            RtInstrument::Drum(IsorDrum::new(sample_rate, extract_drum_params(&eff)))
+            let custom_pads =
+                compile_drum_custom_pads(&rack.instrument.drum_pad_samples, sample_rate);
+            RtInstrument::Drum(IsorDrum::with_custom_pads(
+                sample_rate,
+                extract_drum_params(&eff),
+                custom_pads,
+            ))
         }
         RackInstrumentKind::Core(CoreInstrumentKind::Keys) => {
             let regions = compile_keys_sfz_regions(
@@ -291,6 +303,27 @@ fn compile_rack_instrument(rack: &CoreRackSpec, sample_rate: u32, session_bpm: f
     }
 }
 
+fn compile_drum_custom_pads(
+    drum_pad_samples: &BTreeMap<u8, DrumPadBinding>,
+    sample_rate: u32,
+) -> [Option<DrumPadSample>; DRUM_PAD_COUNT] {
+    let mut pads: [Option<DrumPadSample>; DRUM_PAD_COUNT] = [const { None }; DRUM_PAD_COUNT];
+    if drum_pad_samples.is_empty() {
+        return pads;
+    }
+    for (&pad_index, binding) in drum_pad_samples {
+        let idx = usize::from(pad_index);
+        if idx >= DRUM_PAD_COUNT {
+            continue;
+        }
+        let path = Path::new(binding.sample_path.as_ref());
+        if let Ok(sample) = load_custom_drum_pad_sample(idx, path, sample_rate) {
+            pads[idx] = Some(sample);
+        }
+    }
+    pads
+}
+
 fn compile_rack_fx_chain(
     rack: &CoreRackSpec,
     sample_rate: u32,
@@ -305,18 +338,15 @@ fn compile_rack_fx_chain(
             .effective_fx_params(&fx.id)
             .unwrap_or_else(|| fx.params.clone());
         let proc = match fx.kind {
-            RackFxKind::Core(CoreFxKind::ParametricEq4) => RtFxProcessor::Eq4(ParametricEq4::new(
-                sample_rate,
-                extract_eq4_params(&eff),
-            )),
-            RackFxKind::Core(CoreFxKind::SidechainComp) => RtFxProcessor::Comp(SidechainComp::new(
-                sample_rate,
-                extract_comp_params(&eff),
-            )),
-            RackFxKind::Core(CoreFxKind::TapeSaturator) => RtFxProcessor::Sat(TapeSaturator::new(
-                sample_rate,
-                extract_sat_params(&eff),
-            )),
+            RackFxKind::Core(CoreFxKind::ParametricEq4) => {
+                RtFxProcessor::Eq4(ParametricEq4::new(sample_rate, extract_eq4_params(&eff)))
+            }
+            RackFxKind::Core(CoreFxKind::SidechainComp) => {
+                RtFxProcessor::Comp(SidechainComp::new(sample_rate, extract_comp_params(&eff)))
+            }
+            RackFxKind::Core(CoreFxKind::TapeSaturator) => {
+                RtFxProcessor::Sat(TapeSaturator::new(sample_rate, extract_sat_params(&eff)))
+            }
             RackFxKind::Core(CoreFxKind::ChorusDelay) => RtFxProcessor::ModDelay(ChorusDelay::new(
                 sample_rate,
                 session_bpm,
@@ -336,7 +366,12 @@ fn compile_rack_fx_chain(
 }
 
 #[inline]
-fn inst_param_f64(kind: CoreInstrumentKind, map: &BTreeMap<String, f64>, key: &str, fallback: f64) -> f64 {
+fn inst_param_f64(
+    kind: CoreInstrumentKind,
+    map: &BTreeMap<String, f64>,
+    key: &str,
+    fallback: f64,
+) -> f64 {
     match (kind.param_descriptor(key), map.get(key).copied()) {
         (Some(desc), Some(val)) => desc.clamp_value(val),
         (Some(desc), None) => desc.default,
@@ -365,8 +400,8 @@ fn extract_drum_params(map: &BTreeMap<String, f64>) -> IsorDrumParams {
         lpf_hz: inst_param_f64(k, map, "lpf_hz", 18_500.0) as f32,
         hpf_hz: inst_param_f64(k, map, "hpf_hz", 24.0) as f32,
         punch: inst_param_f64(k, map, "punch", 0.45) as f32,
-        hat_choke_group: (inst_param_f64(k, map, "hat_choke_group", 1.0).round() as i32)
-            .clamp(0, 8) as u8,
+        hat_choke_group: (inst_param_f64(k, map, "hat_choke_group", 1.0).round() as i32).clamp(0, 8)
+            as u8,
         pan_spread: inst_param_f64(k, map, "pan_spread", 0.5) as f32,
         level_db: inst_param_f64(k, map, "level_db", 0.0) as f32,
     }
@@ -667,8 +702,11 @@ fn compile_audio_clip(
         .min(duration_frames);
     let fade_out_frames = rescale_frames(clip.fade_out_frames, clip.sample_rate, graph_sample_rate)
         .min(duration_frames.saturating_sub(fade_in_frames));
-    let source_offset_frames =
-        rescale_frames(clip.source_offset_frames, clip.sample_rate, buffer.sample_rate);
+    let source_offset_frames = rescale_frames(
+        clip.source_offset_frames,
+        clip.sample_rate,
+        buffer.sample_rate,
+    );
     let gain_linear = db_to_linear_gain(clip.gain_db);
 
     Some(CompiledAudioClip {

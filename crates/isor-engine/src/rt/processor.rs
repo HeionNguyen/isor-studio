@@ -1,16 +1,54 @@
 //! Wait-free real-time audio processor driving transport, graph swaps, live MIDI, and telemetry.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::graph::{
     CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES, compute_stereo_peak_rms, sanitize_sample,
 };
 use crate::rt::crossfade::AbCrossfader;
+use crate::rt::dsp::sanitize_rt;
 use crate::rt::synth::PolySynth;
 use isor_protocol::{
     AbSlot, AtomicTelemetryBank, MAX_TELEMETRY_TRACKS, RtMidiEvent, StereoPeakRms,
 };
 use rtrb::{Consumer, Producer, PushError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Anti-click linear fade-out window applied when stopping an active one-shot sample audition (`64` samples).
+pub const AUDITION_STOP_FADE_FRAMES: usize = 64;
+
+/// Lock-free one-shot sample audition commands delivered from the control plane to [`RtProcessor`].
+#[derive(Clone, Debug)]
+pub enum AuditionCommand {
+    /// Starts one-shot stereo playback of immutable resampled PCM slices at `gain_linear`,
+    /// preempting and retiring any currently active audition buffer off-RT.
+    Trigger {
+        left: Arc<[f32]>,
+        right: Arc<[f32]>,
+        gain_linear: f32,
+    },
+    /// Smoothly fades out and retires any currently active audition buffer without clicks.
+    Stop,
+}
+
+/// Retired audition PCM handles sent from [`RtProcessor`] to [`crate::GarbageCollector`] so
+/// `Arc<[f32]>` deallocation never runs on the real-time audio callback thread.
+#[derive(Debug)]
+pub struct RetiredAuditionBuffer {
+    pub left: Arc<[f32]>,
+    pub right: Arc<[f32]>,
+}
+
+struct ActiveAudition {
+    left: Arc<[f32]>,
+    right: Arc<[f32]>,
+    gain_linear: f32,
+    cursor: usize,
+    frame_len: usize,
+    stopping: bool,
+    fade_remaining: usize,
+    fade_total: usize,
+    finished: bool,
+}
 
 /// Control-plane transport and A/B commands delivered lock-free to [`RtProcessor`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,6 +73,9 @@ pub struct RtProcessor {
     garbage_tx: Producer<Box<CompiledGraph>>,
     ui_midi_rx: Consumer<RtMidiEvent>,
     hw_midi_rxs: Box<[Consumer<RtMidiEvent>]>,
+    audition_rx: Consumer<AuditionCommand>,
+    audition_garbage_tx: Producer<RetiredAuditionBuffer>,
+    active_audition: Option<ActiveAudition>,
     crossfader: AbCrossfader,
     monitor_synth: PolySynth,
     mix_left: Box<[f32]>,
@@ -63,6 +104,8 @@ impl RtProcessor {
         garbage_tx: Producer<Box<CompiledGraph>>,
         ui_midi_rx: Consumer<RtMidiEvent>,
         hw_midi_rxs: Box<[Consumer<RtMidiEvent>]>,
+        audition_rx: Consumer<AuditionCommand>,
+        audition_garbage_tx: Producer<RetiredAuditionBuffer>,
         mix_left: Box<[f32]>,
         mix_right: Box<[f32]>,
         monitor_left: Box<[f32]>,
@@ -79,6 +122,9 @@ impl RtProcessor {
             garbage_tx,
             ui_midi_rx,
             hw_midi_rxs,
+            audition_rx,
+            audition_garbage_tx,
+            active_audition: None,
             crossfader: AbCrossfader::new(),
             monitor_synth: PolySynth::new(sr, false),
             mix_left,
@@ -130,11 +176,22 @@ impl RtProcessor {
         self.crossfader.phase()
     }
 
+    /// Returns `true` when an uncompleted one-shot sample audition buffer is currently sounding.
+    #[inline]
+    #[must_use]
+    pub const fn is_audition_active(&self) -> bool {
+        match self.active_audition {
+            Some(ref aud) => !aud.finished,
+            None => false,
+        }
+    }
+
     /// Processes an arbitrary-length interleaved `f32` audio callback buffer with zero allocation.
     pub fn process_interleaved_f32(&mut self, output: &mut [f32], channels: usize) {
         self.drain_commands();
         self.drain_graph_updates();
         self.drain_midi_events();
+        self.drain_audition_commands();
 
         if channels == 0 || output.is_empty() {
             self.publish_transport_telemetry();
@@ -193,6 +250,15 @@ impl RtProcessor {
                         sanitize_sample(self.mix_left[i] + self.monitor_left[i]).clamp(-1.0, 1.0);
                     self.mix_right[i] =
                         sanitize_sample(self.mix_right[i] + self.monitor_right[i]).clamp(-1.0, 1.0);
+                }
+            }
+
+            if self.render_audition_subblock(chunk_frames) {
+                for i in 0..chunk_frames {
+                    self.mix_left[i] =
+                        sanitize_rt(self.mix_left[i] + self.monitor_left[i]).clamp(-1.0, 1.0);
+                    self.mix_right[i] =
+                        sanitize_rt(self.mix_right[i] + self.monitor_right[i]).clamp(-1.0, 1.0);
                 }
             }
 
@@ -350,6 +416,156 @@ impl RtProcessor {
         ) || (!handled && event.target_track_index.is_none())
         {
             self.monitor_synth.handle_live_midi(event.message);
+        }
+    }
+
+    fn drain_audition_commands(&mut self) {
+        if self.active_audition.as_ref().is_some_and(|a| a.finished)
+            && !self.audition_garbage_tx.is_full()
+            && let Some(done) = self.active_audition.take()
+        {
+            self.retire_audition(RetiredAuditionBuffer {
+                left: done.left,
+                right: done.right,
+            });
+        }
+
+        while let Ok(cmd_ref) = self.audition_rx.peek() {
+            let needs_retire_slot = match cmd_ref {
+                AuditionCommand::Trigger { .. } => self.active_audition.is_some(),
+                AuditionCommand::Stop => false,
+            };
+            if needs_retire_slot && self.audition_garbage_tx.is_full() {
+                break;
+            }
+            let Ok(cmd) = self.audition_rx.pop() else {
+                break;
+            };
+            match cmd {
+                AuditionCommand::Trigger {
+                    left,
+                    right,
+                    gain_linear,
+                } => {
+                    if let Some(prev) = self.active_audition.take() {
+                        self.retire_audition(RetiredAuditionBuffer {
+                            left: prev.left,
+                            right: prev.right,
+                        });
+                    }
+                    let frame_len = left.len().min(right.len());
+                    let safe_gain = if gain_linear.is_finite() {
+                        gain_linear.clamp(0.0, 16.0)
+                    } else {
+                        0.0
+                    };
+                    let finished = frame_len == 0;
+                    self.active_audition = Some(ActiveAudition {
+                        left,
+                        right,
+                        gain_linear: safe_gain,
+                        cursor: 0,
+                        frame_len,
+                        stopping: false,
+                        fade_remaining: 0,
+                        fade_total: 0,
+                        finished,
+                    });
+                    if finished
+                        && !self.audition_garbage_tx.is_full()
+                        && let Some(empty) = self.active_audition.take()
+                    {
+                        self.retire_audition(RetiredAuditionBuffer {
+                            left: empty.left,
+                            right: empty.right,
+                        });
+                    }
+                }
+                AuditionCommand::Stop => {
+                    if let Some(aud) = self.active_audition.as_mut()
+                        && !aud.finished
+                        && !aud.stopping
+                    {
+                        let rem = aud.frame_len.saturating_sub(aud.cursor);
+                        let fade_len = rem.min(AUDITION_STOP_FADE_FRAMES);
+                        if fade_len == 0 {
+                            aud.finished = true;
+                        } else {
+                            aud.stopping = true;
+                            aud.fade_total = fade_len;
+                            aud.fade_remaining = fade_len;
+                        }
+                    }
+                    if self.active_audition.as_ref().is_some_and(|a| a.finished)
+                        && !self.audition_garbage_tx.is_full()
+                        && let Some(done) = self.active_audition.take()
+                    {
+                        self.retire_audition(RetiredAuditionBuffer {
+                            left: done.left,
+                            right: done.right,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_audition_subblock(&mut self, chunk_frames: usize) -> bool {
+        let Some(aud) = self.active_audition.as_mut() else {
+            return false;
+        };
+        if aud.finished {
+            if !self.audition_garbage_tx.is_full()
+                && let Some(done) = self.active_audition.take()
+            {
+                self.retire_audition(RetiredAuditionBuffer {
+                    left: done.left,
+                    right: done.right,
+                });
+            }
+            return false;
+        }
+
+        let gain = aud.gain_linear;
+        let fade_denom = aud.fade_total.max(1) as f32;
+        for i in 0..chunk_frames {
+            if aud.cursor < aud.frame_len && (!aud.stopping || aud.fade_remaining > 0) {
+                let env = if aud.stopping {
+                    aud.fade_remaining -= 1;
+                    (aud.fade_remaining as f32) / fade_denom
+                } else {
+                    1.0
+                };
+                let g = gain * env;
+                self.monitor_left[i] = sanitize_rt(aud.left[aud.cursor] * g);
+                self.monitor_right[i] = sanitize_rt(aud.right[aud.cursor] * g);
+                aud.cursor += 1;
+            } else {
+                self.monitor_left[i] = 0.0;
+                self.monitor_right[i] = 0.0;
+            }
+        }
+
+        if aud.cursor >= aud.frame_len || (aud.stopping && aud.fade_remaining == 0) {
+            aud.finished = true;
+            if !self.audition_garbage_tx.is_full()
+                && let Some(done) = self.active_audition.take()
+            {
+                self.retire_audition(RetiredAuditionBuffer {
+                    left: done.left,
+                    right: done.right,
+                });
+            }
+        }
+
+        true
+    }
+
+    fn retire_audition(&mut self, buf: RetiredAuditionBuffer) {
+        if let Err(PushError::Full(overflow)) = self.audition_garbage_tx.push(buf) {
+            // Unreachable because `!self.audition_garbage_tx.is_full()` is verified before taking;
+            // leak rather than deallocating on the real-time audio callback thread.
+            core::mem::forget(overflow);
         }
     }
 

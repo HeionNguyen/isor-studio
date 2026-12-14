@@ -19,5 +19,7 @@ pub use instruments::{
     IsorPolyParams, MAX_CORE_VOICES, MAX_DRUM_VOICES, MAX_LOOP_VOICES, MAX_UNISON_STACK,
     RtInstrument,
 };
-pub use processor::{RtCommand, RtProcessor};
+pub use processor::{
+    AUDITION_STOP_FADE_FRAMES, AuditionCommand, RetiredAuditionBuffer, RtCommand, RtProcessor,
+};
 pub use synth::{EnvelopeStage, MAX_SYNTH_VOICES, PolySynth, VoiceState};

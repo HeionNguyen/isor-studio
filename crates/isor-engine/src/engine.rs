@@ -1,21 +1,23 @@
 //! Control-plane `AudioEngine` coordinator implementing `isor_protocol::EngineBridge`.
 
 use crate::bounce::OfflineBounce;
-use crate::compiler::GraphCompiler;
+use crate::compiler::{GraphCompiler, db_to_linear_gain};
+use crate::dsp_tables::resample_decoded_audio_buffer;
 use crate::error::EngineError;
 use crate::gc::GarbageCollector;
 use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
 use crate::host::{
-    AudioHost, AudioHostMode, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_GARBAGE_QUEUE_CAPACITY,
+    AudioHost, AudioHostMode, DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY,
+    DEFAULT_AUDITION_QUEUE_CAPACITY, DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_GARBAGE_QUEUE_CAPACITY,
     DEFAULT_GRAPH_QUEUE_CAPACITY,
 };
 use crate::midi_host::{DEFAULT_MIDI_QUEUE_CAPACITY, MidiHost};
-use crate::rt::processor::{RtCommand, RtProcessor};
+use crate::rt::processor::{AuditionCommand, RetiredAuditionBuffer, RtCommand, RtProcessor};
 use isor_core::{DEFAULT_SAMPLE_RATE, SamplePos, TrackId};
 use isor_protocol::{
-    AbSlot, AtomicTelemetryBank, EngineBridge, LiveMidiMessage, LiveMidiSource,
-    OfflineRenderBuffer, ProtocolError, RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot,
-    TransportMeta,
+    AbSlot, AtomicTelemetryBank, DecodedAudioBuffer, EngineBridge, LiveMidiMessage, LiveMidiSource,
+    MAX_GAIN_DB, MIN_GAIN_DB, OfflineRenderBuffer, ProtocolError, RealtimeTelemetryReader,
+    RtMidiEvent, SessionViewSnapshot, TransportMeta,
 };
 use rtrb::{Producer, RingBuffer};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +60,7 @@ struct ControlState {
     cmd_tx: Producer<RtCommand>,
     graph_tx: Producer<GraphUpdate>,
     ui_midi_tx: Producer<RtMidiEvent>,
+    audition_tx: Producer<AuditionCommand>,
     cached_base: Option<SessionViewSnapshot>,
     cached_preview: Option<SessionViewSnapshot>,
     active_slot: AbSlot,
@@ -107,13 +110,14 @@ impl AudioEngine {
         let mode = audio_host.mode().clone();
         telemetry.set_sample_rate(mode.sample_rate());
 
-        let gc = GarbageCollector::spawn(wiring.garbage_rx)?;
+        let gc = GarbageCollector::spawn(wiring.garbage_rx, wiring.audition_garbage_rx)?;
         let midi_port_names = wiring.midi_host.port_names().to_vec();
 
         let control = ControlState {
             cmd_tx: wiring.cmd_tx,
             graph_tx: wiring.graph_tx,
             ui_midi_tx: wiring.ui_midi_tx,
+            audition_tx: wiring.audition_tx,
             cached_base: None,
             cached_preview: None,
             active_slot: AbSlot::OriginalA,
@@ -150,6 +154,10 @@ impl AudioEngine {
         let (garbage_tx, garbage_rx) =
             RingBuffer::<Box<CompiledGraph>>::new(DEFAULT_GARBAGE_QUEUE_CAPACITY);
         let (ui_midi_tx, ui_midi_rx) = RingBuffer::<RtMidiEvent>::new(DEFAULT_MIDI_QUEUE_CAPACITY);
+        let (audition_tx, audition_rx) =
+            RingBuffer::<AuditionCommand>::new(DEFAULT_AUDITION_QUEUE_CAPACITY);
+        let (audition_garbage_tx, audition_garbage_rx) =
+            RingBuffer::<RetiredAuditionBuffer>::new(DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY);
 
         let processor = RtProcessor::new(
             sr,
@@ -158,6 +166,8 @@ impl AudioEngine {
             garbage_tx,
             ui_midi_rx,
             Box::new([]),
+            audition_rx,
+            audition_garbage_tx,
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
@@ -167,12 +177,13 @@ impl AudioEngine {
             Arc::clone(&rt_publish_seq),
         );
 
-        let gc = GarbageCollector::spawn(garbage_rx)?;
+        let gc = GarbageCollector::spawn(garbage_rx, audition_garbage_rx)?;
         let mode = AudioHostMode::Headless { sample_rate: sr };
         let control = ControlState {
             cmd_tx,
             graph_tx,
             ui_midi_tx,
+            audition_tx,
             cached_base: None,
             cached_preview: None,
             active_slot: AbSlot::OriginalA,
@@ -223,6 +234,14 @@ impl AudioEngine {
         self.gc
             .as_ref()
             .map_or(0, GarbageCollector::reclaimed_count)
+    }
+
+    /// Number of retired [`RetiredAuditionBuffer`] instances reclaimed off-RT by `isor-rt-gc`.
+    #[must_use]
+    pub fn reclaimed_audition_count(&self) -> u64 {
+        self.gc
+            .as_ref()
+            .map_or(0, GarbageCollector::reclaimed_audition_count)
     }
 
     /// Wakes `isor-rt-gc` to collect any pending retired graphs promptly.
@@ -489,6 +508,46 @@ impl EngineBridge for AudioEngine {
             on_progress,
         )
         .map_err(ProtocolError::from)
+    }
+
+    fn trigger_sample_audition(
+        &self,
+        buffer: Arc<DecodedAudioBuffer>,
+        gain_db: f32,
+    ) -> Result<(), ProtocolError> {
+        if !gain_db.is_finite() {
+            return Err(ProtocolError::InvalidCommand(
+                "sample audition gain_db must be finite".to_owned(),
+            ));
+        }
+        let target_sr = self.sample_rate();
+        let (left, right) =
+            resample_decoded_audio_buffer(&buffer, target_sr).map_err(ProtocolError::from)?;
+        let gain_linear = db_to_linear_gain(gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+
+        let mut guard = self.lock_control()?;
+        guard
+            .audition_tx
+            .push(AuditionCommand::Trigger {
+                left,
+                right,
+                gain_linear,
+            })
+            .map_err(|_| EngineError::AuditionQueueFull)
+            .map_err(ProtocolError::from)?;
+        self.wake_gc();
+        Ok(())
+    }
+
+    fn stop_sample_audition(&self) -> Result<(), ProtocolError> {
+        let mut guard = self.lock_control()?;
+        guard
+            .audition_tx
+            .push(AuditionCommand::Stop)
+            .map_err(|_| EngineError::AuditionQueueFull)
+            .map_err(ProtocolError::from)?;
+        self.wake_gc();
+        Ok(())
     }
 }
 

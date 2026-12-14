@@ -25,6 +25,12 @@ pub enum EngineError {
     #[error("real-time live MIDI ring buffer is full")]
     MidiQueueFull,
 
+    #[error("real-time sample audition ring buffer is full")]
+    AuditionQueueFull,
+
+    #[error("audio decode or resample error: {0}")]
+    AudioDecode(String),
+
     #[error("audio host error: {0}")]
     AudioHost(String),
 

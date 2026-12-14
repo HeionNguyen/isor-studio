@@ -9,17 +9,18 @@ use isor_core::{
 };
 use isor_protocol::{
     AbSlot, AcpHarnessKind, AudioClipSnapshot, AudioClipTomlDto, AutomationLaneSnapshot,
-    ChordEvent, ChordTrackTomlDto, CompiledMidiClip, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS,
-    DEFAULT_MAX_UNDO_DEPTH, FormatError, HumanizeSpec, ISOR_SCHEMA_VERSION, ImportJob,
-    ImportMediaKind, KeySignatureTomlDto, LiveMidiMessage, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ,
-    MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RACK_PARAM_VALUE,
-    MacroBinding, MacroTargetDevice, MacroTargetRef, MasterBusSnapshot, MasterBusTomlDto,
-    MidiNotePatch, MidiNoteSpec, MixerStripTomlDto, MixerTomlDto, MusicalDiffSummary,
-    PreviewAcousticUpdate, ProjectCommand, ProtocolError, RACKS_DIR, RackFxSpec,
-    RackInstrumentKind, RackInstrumentSpec, SCORES_DIR, ScoreClipMode, ScoreDiagnostic,
-    SectionTomlDto, SectionUpsertSpec, SendRoute, SessionTomlDto, SessionViewSnapshot,
-    SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind, TrackSnapshot, TrackTomlDto,
-    TransportMeta, round_bpm, round_db_f32, round_norm_f64, topological_sidechain_order,
+    ChordEvent, ChordTrackTomlDto, CompiledMidiClip, CoreInstrumentKind, CoreRackSpec,
+    DEFAULT_CORE_MACRO_LABELS, DEFAULT_MAX_UNDO_DEPTH, DRUM_PAD_COUNT, DrumPadBinding, FormatError,
+    HumanizeSpec, ISOR_SCHEMA_VERSION, ImportJob, ImportMediaKind, KeySignatureTomlDto,
+    LiveMidiMessage, LoopRange, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS, MAX_RACK_PARAM_VALUE,
+    MIN_GAIN_DB, MIN_HPF_HZ, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef,
+    MasterBusSnapshot, MasterBusTomlDto, MidiNotePatch, MidiNoteSpec, MixerStripTomlDto,
+    MixerTomlDto, MusicalDiffSummary, PreviewAcousticUpdate, ProjectCommand, ProtocolError,
+    RACKS_DIR, RackFxSpec, RackInstrumentKind, RackInstrumentSpec, SCORES_DIR, SampleAuditionState,
+    ScoreClipMode, ScoreDiagnostic, SectionTomlDto, SectionUpsertSpec, SendRoute, SessionTomlDto,
+    SessionViewSnapshot, SidechainRoute, SidechainSourceTomlDto, SongSection, TrackKind,
+    TrackSnapshot, TrackTomlDto, TransportMeta, round_bpm, round_db_f32, round_norm_f64,
+    topological_sidechain_order,
 };
 use isor_score::{
     AuthoredNoteInput, CANONICAL_GROOVES, ScoreCompileContext, compile_score,
@@ -1944,6 +1945,74 @@ impl SessionState {
         })
     }
 
+    /// Assigns a custom audio sample override onto one of `IsorDrum`'s 16 pads (`0..16`, MIDI `36..=51`).
+    pub fn with_drum_pad_sample(
+        &self,
+        track_id: &TrackId,
+        pad_index: u8,
+        sample_path: &Path,
+        sample_name: Option<&str>,
+        sample_sha256: Option<&str>,
+    ) -> Result<Self, ProtocolError> {
+        if usize::from(pad_index) >= DRUM_PAD_COUNT {
+            return Err(ProtocolError::Format(FormatError::OutOfRange {
+                field: "drum_pad.pad_index",
+                value: f64::from(pad_index),
+                min: 0.0,
+                max: (DRUM_PAD_COUNT - 1) as f64,
+            }));
+        }
+        let raw_path = sample_path.to_str().ok_or_else(|| {
+            ProtocolError::InvalidCommand("drum pad sample_path must be valid UTF-8".to_owned())
+        })?;
+        let trimmed_path = raw_path.trim();
+        if trimmed_path.is_empty() {
+            return Err(ProtocolError::Format(FormatError::EmptyField {
+                field: "drum_pad.sample_path",
+            }));
+        }
+        let binding = DrumPadBinding::new(
+            pad_index,
+            Arc::<str>::from(trimmed_path),
+            sample_name.map(Arc::from),
+            sample_sha256.map(Arc::from),
+        )?;
+        self.map_track_rack(track_id, |rack| {
+            if rack.instrument.kind != RackInstrumentKind::Core(CoreInstrumentKind::Drum) {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "track '{track_id}' instrument is not IsorDrum"
+                )));
+            }
+            rack.instrument.set_drum_pad_sample(binding)?;
+            Ok(())
+        })
+    }
+
+    /// Clears a custom audio sample override on one of `IsorDrum`'s 16 pads (`0..16`).
+    pub fn with_cleared_drum_pad_sample(
+        &self,
+        track_id: &TrackId,
+        pad_index: u8,
+    ) -> Result<Self, ProtocolError> {
+        if usize::from(pad_index) >= DRUM_PAD_COUNT {
+            return Err(ProtocolError::Format(FormatError::OutOfRange {
+                field: "drum_pad.pad_index",
+                value: f64::from(pad_index),
+                min: 0.0,
+                max: (DRUM_PAD_COUNT - 1) as f64,
+            }));
+        }
+        self.map_track_rack(track_id, |rack| {
+            if rack.instrument.kind != RackInstrumentKind::Core(CoreInstrumentKind::Drum) {
+                return Err(ProtocolError::InvalidCommand(format!(
+                    "track '{track_id}' instrument is not IsorDrum"
+                )));
+            }
+            let _ = rack.instrument.clear_drum_pad_sample(pad_index)?;
+            Ok(())
+        })
+    }
+
     pub fn with_added_rack_fx(
         &self,
         track_id: &TrackId,
@@ -3298,6 +3367,73 @@ impl SessionStore {
             }
             ProjectCommand::CancelCrewTurn { .. } => {
                 return Ok(self.snapshot());
+            }
+            ProjectCommand::AddSampleFolder { path } => {
+                if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "sample_folder.path",
+                    }));
+                }
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::RemoveSampleFolder { folder_id } => {
+                if folder_id.trim().is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "sample_folder.folder_id",
+                    }));
+                }
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::RescanSampleCatalog { job_id } => {
+                if let Some(id) = job_id
+                    && id.as_u64() == 0
+                {
+                    return Err(ProtocolError::Format(FormatError::InvalidJobSpec(
+                        "rescan job_id must be >= 1",
+                    )));
+                }
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::QuerySampleCatalog(query) => {
+                query.validate()?;
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::AuditionSample {
+                sample_id,
+                path,
+                gain_db,
+            } => {
+                let _ = SampleAuditionState::playing(sample_id, path, None, gain_db)?;
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::StopSampleAudition => {
+                return Ok(self.snapshot());
+            }
+            ProjectCommand::SetDrumPadSample {
+                track_id,
+                pad_index,
+                sample_path,
+                sample_name,
+                sample_sha256,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_drum_pad_sample(
+                        &track_id,
+                        pad_index,
+                        &sample_path,
+                        sample_name.as_deref(),
+                        sample_sha256.as_deref(),
+                    )
+                })?;
+            }
+            ProjectCommand::ClearDrumPadSample {
+                track_id,
+                pad_index,
+            } => {
+                self.mutate_target_state(next_rev, |s| {
+                    s.with_cleared_drum_pad_sample(&track_id, pad_index)
+                })?;
             }
         }
 
