@@ -1,5 +1,9 @@
-//! Deterministic starter presets, local sample search, and CLAP/VST3 plugin catalog providers.
+//! Deterministic starter presets, local SQLite WAL + FTS5 sample search, and CLAP/VST3 plugin
+//! catalog providers.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use isor_catalog::{CatalogError, SampleCatalogDb};
 use isor_protocol::{
     CatalogSearchPluginsArgs, CatalogSearchPluginsResult, CatalogSearchSamplesArgs,
     CatalogSearchSamplesResult, CoreFxKind, CoreInstrumentKind, FormatError,
@@ -8,12 +12,34 @@ use isor_protocol::{
 };
 use isor_score::CANONICAL_GROOVES;
 
-/// In-memory catalog backing `catalog.list_starter_presets`, `catalog.search_samples`,
-/// and `catalog.search_plugins` with `< 1ms` deterministic ranking.
-#[derive(Clone, Debug)]
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Catalog backing `catalog.list_starter_presets`, `catalog.search_samples`,
+/// and `catalog.search_plugins`.
+///
+/// When attached to a live [`SampleCatalogDb`], `search_samples` queries SQLite WAL + FTS5
+/// first whenever user-indexed samples exist (returning full acoustic metadata), and falls
+/// back cleanly to built-in studio samples when the user catalog is empty or unavailable.
+#[derive(Clone)]
 pub struct McpCatalogStore {
+    catalog_db: Option<Arc<Mutex<SampleCatalogDb>>>,
     samples: Vec<SampleCatalogRecord>,
     plugins: Vec<PluginSearchMatch>,
+}
+
+impl std::fmt::Debug for McpCatalogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCatalogStore")
+            .field("has_catalog_db", &self.catalog_db.is_some())
+            .field("builtin_sample_count", &self.samples.len())
+            .field("plugin_count", &self.plugins.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +182,36 @@ impl McpCatalogStore {
             }
         }
 
-        Self { samples, plugins }
+        Self {
+            catalog_db: None,
+            samples,
+            plugins,
+        }
+    }
+
+    /// Creates a catalog backed by a live shared SQLite WAL + FTS5 [`SampleCatalogDb`],
+    /// retaining built-in studio samples as fallback when the user catalog is empty.
+    #[must_use]
+    pub fn with_catalog_db(db: Arc<Mutex<SampleCatalogDb>>) -> Self {
+        let mut store = Self::with_builtin_defaults();
+        store.catalog_db = Some(db);
+        store
+    }
+
+    /// Attempts to open the default user catalog (`SampleCatalogDb::open_default()`) and
+    /// falls back cleanly to built-in defaults if the default DB path cannot be opened.
+    #[must_use]
+    pub fn with_default_catalog() -> Self {
+        match SampleCatalogDb::open_default() {
+            Ok(db) => Self::with_catalog_db(Arc::new(Mutex::new(db))),
+            Err(_) => Self::with_builtin_defaults(),
+        }
+    }
+
+    /// Returns the attached live [`SampleCatalogDb`] handle, if configured.
+    #[must_use]
+    pub fn catalog_db(&self) -> Option<&Arc<Mutex<SampleCatalogDb>>> {
+        self.catalog_db.as_ref()
     }
 
     pub fn list_starter_presets(
@@ -272,6 +327,30 @@ impl McpCatalogStore {
     }
 
     pub fn search_samples(
+        &self,
+        args: &CatalogSearchSamplesArgs,
+    ) -> Result<CatalogSearchSamplesResult, FormatError> {
+        if let Some(ref db_arc) = self.catalog_db {
+            let db = lock_unpoisoned(db_arc);
+            match db.sample_count() {
+                Ok(count) if count > 0 => {
+                    return db.search_mcp(args).map_err(|err| match err {
+                        CatalogError::Format(fmt) => fmt,
+                        _ => FormatError::InvalidToolArguments {
+                            field: "catalog.search_samples",
+                            reason: "failed to query local sample catalog database",
+                        },
+                    });
+                }
+                Ok(_) | Err(_) => {
+                    // User catalog is empty or unavailable; fall back cleanly to built-in samples.
+                }
+            }
+        }
+        self.search_builtin_samples(args)
+    }
+
+    fn search_builtin_samples(
         &self,
         args: &CatalogSearchSamplesArgs,
     ) -> Result<CatalogSearchSamplesResult, FormatError> {

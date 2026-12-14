@@ -19,11 +19,15 @@ use isor_harness::{
     default_role_soul, parse_column1_handoffs, parse_user_direct_target,
 };
 use isor_protocol::{
-    AcpHarnessConfig, AcpHarnessKind, BackendEvent, CrewChatRequest, CrewRole, CrewRoutingMode,
-    CrewTurnEvent, ProjectCommand, QuickChoicePrompt, QuickChoiceReply, StudioBackendHandle,
-    TurnId,
+    AcpHarnessConfig, AcpHarnessKind, BackendEvent, CatalogSearchSamplesArgs,
+    CatalogSearchSamplesResult, CrewChatRequest, CrewRole, CrewRoutingMode, CrewTurnEvent, JobId,
+    McpToolId, ProjectCommand, QuickChoicePrompt, QuickChoiceReply, SampleCatalogQuery,
+    SampleCatalogState, SampleCategory, SampleSearchResponse, StudioBackendHandle, TurnId,
 };
 use isor_session::{SessionBackend, SessionState, SessionStore, save_isor_folder};
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
+use rmcp::service::ServiceExt;
+use tokio::net::UnixStream;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1143,4 +1147,356 @@ fn pool_config_rejects_duplicate_roles_empty_paths_and_shared_socket_paths() {
         cfg.socket_for_role(CrewRole::Mixer),
         Path::new("/tmp/m.sock")
     );
+}
+
+fn write_test_wav_pcm16_mono(path: &Path, sample_rate: u32, freq_hz: f32, duration_ms: u32) {
+    let total_frames = ((u64::from(sample_rate) * u64::from(duration_ms)) / 1000).max(64) as usize;
+    let data_bytes = (total_frames * 2) as u32;
+    let riff_size = 36 + data_bytes;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let sr = sample_rate as f32;
+    for i in 0..total_frames {
+        let t = i as f32 / sr;
+        let env = (-t * 5.0).exp();
+        let sample = (std::f32::consts::TAU * freq_hz * t).sin() * env * 0.7;
+        let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+
+    std::fs::write(path, out).expect("write synthetic test WAV file");
+}
+
+async fn wait_for_catalog_state<F>(
+    rx: &async_channel::Receiver<BackendEvent>,
+    timeout: Duration,
+    mut predicate: F,
+) -> SampleCatalogState
+where
+    F: FnMut(&SampleCatalogState) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for SampleCatalogUpdated; seen so far: {seen:#?}"
+        );
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out awaiting SampleCatalogUpdated")
+            .expect("event channel closed unexpectedly");
+        if let BackendEvent::SampleCatalogUpdated(state) = ev {
+            if predicate(&state) {
+                return state;
+            }
+            seen.push(state);
+        }
+    }
+}
+
+async fn wait_for_sample_search_results(
+    rx: &async_channel::Receiver<BackendEvent>,
+    timeout: Duration,
+) -> SampleSearchResponse {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for SampleSearchResults"
+        );
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out awaiting SampleSearchResults")
+            .expect("event channel closed unexpectedly");
+        if let BackendEvent::SampleSearchResults(response) = ev {
+            return response;
+        }
+    }
+}
+
+#[tokio::test]
+async fn studio_crew_backend_folder_rescan_query_cancel_and_zero_orphan_shutdown() {
+    let proj_dir = temp_project_dir("catalog-crew-be");
+    let sample_dir = proj_dir.join("sample_pack_a");
+    let cancel_dir = proj_dir.join("sample_pack_cancel");
+    std::fs::create_dir_all(&sample_dir).expect("create sample_pack_a");
+    std::fs::create_dir_all(&cancel_dir).expect("create sample_pack_cancel");
+
+    write_test_wav_pcm16_mono(
+        &sample_dir.join("punchy_kick_90bpm_Fm.wav"),
+        48_000,
+        62.0,
+        220,
+    );
+    write_test_wav_pcm16_mono(
+        &sample_dir.join("crisp_snare_90bpm.wav"),
+        48_000,
+        340.0,
+        180,
+    );
+    write_test_wav_pcm16_mono(
+        &sample_dir.join("warm_rhodes_90bpm_Fm.wav"),
+        48_000,
+        440.0,
+        240,
+    );
+
+    // Populate a larger secondary folder so explicit rescan + CancelJob exercises cancellation.
+    for idx in 0..24_u32 {
+        write_test_wav_pcm16_mono(
+            &cancel_dir.join(format!("bulk_loop_{idx:02}_120bpm.wav")),
+            48_000,
+            220.0 + (idx as f32) * 15.0,
+            400,
+        );
+    }
+
+    let db_path = proj_dir.join("studio_catalog.db");
+    let session = open_saved_session_backend(&proj_dir);
+    let harness_cfg = AcpHarnessConfig::for_kind(AcpHarnessKind::AgyAcp)
+        .with_command_override(mock_agent_bin(), Vec::new())
+        .expect("override mock-acp-agent");
+
+    let crew = StudioCrewBackend::boot(
+        Arc::clone(&session),
+        StudioCrewConfig::new(harness_cfg.clone())
+            .with_mcp_bridge_exe(mock_agent_bin())
+            .with_catalog_db_path(&db_path),
+    )
+    .await
+    .expect("boot StudioCrewBackend with live SQLite catalog");
+    let events = crew.subscribe_events();
+
+    // 1. AddSampleFolder -> registers folder, emits SampleCatalogUpdated, and runs background scan.
+    crew.send_command(ProjectCommand::AddSampleFolder {
+        path: sample_dir.clone(),
+    })
+    .expect("AddSampleFolder succeeds");
+
+    let after_add = wait_for_catalog_state(&events, Duration::from_secs(10), |s| {
+        !s.status.is_scanning && s.status.indexed_samples == 3
+    })
+    .await;
+    assert_eq!(after_add.folders.len(), 1);
+    let folder_id_a = after_add.folders[0].folder_id.clone();
+    assert_eq!(after_add.folders[0].indexed_count, 3);
+    assert!(after_add.folders[0].last_scanned_epoch_ms.is_some());
+
+    // 2. Shared catalog handle is IMMEDIATELY searchable via `@sound`'s live Unix MCP socket.
+    let sound_stream = UnixStream::connect(crew.socket_path(CrewRole::Sound))
+        .await
+        .expect("connect to @sound MCP socket");
+    let sound_client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("catalog-crew-sound-test", "0.1.0"),
+    )
+    .serve(sound_stream)
+    .await
+    .expect("handshake @sound MCP client");
+
+    let mcp_args = CatalogSearchSamplesArgs::new(
+        "kick",
+        Some("kick".to_owned()),
+        Some(90.0),
+        Some("Fm".to_owned()),
+        8,
+    )
+    .unwrap();
+    let mcp_args_map = match serde_json::to_value(&mcp_args).expect("serialize args") {
+        serde_json::Value::Object(map) => map,
+        other => panic!("expected object map, got {other:?}"),
+    };
+    let mcp_res = sound_client
+        .call_tool(
+            CallToolRequestParams::new(McpToolId::CatalogSearchSamples.as_str())
+                .with_arguments(mcp_args_map),
+        )
+        .await
+        .expect("@sound MCP catalog.search_samples call");
+    assert_ne!(mcp_res.is_error, Some(true));
+    let mcp_parsed: CatalogSearchSamplesResult = serde_json::from_value(
+        mcp_res
+            .structured_content
+            .clone()
+            .expect("structured_content present"),
+    )
+    .expect("decode CatalogSearchSamplesResult");
+    assert_eq!(mcp_parsed.matches.len(), 1);
+    assert!(
+        mcp_parsed.matches[0]
+            .path
+            .ends_with("punchy_kick_90bpm_Fm.wav")
+    );
+    assert!(mcp_parsed.matches[0].sha256.is_some());
+    assert!(mcp_parsed.matches[0].integrated_lufs.is_some());
+    let _ = sound_client.cancel().await;
+
+    // 3. QuerySampleCatalog runs off-thread and emits BackendEvent::SampleSearchResults.
+    let query = SampleCatalogQuery::new(
+        "rhodes",
+        Some(SampleCategory::Keys),
+        Some(90.0),
+        Some("Fm".to_owned()),
+        16,
+    )
+    .unwrap();
+    crew.send_command(ProjectCommand::QuerySampleCatalog(query.clone()))
+        .expect("QuerySampleCatalog succeeds");
+    let search_resp = wait_for_sample_search_results(&events, Duration::from_secs(5)).await;
+    assert_eq!(search_resp.query, query);
+    assert_eq!(search_resp.matches.len(), 1);
+    assert!(
+        search_resp.matches[0]
+            .path
+            .ends_with("warm_rhodes_90bpm_Fm.wav")
+    );
+    assert!(search_resp.matches[0].spectral_centroid_hz.is_some());
+    assert!(search_resp.matches[0].crest_factor_db.is_some());
+
+    // 4. Add second folder directly to DB, then trigger explicit RescanSampleCatalog + CancelJob.
+    let folder_id_cancel = {
+        let db = crew.catalog_db().lock().expect("lock catalog db");
+        db.add_folder(&cancel_dir)
+            .expect("add bulk folder")
+            .folder_id
+    };
+    let rescan_job = JobId::new(77);
+    crew.send_command(ProjectCommand::RescanSampleCatalog {
+        job_id: Some(rescan_job),
+    })
+    .expect("RescanSampleCatalog succeeds");
+    crew.send_command(ProjectCommand::CancelJob { job_id: rescan_job })
+        .expect("CancelJob for active catalog scan returns Ok(())");
+
+    let after_cancel = wait_for_catalog_state(&events, Duration::from_secs(10), |s| {
+        !s.status.is_scanning && s.status.active_job_id.is_none()
+    })
+    .await;
+    assert!(!after_cancel.status.is_scanning);
+    assert!(after_cancel.status.active_job_id.is_none());
+
+    // Benign late / unknown CancelJob must still return Ok(()).
+    crew.send_command(ProjectCommand::CancelJob {
+        job_id: JobId::new(99_999),
+    })
+    .expect("unknown CancelJob is a benign no-op");
+
+    // 5. RemoveSampleFolder cascades deletes and emits SampleCatalogUpdated.
+    crew.send_command(ProjectCommand::RemoveSampleFolder {
+        folder_id: folder_id_cancel,
+    })
+    .expect("RemoveSampleFolder cancel_dir");
+    let after_remove_cancel = wait_for_catalog_state(&events, Duration::from_secs(5), |s| {
+        s.folders.len() == 1 && s.folders[0].folder_id == folder_id_a
+    })
+    .await;
+    assert_eq!(after_remove_cancel.status.indexed_samples, 3);
+
+    crew.send_command(ProjectCommand::RemoveSampleFolder {
+        folder_id: folder_id_a,
+    })
+    .expect("RemoveSampleFolder sample_dir");
+    let after_remove_all =
+        wait_for_catalog_state(&events, Duration::from_secs(5), |s| s.folders.is_empty()).await;
+    assert_eq!(after_remove_all.status.indexed_samples, 0);
+
+    // 6. Explicit shutdown() while ACP producer + catalog scan are active -> 0 orphan processes/sockets.
+    crew.warm_producer().await.expect("warm @producer");
+    let pids_shutdown = crew.active_pids();
+    assert!(!pids_shutdown.is_empty());
+    let sock_paths_shutdown: Vec<PathBuf> = [
+        CrewRole::Producer,
+        CrewRole::Composer,
+        CrewRole::Sound,
+        CrewRole::Mixer,
+    ]
+    .into_iter()
+    .map(|r| crew.socket_path(r).to_path_buf())
+    .collect();
+    crew.send_command(ProjectCommand::RescanSampleCatalog {
+        job_id: Some(JobId::new(88)),
+    })
+    .expect("start rescan prior to shutdown");
+    crew.shutdown()
+        .await
+        .expect("clean StudioCrewBackend shutdown");
+    assert!(!crew.is_catalog_scan_active());
+    for (_, pid) in pids_shutdown {
+        assert!(
+            wait_for_pid_esrch(pid, Duration::from_secs(5)).await,
+            "ACP process {pid} survived explicit shutdown"
+        );
+    }
+    for sock in sock_paths_shutdown {
+        assert!(
+            !sock.exists(),
+            "socket {} survived shutdown",
+            sock.display()
+        );
+    }
+
+    // 7. Raw Drop without calling shutdown().await while ACP + catalog scan are active -> 0 orphans.
+    let db_path_drop = proj_dir.join("studio_catalog_drop.db");
+    let session2 = open_saved_session_backend(&proj_dir);
+    let crew_drop = StudioCrewBackend::boot(
+        Arc::clone(&session2),
+        StudioCrewConfig::new(harness_cfg)
+            .with_mcp_bridge_exe(mock_agent_bin())
+            .with_catalog_db_path(&db_path_drop),
+    )
+    .await
+    .expect("boot second StudioCrewBackend for raw drop check");
+    crew_drop.warm_producer().await.expect("warm @producer #2");
+    let pids_drop = crew_drop.active_pids();
+    assert!(!pids_drop.is_empty());
+    let sock_paths_drop: Vec<PathBuf> = [
+        CrewRole::Producer,
+        CrewRole::Composer,
+        CrewRole::Sound,
+        CrewRole::Mixer,
+    ]
+    .into_iter()
+    .map(|r| crew_drop.socket_path(r).to_path_buf())
+    .collect();
+    crew_drop
+        .send_command(ProjectCommand::AddSampleFolder {
+            path: cancel_dir.clone(),
+        })
+        .expect("start background scan prior to raw drop");
+
+    // Raw drop joins the scan worker cleanly and terminates all ACP subprocess groups & sockets.
+    drop(crew_drop);
+
+    for (_, pid) in pids_drop {
+        assert!(
+            wait_for_pid_esrch(pid, Duration::from_secs(5)).await,
+            "ACP process {pid} survived raw drop"
+        );
+    }
+    for sock in sock_paths_drop {
+        assert!(
+            !sock.exists(),
+            "socket {} survived raw drop",
+            sock.display()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
 }

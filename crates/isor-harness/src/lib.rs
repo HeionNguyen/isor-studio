@@ -1,7 +1,5 @@
 //! ACP subprocess pool, 4-role Studio Crew router, Musical Context Sieve, and embedded MCP server.
 
-use isor_catalog as _;
-
 pub mod acp_client;
 pub mod analysis;
 pub mod catalog;
