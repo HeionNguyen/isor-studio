@@ -1,21 +1,21 @@
 //! Dedicated CoreAudio output host thread (`cpal`) with automatic headless CI fallback.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use crate::error::EngineError;
+use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
+use crate::midi_host::{DEFAULT_MIDI_QUEUE_CAPACITY, MidiHost};
+use crate::rt::processor::{AuditionCommand, RetiredAuditionBuffer, RtCommand, RtProcessor};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, Device, FromSample, OutputCallbackInfo, SampleFormat, SampleRate, SizedSample,
     Stream, StreamConfig, StreamError, SupportedBufferSize,
 };
-use crate::error::EngineError;
-use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES};
-use crate::midi_host::{DEFAULT_MIDI_QUEUE_CAPACITY, MidiHost};
-use crate::rt::processor::{RtCommand, RtProcessor};
 use isor_protocol::{AtomicTelemetryBank, RtMidiEvent};
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Default SPSC capacity for control -> RT transport commands.
 pub const DEFAULT_CMD_QUEUE_CAPACITY: usize = 256;
@@ -25,6 +25,12 @@ pub const DEFAULT_GRAPH_QUEUE_CAPACITY: usize = 32;
 
 /// Default SPSC capacity for RT -> GC retired graph reclamation.
 pub const DEFAULT_GARBAGE_QUEUE_CAPACITY: usize = 128;
+
+/// Default SPSC capacity for control -> RT one-shot sample audition commands.
+pub const DEFAULT_AUDITION_QUEUE_CAPACITY: usize = 32;
+
+/// Default SPSC capacity for RT -> GC retired audition buffer reclamation.
+pub const DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY: usize = 64;
 
 /// Operational mode of the audio output host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +67,9 @@ pub struct HostWiring {
     pub cmd_tx: Producer<RtCommand>,
     pub graph_tx: Producer<GraphUpdate>,
     pub ui_midi_tx: Producer<RtMidiEvent>,
+    pub audition_tx: Producer<AuditionCommand>,
     pub garbage_rx: Consumer<Box<CompiledGraph>>,
+    pub audition_garbage_rx: Consumer<RetiredAuditionBuffer>,
     pub midi_host: MidiHost,
 }
 
@@ -202,6 +210,10 @@ fn build_processor_and_wiring(
     let (garbage_tx, garbage_rx) =
         RingBuffer::<Box<CompiledGraph>>::new(DEFAULT_GARBAGE_QUEUE_CAPACITY);
     let (ui_midi_tx, ui_midi_rx) = RingBuffer::<RtMidiEvent>::new(DEFAULT_MIDI_QUEUE_CAPACITY);
+    let (audition_tx, audition_rx) =
+        RingBuffer::<AuditionCommand>::new(DEFAULT_AUDITION_QUEUE_CAPACITY);
+    let (audition_garbage_tx, audition_garbage_rx) =
+        RingBuffer::<RetiredAuditionBuffer>::new(DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY);
     let (midi_host, hw_midi_rxs) =
         MidiHost::connect_available(telemetry, DEFAULT_MIDI_QUEUE_CAPACITY);
 
@@ -212,6 +224,8 @@ fn build_processor_and_wiring(
         garbage_tx,
         ui_midi_rx,
         hw_midi_rxs.into_boxed_slice(),
+        audition_rx,
+        audition_garbage_tx,
         vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
         vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
         vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
@@ -225,7 +239,9 @@ fn build_processor_and_wiring(
         cmd_tx,
         graph_tx,
         ui_midi_tx,
+        audition_tx,
         garbage_rx,
+        audition_garbage_rx,
         midi_host,
     };
 
@@ -351,7 +367,8 @@ where
 {
     let ch_count = usize::from(config.channels.max(1));
     let sr = u64::from(config.sample_rate.0.max(1));
-    let mut f32_scratch = vec![0.0_f32; MAX_BLOCK_FRAMES.saturating_mul(ch_count)].into_boxed_slice();
+    let mut f32_scratch =
+        vec![0.0_f32; MAX_BLOCK_FRAMES.saturating_mul(ch_count)].into_boxed_slice();
     let err_flag = Arc::clone(&fault_flag);
 
     device.build_output_stream(

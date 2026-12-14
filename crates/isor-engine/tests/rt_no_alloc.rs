@@ -787,6 +787,432 @@ fn ab_slot_tempo_isolation_and_loop_override_update_zero_alloc() {
 }
 
 #[test]
+fn sample_audition_rtrb_channel_mixes_cleanly_and_retires_buffers_under_assert_no_alloc() {
+    use isor_engine::{AUDITION_STOP_FADE_FRAMES, AudioEngine, AuditionCommand};
+    use isor_protocol::{DecodedAudioBuffer, EngineBridge};
+    use std::time::{Duration, Instant};
+
+    let sr = 48_000_u32;
+
+    // -----------------------------------------------------------------------
+    // Part A: Direct `OfflineBounce` RT loop under `assert_no_alloc`:
+    // trigger -> stereo gain mix -> preemption retirement -> click-free stop fade
+    // -> natural completion retirement -> NaN/Inf sanitization (`0` RT allocs/drops).
+    // -----------------------------------------------------------------------
+    let mut bounce = OfflineBounce::new(sr);
+
+    // Pre-allocate audition PCM buffers off-RT and move sole `Arc<[f32]>` ownership into
+    // `AuditionCommand::Trigger` so any accidental RT drop would trigger `AllocDisabler` SIGABRT.
+    let buf_a_l: Arc<[f32]> = Arc::from(
+        (0..1_024)
+            .map(|i| (core::f32::consts::TAU * 440.0 * (i as f32) / (sr as f32)).sin() * 0.8)
+            .collect::<Vec<_>>(),
+    );
+    let buf_a_r: Arc<[f32]> = Arc::from(
+        (0..1_024)
+            .map(|i| (core::f32::consts::TAU * 660.0 * (i as f32) / (sr as f32)).sin() * 0.4)
+            .collect::<Vec<_>>(),
+    );
+
+    // Inject `NaN` and `Inf` inside `buf_b` to verify `sanitize_rt` produces 0 non-finite samples.
+    let mut raw_b_l = vec![0.6_f32; 2_048];
+    let mut raw_b_r = vec![-0.5_f32; 2_048];
+    raw_b_l[10] = f32::NAN;
+    raw_b_r[11] = f32::INFINITY;
+    raw_b_l[12] = f32::NEG_INFINITY;
+    let buf_b_l: Arc<[f32]> = Arc::from(raw_b_l);
+    let buf_b_r: Arc<[f32]> = Arc::from(raw_b_r);
+
+    let buf_c_l: Arc<[f32]> = Arc::from(vec![0.35_f32; 300]);
+    let buf_c_r: Arc<[f32]> = Arc::from(vec![0.35_f32; 300]);
+
+    let cmd_a = AuditionCommand::Trigger {
+        left: buf_a_l,
+        right: buf_a_r,
+        gain_linear: 0.5,
+    };
+    let cmd_b = AuditionCommand::Trigger {
+        left: buf_b_l,
+        right: buf_b_r,
+        gain_linear: 1.0,
+    };
+    let cmd_c = AuditionCommand::Trigger {
+        left: buf_c_l,
+        right: buf_c_r,
+        gain_linear: 0.8,
+    };
+
+    let mut block_256 = vec![0.0_f32; 256 * 2];
+    let mut stop_fade_block = vec![0.0_f32; AUDITION_STOP_FADE_FRAMES * 2];
+    let mut block_512 = vec![0.0_f32; 512 * 2];
+
+    let (
+        peak_a_l,
+        peak_a_r,
+        active_a,
+        all_finite_b,
+        retired_after_preempt,
+        stop_max_step_l,
+        stop_last_sample_l,
+        active_after_stop,
+        retired_after_stop,
+        post_stop_silence_peak,
+        peak_c,
+        active_after_complete,
+        retired_after_complete,
+    ) = assert_no_alloc::assert_no_alloc(|| {
+        // 1. Trigger `buf_a` while transport is stopped.
+        let _ = bounce.send_audition_command(cmd_a);
+        bounce.process_interleaved(&mut block_256, 2);
+        let p_a_l = bounce.telemetry().master_meter().peak_l;
+        let p_a_r = bounce.telemetry().master_meter().peak_r;
+        let act_a = bounce.is_audition_active();
+
+        // 2. Preempt `buf_a` with `buf_b` -> `buf_a` must retire into `audition_garbage_tx` (`0` RT drops).
+        let _ = bounce.send_audition_command(cmd_b);
+        bounce.process_interleaved(&mut block_256, 2);
+        let fin_b = block_256.iter().all(|s| s.is_finite());
+        let ret_preempt = bounce.pending_retired_auditions();
+        let prev_l = block_256[block_256.len() - 2];
+
+        // 3. Stop `buf_b` -> smooth 64-sample linear fade-out to exact 0.0 + retirement.
+        let _ = bounce.send_audition_command(AuditionCommand::Stop);
+        bounce.process_interleaved(&mut stop_fade_block, 2);
+        let mut max_step_l = 0.0_f32;
+        let mut last_l = prev_l;
+        for &[l, _] in stop_fade_block.as_chunks::<2>().0 {
+            max_step_l = max_step_l.max((l - last_l).abs());
+            last_l = l;
+        }
+        let act_stop = bounce.is_audition_active();
+        let ret_stop = bounce.pending_retired_auditions();
+
+        // 4. Subsequent block must be pure silence.
+        bounce.process_interleaved(&mut block_256, 2);
+        let silence_peak = bounce
+            .telemetry()
+            .master_meter()
+            .peak_l
+            .max(bounce.telemetry().master_meter().peak_r);
+
+        // 5. Trigger short `buf_c` (300 frames) and render 512 frames -> natural completion + retirement.
+        let _ = bounce.send_audition_command(cmd_c);
+        bounce.process_interleaved(&mut block_512, 2);
+        let p_c = bounce.telemetry().master_meter().peak_l;
+        let act_done = bounce.is_audition_active();
+        let ret_done = bounce.pending_retired_auditions();
+
+        (
+            p_a_l,
+            p_a_r,
+            act_a,
+            fin_b,
+            ret_preempt,
+            max_step_l,
+            last_l,
+            act_stop,
+            ret_stop,
+            silence_peak,
+            p_c,
+            act_done,
+            ret_done,
+        )
+    });
+
+    assert!(
+        active_a,
+        "audition A should remain active after 256/1024 frames"
+    );
+    assert!(
+        peak_a_l > 0.35 && peak_a_l <= 0.41,
+        "audition A left peak should reflect 0.8 * 0.5 gain, got {peak_a_l}"
+    );
+    assert!(
+        peak_a_r > 0.15 && peak_a_r <= 0.21,
+        "audition A right peak should reflect 0.4 * 0.5 gain, got {peak_a_r}"
+    );
+    assert!(
+        all_finite_b,
+        "sanitize_rt must scrub NaN/Inf from audition PCM"
+    );
+    assert_eq!(
+        retired_after_preempt, 1,
+        "preempted audition A must be queued for off-RT reclamation"
+    );
+    assert!(
+        stop_max_step_l < 0.03,
+        "stop fade-out must ramp smoothly without click discontinuity (max_step_l={stop_max_step_l})"
+    );
+    assert_eq!(
+        stop_last_sample_l, 0.0,
+        "final sample of stop fade-out must settle to exact 0.0"
+    );
+    assert!(
+        !active_after_stop,
+        "audition B must be inactive after 64-sample stop fade"
+    );
+    assert_eq!(
+        retired_after_stop, 2,
+        "stopped audition B must retire to GC"
+    );
+    assert_eq!(
+        post_stop_silence_peak, 0.0,
+        "post-stop output must be silent"
+    );
+    assert!(
+        (peak_c - 0.28).abs() < 0.01,
+        "audition C peak should match 0.35 * 0.8 = 0.28, got {peak_c}"
+    );
+    assert!(
+        !active_after_complete,
+        "short audition C (300 frames) must finish inside 512-frame block"
+    );
+    assert_eq!(
+        retired_after_complete, 3,
+        "completed audition C must retire to GC"
+    );
+    assert_eq!(
+        bounce.drain_retired_auditions(),
+        3,
+        "all 3 retired audition buffers must drain cleanly off-RT"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part B: `AudioEngine::start_offline_pair` (`EngineBridge::trigger_sample_audition`
+    // + `stop_sample_audition`) resampling 44.1 kHz -> 48 kHz and off-RT `isor-rt-gc` reclamation.
+    // -----------------------------------------------------------------------
+    let (engine, mut processor) =
+        AudioEngine::start_offline_pair(sr).expect("start offline engine pair");
+
+    // Non-finite gain_db is rejected cleanly on control plane.
+    let mono_44k = Arc::new(
+        DecodedAudioBuffer::new_mono(
+            44_100,
+            (0..882)
+                .map(|i| (core::f32::consts::TAU * 440.0 * (i as f32) / 44_100.0).sin() * 0.7)
+                .collect::<Vec<_>>(),
+        )
+        .expect("44.1kHz decoded buffer"),
+    );
+    assert!(
+        engine
+            .trigger_sample_audition(Arc::clone(&mono_44k), f32::NAN)
+            .is_err()
+    );
+
+    // Trigger 44.1 kHz audition at -6 dB on a 48 kHz engine and drop local buffer ref before RT loop.
+    engine
+        .trigger_sample_audition(mono_44k, -6.0)
+        .expect("trigger resampled audition");
+
+    let mut rt_out = vec![0.0_f32; 1_200 * 2];
+    let (bridge_peak, bridge_finite, bridge_active_after) =
+        assert_no_alloc::assert_no_alloc(|| {
+            processor.process_interleaved_f32(&mut rt_out, 2);
+            let peak = rt_out.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            let finite = rt_out.iter().all(|s| s.is_finite());
+            (peak, finite, processor.is_audition_active())
+        });
+
+    assert!(bridge_finite);
+    assert!(
+        bridge_peak > 0.2 && bridge_peak < 0.45,
+        "resampled -6 dB audition should sound at ~0.35 peak, got {bridge_peak}"
+    );
+    assert!(
+        !bridge_active_after,
+        "882 frames @ 44.1 kHz (~960 frames @ 48 kHz) must complete within 1200 frames"
+    );
+
+    // Verify `isor-rt-gc` background thread reclaims the retired audition buffer off-RT.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while engine.reclaimed_audition_count() < 1 && Instant::now() < deadline {
+        engine.wake_gc();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        engine.reclaimed_audition_count() >= 1,
+        "isor-rt-gc must reclaim retired audition buffers off-RT, got {}",
+        engine.reclaimed_audition_count()
+    );
+
+    // Also test `EngineBridge::stop_sample_audition()` stopping an active long audition cleanly.
+    let long_48k = Arc::new(
+        DecodedAudioBuffer::new_mono(sr, vec![0.5_f32; 8_192]).expect("48kHz long buffer"),
+    );
+    engine
+        .trigger_sample_audition(long_48k, 0.0)
+        .expect("trigger long audition");
+    let mut step_256 = vec![0.0_f32; 256 * 2];
+    let active_mid = assert_no_alloc::assert_no_alloc(|| {
+        processor.process_interleaved_f32(&mut step_256, 2);
+        processor.is_audition_active()
+    });
+    assert!(active_mid);
+
+    engine
+        .stop_sample_audition()
+        .expect("stop active audition via EngineBridge");
+    let (active_after_bridge_stop, silent_after_bridge_stop) =
+        assert_no_alloc::assert_no_alloc(|| {
+            processor.process_interleaved_f32(&mut step_256, 2);
+            let act = processor.is_audition_active();
+            processor.process_interleaved_f32(&mut step_256, 2);
+            let peak = step_256.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            (act, peak)
+        });
+    assert!(!active_after_bridge_stop);
+    assert_eq!(silent_after_bridge_stop, 0.0);
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while engine.reclaimed_audition_count() < 2 && Instant::now() < deadline {
+        engine.wake_gc();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        engine.reclaimed_audition_count() >= 2,
+        "isor-rt-gc must reclaim stopped audition buffer off-RT, got {}",
+        engine.reclaimed_audition_count()
+    );
+}
+
+#[test]
+fn drum_custom_pad_override_and_hot_swap_zero_alloc() {
+    use isor_protocol::{CoreInstrumentKind, CoreRackSpec, DrumPadBinding, RackInstrumentSpec};
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let sr = 48_000_u32;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let wav_path = std::env::temp_dir().join(format!(
+        "isor_rt_no_alloc_pad_{}_{}.wav",
+        std::process::id(),
+        unique
+    ));
+
+    // Write a tiny 48 kHz mono 16-bit PCM WAV file for pad 0.
+    let sample_count = 2_400usize;
+    let data_bytes = (sample_count * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..sample_count {
+        let s = (core::f32::consts::TAU * 880.0 * (i as f32) / (sr as f32)).sin() * 0.8;
+        wav.extend_from_slice(&((s * 32_767.0).round() as i16).to_le_bytes());
+    }
+    std::fs::write(&wav_path, &wav).expect("write wav");
+
+    let mut custom_inst = RackInstrumentSpec::core(CoreInstrumentKind::Drum);
+    let mut pads = BTreeMap::new();
+    pads.insert(
+        0,
+        DrumPadBinding::new(
+            0,
+            wav_path.to_string_lossy().as_ref(),
+            Some(Arc::from("880Hz")),
+            None,
+        )
+        .expect("binding"),
+    );
+    custom_inst.drum_pad_samples = pads;
+
+    let make_snap = |inst: RackInstrumentSpec| {
+        let mut trk = TrackSnapshot::new(
+            TrackId::new("trk_drums").expect("id"),
+            "Drums",
+            TrackKind::Midi,
+        )
+        .expect("track");
+        trk.register_hint = Some(Arc::from("percussion"));
+        trk.rack = Some(Arc::new(
+            CoreRackSpec::new(inst, Vec::new(), Vec::new()).expect("rack"),
+        ));
+        let note = CompiledMidiNote::new_authored(
+            NoteId::FIRST,
+            Pitch::from_midi(36).expect("pitch"),
+            Tick::ZERO,
+            480,
+            120,
+        )
+        .expect("note");
+        let clip = CompiledMidiClip::new(
+            ClipId::new("clip_d").expect("clip id"),
+            "Hit",
+            1,
+            1,
+            None,
+            ScoreClipMode::Notes,
+            GridResolution::Sixteenth,
+            None,
+            DEFAULT_PPQ,
+            HumanizeSpec::default(),
+            vec![note],
+        )
+        .expect("clip");
+        trk.clips = Arc::from([Arc::new(clip)]);
+        let mut snap = SessionViewSnapshot::default();
+        snap.transport.is_playing = true;
+        snap.tracks = Arc::from([Arc::new(trk)]);
+        snap
+    };
+
+    let custom_snap = make_snap(custom_inst);
+    let default_snap = make_snap(RackInstrumentSpec::core(CoreInstrumentKind::Drum));
+
+    let g_custom = GraphCompiler::compile(&custom_snap, sr).expect("compile custom drum");
+    let g_default = GraphCompiler::compile(&default_snap, sr).expect("compile default drum");
+    let mut bounce = OfflineBounce::new(sr);
+    let mut block = vec![0.0_f32; 512 * 2];
+
+    let (peak, finite, retired_graphs) = assert_no_alloc::assert_no_alloc(|| {
+        let _ = bounce.send_rt_command(RtCommand::UpdateTransport {
+            is_playing: true,
+            seek: Some(0),
+            loop_samples: None,
+            epoch: 1,
+        });
+        let _ = bounce.push_graph_update(GraphUpdate {
+            slot_a: g_custom,
+            slot_b: None,
+            active_slot: AbSlot::OriginalA,
+        });
+        bounce.process_interleaved(&mut block, 2);
+        let p = bounce.telemetry().master_meter().peak_l;
+        let fin = block.iter().all(|s| s.is_finite());
+
+        // Hot-swap away from `g_custom` (which owns the custom pad `Arc<[f32]>`) -> must retire
+        // cleanly to `garbage_tx` without dropping on RT!
+        let _ = bounce.push_graph_update(GraphUpdate {
+            slot_a: g_default,
+            slot_b: None,
+            active_slot: AbSlot::OriginalA,
+        });
+        bounce.process_interleaved(&mut block, 2);
+        (p, fin, bounce.pending_retired_graphs())
+    });
+
+    assert!(finite);
+    assert!(peak > 0.05);
+    assert_eq!(retired_graphs, 1);
+    assert_eq!(bounce.drain_retired_graphs(), 1);
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
 #[ignore = "intentionally triggers AllocDisabler SIGABRT; invoked by subprocess canary test"]
 fn canary_intentionally_allocates_inside_rt_guard() {
     assert_no_alloc::assert_no_alloc(|| {
