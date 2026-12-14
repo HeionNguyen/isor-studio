@@ -1200,8 +1200,9 @@ impl CrewChatDockView {
             while let Ok(evt) = event_rx.recv().await {
                 if weak_this
                     .update(cx, |this, cx| {
-                        this.apply_backend_event(evt);
-                        cx.notify();
+                        if this.apply_backend_event(evt) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -1372,34 +1373,47 @@ impl CrewChatDockView {
         cx.notify();
     }
 
-    fn apply_backend_event(&mut self, event: BackendEvent) {
+    fn apply_backend_event(&mut self, event: BackendEvent) -> bool {
         match event {
             BackendEvent::SnapshotUpdated(next) => {
                 if next.revision_id >= self.snapshot.revision_id {
                     self.snapshot = next;
+                    true
+                } else {
+                    false
                 }
             }
-            BackendEvent::JobProgressUpdated(_) => {}
+            BackendEvent::JobProgressUpdated(_)
+            | BackendEvent::SampleCatalogUpdated(_)
+            | BackendEvent::SampleSearchResults(_)
+            | BackendEvent::SampleAuditionStateChanged(_) => false,
             BackendEvent::TurnStarted { turn_id, role } => {
                 self.feed.record_turn_started(turn_id, role);
+                true
             }
             BackendEvent::TurnCompleted { turn_id } => {
                 self.feed.record_turn_completed(turn_id);
+                true
             }
             BackendEvent::Diagnostic { message } => {
                 self.feed.record_diagnostic(message);
+                true
             }
             BackendEvent::ActionPillAdded(pill) => {
                 self.feed.record_action_pill(pill);
+                true
             }
             BackendEvent::QuickChoicesReported(prompt) => {
                 self.feed.record_quick_choices(prompt);
+                true
             }
             BackendEvent::CrewTurn(turn_event) => {
                 self.feed.apply_crew_turn_event(turn_event);
+                true
             }
             BackendEvent::HarnessSelected(kind) => {
                 self.feed.set_selected_harness(kind);
+                true
             }
         }
     }
