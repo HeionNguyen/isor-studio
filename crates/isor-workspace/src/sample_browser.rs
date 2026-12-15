@@ -457,6 +457,7 @@ pub struct SampleBrowserState {
     pub last_elapsed_us: Option<u64>,
     pub audition: SampleAuditionState,
     pub active_rescan_job_id: Option<JobId>,
+    optimistic_rescan_unacked: bool,
     pub has_queried_once: bool,
 }
 
@@ -480,6 +481,7 @@ impl SampleBrowserState {
             last_elapsed_us: None,
             audition: SampleAuditionState::stopped(),
             active_rescan_job_id: None,
+            optimistic_rescan_unacked: false,
             has_queried_once: false,
         }
     }
@@ -506,6 +508,7 @@ impl SampleBrowserState {
     /// Marks a background rescan job as active until `SampleCatalogUpdated` reports completion.
     pub fn mark_rescan_started(&mut self, job_id: JobId) {
         self.active_rescan_job_id = Some(job_id);
+        self.optimistic_rescan_unacked = true;
         self.catalog.status.is_scanning = true;
         self.catalog.status.active_job_id = Some(job_id);
         self.catalog.status.last_error = None;
@@ -517,6 +520,7 @@ impl SampleBrowserState {
             return false;
         }
         self.active_rescan_job_id = None;
+        self.optimistic_rescan_unacked = false;
         self.catalog.status.is_scanning = false;
         self.catalog.status.active_job_id = None;
         let trimmed = error_message.trim();
@@ -532,18 +536,31 @@ impl SampleBrowserState {
     /// Applies an authoritative [`SampleCatalogState`] snapshot from `BackendEvent::SampleCatalogUpdated`.
     pub fn apply_catalog_state(&mut self, state: SampleCatalogState) {
         if state.status.is_scanning {
-            self.active_rescan_job_id = state.status.active_job_id.or(self.active_rescan_job_id);
+            if state.status.active_job_id.is_some() {
+                self.active_rescan_job_id = state.status.active_job_id;
+                self.optimistic_rescan_unacked = false;
+            } else if !self.optimistic_rescan_unacked {
+                self.active_rescan_job_id = None;
+            }
         } else {
             self.active_rescan_job_id = None;
+            self.optimistic_rescan_unacked = false;
         }
         self.catalog = state;
     }
 
-    /// Applies ranked search matches from `BackendEvent::SampleSearchResults`.
-    pub fn apply_search_results(&mut self, response: SampleSearchResponse) {
+    /// Applies ranked search matches from `BackendEvent::SampleSearchResults` when the response
+    /// still matches the active search query and category filter.
+    ///
+    /// Returns `true` if the response matched and updated state, or `false` if dropped as stale.
+    pub fn apply_search_results(&mut self, response: SampleSearchResponse) -> bool {
+        if response.query != self.build_query() {
+            return false;
+        }
         self.results = response.matches;
         self.last_elapsed_us = Some(response.elapsed_us);
         self.has_queried_once = true;
+        true
     }
 
     /// Applies current audition monitor status from `BackendEvent::SampleAuditionStateChanged`.
@@ -796,7 +813,7 @@ pub(crate) fn render_sample_browser_panel(
 
     // --- Folder Manager Section ---
     let mut folder_header_actions = div().flex().flex_row().items_center().gap(px(4.0));
-    if is_scanning {
+    if is_scanning && state.active_rescan_job_id.is_some() {
         folder_header_actions = folder_header_actions.child(
             StudioButton::new(SAMPLE_BROWSER_CANCEL_RESCAN_BTN_SELECTOR, "Cancel")
                 .size(StudioButtonSize::Compact)

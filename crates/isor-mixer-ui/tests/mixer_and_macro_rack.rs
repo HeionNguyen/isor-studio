@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, SharedString, Subscription, Task, TestAppContext, VisualTestContext, WeakEntity,
-    Window, div, point, px, size,
+    Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Subscription, Task, TestAppContext,
+    TouchPhase, VisualTestContext, WeakEntity, Window, div, point, px, size,
 };
 use isor_core::{Pitch, TrackId};
 use isor_mixer_ui::{
     CHORUS_DELAY_SYNC_PARAM_KEY, DEFAULT_DRUM_PAD_AUDITION_VELOCITY, DRUM_PAD_GRID_SELECTOR,
-    MACRO_RACK_EMPTY_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
+    MACRO_RACK_EMPTY_SELECTOR, MACRO_RACK_ROOT_SELECTOR, MIXER_MASTER_CEILING_CYCLE_SELECTOR,
     MIXER_MASTER_CEILING_DOWN_SELECTOR, MIXER_MASTER_CEILING_UP_SELECTOR,
     MIXER_MASTER_CLIP_BADGE_SELECTOR, MIXER_MASTER_FADER_SELECTOR, MacroRackView, MixerConsoleView,
     MixerMeterPaintProbe, add_fx_selector, arm_mixer_wake_frames, drum_pad_audition_selector,
@@ -944,6 +944,8 @@ struct DrumPadDropHarness {
     snapshot: SessionViewSnapshot,
     selected_track_id: Option<TrackId>,
     drag_payload: SampleDragPayload,
+    rack_width: Pixels,
+    rack_height: Pixels,
     _events_task: Task<()>,
 }
 
@@ -952,6 +954,24 @@ impl DrumPadDropHarness {
         backend: MockStudioBackend,
         selected_track_id: Option<TrackId>,
         drag_payload: SampleDragPayload,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_rack_size(
+            backend,
+            selected_track_id,
+            drag_payload,
+            px(1440.0),
+            px(432.0),
+            cx,
+        )
+    }
+
+    fn with_rack_size(
+        backend: MockStudioBackend,
+        selected_track_id: Option<TrackId>,
+        drag_payload: SampleDragPayload,
+        rack_width: Pixels,
+        rack_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Self {
         if !cx.has_global::<StudioTheme>() {
@@ -981,6 +1001,8 @@ impl DrumPadDropHarness {
             snapshot,
             selected_track_id,
             drag_payload,
+            rack_width,
+            rack_height,
             _events_task: events_task,
         }
     }
@@ -1035,10 +1057,15 @@ impl Render for DrumPadDropHarness {
         div()
             .flex()
             .flex_col()
-            .w(px(1440.0))
-            .h(px(460.0))
+            .w(self.rack_width)
             .child(drag_source)
-            .child(div().flex_1().child(macro_rack))
+            .child(
+                div()
+                    .w(self.rack_width)
+                    .h(self.rack_height)
+                    .overflow_hidden()
+                    .child(macro_rack),
+            )
     }
 }
 
@@ -1322,4 +1349,229 @@ fn drum_16_pad_grid_renders_accepts_sample_drop_auditions_and_clears(cx: &mut Te
     );
     assert_eq!(fresh_backend.recorded_live_midi().len(), 1);
     assert!(!fresh_backend.sample_audition_state().is_playing);
+}
+
+fn assert_bounds_within_viewport(child: Bounds<Pixels>, viewport: Bounds<Pixels>, label: &str) {
+    assert!(
+        child.origin.x >= viewport.origin.x
+            && child.origin.y >= viewport.origin.y
+            && child.right() <= viewport.right()
+            && child.bottom() <= viewport.bottom(),
+        "expected {label} ({child:?}) to fit strictly inside clipped viewport ({viewport:?})"
+    );
+}
+
+#[gpui::test]
+fn drum_16_pad_bottom_row_pad_15_fits_zone3_default_height_and_scrolls_when_constrained(
+    cx: &mut TestAppContext,
+) {
+    let trk_a_id = TrackId::new("trk_a").expect("trk_a");
+    let sample_sha = "b".repeat(64);
+    let sample_path = PathBuf::from("/samples/crisp_ride_cymbal.wav");
+    let drag_payload = SampleDragPayload::new(
+        "smp_ride_15",
+        "Crisp Ride Cymbal",
+        sample_path.clone(),
+        Some(Arc::from(sample_sha.as_str())),
+        Some(SampleCategory::HiHat),
+    )
+    .expect("valid ride sample drag payload");
+
+    let pad_idx: usize = 15;
+    let pad_u8: u8 = 15;
+    let pad15_cell_sel = drum_pad_cell_selector(pad_idx).expect("pad 15 cell");
+    let pad15_audition_sel = drum_pad_audition_selector(pad_idx).expect("pad 15 audition");
+    let pad15_clear_sel = drum_pad_clear_selector(pad_idx).expect("pad 15 clear");
+
+    // 1. Realistic Zone 3 default height: 280px drawer - 1px border - 34px tab bar - 8px padding = 236px.
+    let backend = MockStudioBackend::new(build_three_track_snapshot());
+    let (_harness, vcx) = cx.add_window_view(|_window, cx| {
+        DrumPadDropHarness::with_rack_size(
+            backend.clone(),
+            Some(trk_a_id.clone()),
+            drag_payload.clone(),
+            px(1440.0),
+            px(236.0),
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(1440.0), px(300.0)));
+    vcx.run_until_parked();
+
+    let root_bounds = vcx
+        .debug_bounds(MACRO_RACK_ROOT_SELECTOR)
+        .expect("macro rack root bounds");
+    assert!(
+        (f32::from(root_bounds.size.height) - 236.0).abs() <= 1.0,
+        "expected realistic 236px Zone 3 MacroRackView height, got {:?}",
+        root_bounds.size.height
+    );
+
+    // Every pad cell (0..15), including bottom-row pads 12..15, must stay inside the clipped viewport
+    // with zero scrolling required before dragging a sample onto pad 15.
+    for pad in 0..DRUM_PAD_COUNT {
+        let cell_sel = drum_pad_cell_selector(pad).expect("pad cell selector");
+        let pad_bounds = vcx
+            .debug_bounds(cell_sel)
+            .unwrap_or_else(|| panic!("expected pad {pad} bounds"));
+        assert_bounds_within_viewport(pad_bounds, root_bounds, cell_sel);
+    }
+
+    // Audition unbound bottom-row pad 15 (`Ride`, MIDI 51) -> emits SendLiveMidi NoteOn.
+    click_selector(vcx, pad15_audition_sel);
+    let expected_pitch = Pitch::from_midi(DRUM_PAD_BASE_MIDI_NOTE + pad_u8).expect("MIDI 51");
+    let live_midi = backend.recorded_live_midi();
+    assert_eq!(live_midi.len(), 1);
+    assert_eq!(live_midi[0].target_track_id, Some(trk_a_id.clone()));
+    assert_eq!(
+        live_midi[0].message,
+        LiveMidiMessage::NoteOn {
+            channel: MidiChannel::CH1,
+            pitch: expected_pitch,
+            velocity: DEFAULT_DRUM_PAD_AUDITION_VELOCITY,
+        }
+    );
+
+    // Drag & drop `SampleDragPayload` onto bottom-row pad 15 inside the 236px Zone 3 viewport.
+    simulate_drag_drop(vcx, TEST_SAMPLE_DRAG_SOURCE_SELECTOR, pad15_cell_sel);
+    assert!(
+        backend.recorded_commands().iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::SetDrumPadSample {
+                track_id,
+                pad_index: 15,
+                sample_path: path,
+                sample_name,
+                sample_sha256,
+            } if *track_id == trk_a_id
+                && *path == sample_path
+                && sample_name.as_deref() == Some("Crisp Ride Cymbal")
+                && sample_sha256.as_deref() == Some(sample_sha.as_str())
+        )),
+        "dropping SampleDragPayload onto pad 15 at 236px height must dispatch SetDrumPadSample"
+    );
+
+    // Refresh layout so clear button bounds are registered, then verify audition & clear on pad 15.
+    vcx.simulate_resize(size(px(1442.0), px(300.0)));
+    vcx.run_until_parked();
+    let clear_bounds = vcx
+        .debug_bounds(pad15_clear_sel)
+        .expect("pad 15 clear button must mount after drop");
+    assert_bounds_within_viewport(clear_bounds, root_bounds, pad15_clear_sel);
+
+    click_selector(vcx, pad15_audition_sel);
+    assert!(
+        backend.recorded_commands().iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::AuditionSample {
+                sample_id: None,
+                path,
+                gain_db,
+            } if *path == sample_path && (*gain_db - DEFAULT_AUDITION_GAIN_DB).abs() < f32::EPSILON
+        )),
+        "auditioning custom-bound pad 15 must emit AuditionSample"
+    );
+    assert!(backend.sample_audition_state().is_playing);
+
+    click_selector(vcx, pad15_clear_sel);
+    assert!(
+        backend.recorded_commands().iter().any(|cmd| matches!(
+            cmd,
+            ProjectCommand::ClearDrumPadSample {
+                track_id,
+                pad_index: 15,
+            } if *track_id == trk_a_id
+        )),
+        "clicking clear on pad 15 must emit ClearDrumPadSample"
+    );
+    assert_eq!(
+        drum_pad_display_label(&backend.snapshot().tracks[0].resolved_rack(), pad_idx),
+        DEFAULT_DRUM_PAD_LABELS[pad_idx]
+    );
+
+    // 2. Constrained / wrapped-header Zone 3 (e.g. narrow 780px width with both Sample Browser
+    //    and Crew Dock open, at default 236px height where the header wraps onto 2 rows):
+    //    device chain MUST scroll vertically so bottom-row pad 15 becomes reachable for drop/audition/clear.
+    let compact_backend = MockStudioBackend::new(build_three_track_snapshot());
+    let (_compact_harness, compact_vcx) = cx.add_window_view(|_window, cx| {
+        DrumPadDropHarness::with_rack_size(
+            compact_backend.clone(),
+            Some(trk_a_id.clone()),
+            drag_payload,
+            px(780.0),
+            px(236.0),
+            cx,
+        )
+    });
+    compact_vcx.simulate_resize(size(px(800.0), px(300.0)));
+    compact_vcx.run_until_parked();
+
+    let compact_root = compact_vcx
+        .debug_bounds(MACRO_RACK_ROOT_SELECTOR)
+        .expect("compact macro rack root bounds");
+    let pad15_before_scroll = compact_vcx
+        .debug_bounds(pad15_cell_sel)
+        .expect("pad 15 bounds before scroll");
+    assert!(
+        pad15_before_scroll.bottom() > compact_root.bottom(),
+        "sanity check: wrapped-header 780x236 viewport should initially overflow pad 15 ({pad15_before_scroll:?}) past root ({compact_root:?})"
+    );
+
+    // Scroll vertically inside the visible portion of the device chain (`pad 0` is visible near the top).
+    let pad0_bounds = compact_vcx
+        .debug_bounds(drum_pad_cell_selector(0).expect("pad 0 cell"))
+        .expect("pad 0 bounds");
+    assert_bounds_within_viewport(pad0_bounds, compact_root, "pad 0 before scroll");
+    let scroll_pos = center_of(pad0_bounds);
+    compact_vcx.simulate_event(ScrollWheelEvent {
+        position: scroll_pos,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-36.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    compact_vcx.simulate_event(ScrollWheelEvent {
+        position: scroll_pos,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Ended,
+    });
+    compact_vcx.run_until_parked();
+
+    let pad15_after_scroll = compact_vcx
+        .debug_bounds(pad15_cell_sel)
+        .expect("pad 15 bounds after scroll");
+    assert!(
+        pad15_after_scroll.origin.y < pad15_before_scroll.origin.y,
+        "vertical scroll wheel must shift pad 15 upward ({pad15_before_scroll:?} -> {pad15_after_scroll:?})"
+    );
+    assert_bounds_within_viewport(pad15_after_scroll, compact_root, pad15_cell_sel);
+
+    // Drag-drop, audition, and clear on scrolled pad 15 must all succeed inside the clipped viewport.
+    simulate_drag_drop(
+        compact_vcx,
+        TEST_SAMPLE_DRAG_SOURCE_SELECTOR,
+        pad15_cell_sel,
+    );
+    let recorded_compact = compact_backend.recorded_commands();
+    assert!(
+        compact_backend.snapshot().tracks[0]
+            .resolved_rack()
+            .instrument
+            .drum_pad_samples
+            .contains_key(&pad_u8),
+        "scrolled pad 15 must accept SampleDragPayload drop (root={compact_root:?}, pad0={pad0_bounds:?}, before={pad15_before_scroll:?}, after={pad15_after_scroll:?}, cmds={recorded_compact:?})"
+    );
+    compact_vcx.simulate_resize(size(px(802.0), px(300.0)));
+    compact_vcx.run_until_parked();
+    click_selector(compact_vcx, pad15_audition_sel);
+    assert!(compact_backend.sample_audition_state().is_playing);
+    click_selector(compact_vcx, pad15_clear_sel);
+    assert!(
+        !compact_backend.snapshot().tracks[0]
+            .resolved_rack()
+            .instrument
+            .drum_pad_samples
+            .contains_key(&pad_u8),
+        "scrolled pad 15 clear button must revert custom binding"
+    );
 }
