@@ -5,14 +5,16 @@
 use isor_core::{ClipId, DEFAULT_PPQ, DeviceId, NoteId, Pitch, Tick, TrackId};
 use isor_engine::{
     EngineError, GraphCompiler, IsorLoop, IsorLoopParams, LoopAudioBuffer, OfflineBounce,
-    TapeSaturator, TapeSaturatorParams, parse_sfz_regions,
+    TapeSaturator, TapeSaturatorParams, decode_audio_file_to_mono_pcm, parse_sfz_regions,
+    resample_decoded_audio_buffer, resample_planar_f32,
 };
 use isor_protocol::{
     AbSlot, CompiledMidiClip, CompiledMidiNote, CoreFxKind, CoreInstrumentKind, CoreRackSpec,
-    DelaySyncDivision, FormatError, GridResolution, HumanizeSpec, LiveMidiMessage, LiveMidiSource,
-    MacroBinding, MacroTargetDevice, MacroTargetRef, MidiChannel, RackFxKind, RackFxSpec,
-    RackInstrumentKind, RackInstrumentSpec, RealtimeTelemetryReader, RtMidiEvent, ScoreClipMode,
-    SessionViewSnapshot, SidechainRoute, StereoPeakRms, TrackKind, TrackSnapshot,
+    DecodedAudioBuffer, DelaySyncDivision, FormatError, GridResolution, HumanizeSpec,
+    LiveMidiMessage, LiveMidiSource, MacroBinding, MacroTargetDevice, MacroTargetRef, MidiChannel,
+    RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec, RealtimeTelemetryReader,
+    RtMidiEvent, ScoreClipMode, SessionViewSnapshot, SidechainRoute, StereoPeakRms, TrackKind,
+    TrackSnapshot,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1001,6 +1003,179 @@ fn drum_custom_pad_override_plays_custom_pcm_and_falls_back_to_default_kit() {
         max_clap_diff < 1e-6,
         "missing custom pad file must fall back cleanly to default kit (diff={max_clap_diff})"
     );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+fn slice_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / (samples.len() as f64)).sqrt() as f32
+}
+
+#[test]
+fn resample_planar_and_decoded_buffer_sanitize_non_finite_inputs_before_rubato() {
+    let sr_in = 44_100_u32;
+    let sr_out = 48_000_u32;
+    let frames_in = 2_205_usize; // 50 ms (> 2 FFT chunks of 1,024 frames)
+    let expected_frames_out = 2_400_usize;
+
+    let mut ch0: Vec<f32> = (0..frames_in)
+        .map(|i| {
+            let t = (i as f32) / (sr_in as f32);
+            (std::f32::consts::TAU * 440.0 * t).sin() * 0.5
+        })
+        .collect();
+    let mut ch1: Vec<f32> = (0..frames_in)
+        .map(|i| {
+            let t = (i as f32) / (sr_in as f32);
+            (std::f32::consts::TAU * 660.0 * t).sin() * 0.5
+        })
+        .collect();
+
+    // Inject non-finite samples inside the first 1,024-frame FFT window and second window.
+    ch0[500] = f32::NAN;
+    ch1[500] = f32::INFINITY;
+    ch1[1_500] = f32::NEG_INFINITY;
+
+    let resampled = resample_planar_f32(&[ch0.clone(), ch1.clone()], sr_in, sr_out)
+        .expect("resample planar with NaN/Inf must succeed");
+    assert_eq!(resampled.len(), 2);
+    assert_eq!(resampled[0].len(), expected_frames_out);
+    assert_eq!(resampled[1].len(), expected_frames_out);
+    assert!(resampled[0].iter().all(|s| s.is_finite()));
+    assert!(resampled[1].iter().all(|s| s.is_finite()));
+
+    // First FFT block (~0..1024 output frames) must preserve surrounding sine energy instead of collapsing to 0.0.
+    let first_block_rms_l = slice_rms(&resampled[0][..1_024]);
+    let first_block_rms_r = slice_rms(&resampled[1][..1_024]);
+    assert!(
+        first_block_rms_l > 0.25,
+        "NaN in ch0 must not collapse FFT block to silence (rms={first_block_rms_l})"
+    );
+    assert!(
+        first_block_rms_r > 0.25,
+        "Inf in ch1 must not collapse FFT block to silence (rms={first_block_rms_r})"
+    );
+
+    // Verify `resample_decoded_audio_buffer` for both mono-shared and stereo buffers.
+    let mono_buf = DecodedAudioBuffer::new_mono(sr_in, ch0.clone()).expect("mono buffer");
+    let (mono_l, mono_r) =
+        resample_decoded_audio_buffer(&mono_buf, sr_out).expect("resample mono decoded buffer");
+    assert!(Arc::ptr_eq(&mono_l, &mono_r));
+    assert_eq!(mono_l.len(), expected_frames_out);
+    assert!(mono_l.iter().all(|s| s.is_finite()));
+    assert!(
+        slice_rms(&mono_l[..1_024]) > 0.25,
+        "mono decoded buffer with NaN must preserve surrounding audio"
+    );
+
+    let stereo_buf = DecodedAudioBuffer::new_stereo(sr_in, ch0, ch1).expect("stereo buffer");
+    let (stereo_l, stereo_r) =
+        resample_decoded_audio_buffer(&stereo_buf, sr_out).expect("resample stereo decoded buffer");
+    assert_eq!(stereo_l.len(), expected_frames_out);
+    assert_eq!(stereo_r.len(), expected_frames_out);
+    assert!(stereo_l.iter().all(|s| s.is_finite()));
+    assert!(stereo_r.iter().all(|s| s.is_finite()));
+    assert!(
+        slice_rms(&stereo_l[..1_024]) > 0.25 && slice_rms(&stereo_r[..1_024]) > 0.25,
+        "stereo decoded buffer with NaN/Inf must preserve surrounding audio"
+    );
+}
+
+#[test]
+fn resample_planar_f32_rejects_mismatched_channel_lengths_on_all_paths() {
+    // Mismatched with empty channel 0 on `sr_in != sr_out`.
+    let err_empty_ch0 = resample_planar_f32(&[vec![], vec![0.5, 0.5]], 44_100, 48_000)
+        .expect_err("empty channel 0 with non-empty channel 1 must be rejected");
+    assert!(
+        matches!(err_empty_ch0, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for empty ch0 mismatch: {err_empty_ch0:?}"
+    );
+
+    // Mismatched on `sr_in == sr_out` fast path.
+    let err_same_sr = resample_planar_f32(&[vec![0.5], vec![0.5, 0.5]], 48_000, 48_000)
+        .expect_err("mismatched channel lengths must be rejected even when sr_in == sr_out");
+    assert!(
+        matches!(err_same_sr, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for same-sr mismatch: {err_same_sr:?}"
+    );
+
+    // Mismatched with empty channel 0 on `sr_in == sr_out`.
+    let err_same_sr_empty = resample_planar_f32(&[vec![], vec![0.25]], 48_000, 48_000)
+        .expect_err("empty ch0 mismatch must be rejected on sr_in == sr_out");
+    assert!(
+        matches!(err_same_sr_empty, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for same-sr empty ch0 mismatch: {err_same_sr_empty:?}"
+    );
+
+    // Valid empty inputs still succeed cleanly.
+    assert!(
+        resample_planar_f32(&[], 44_100, 48_000)
+            .expect("zero channels")
+            .is_empty()
+    );
+    assert_eq!(
+        resample_planar_f32(&[vec![], vec![]], 44_100, 48_000).expect("matched empty channels"),
+        vec![Vec::<f32>::new(), Vec::<f32>::new()]
+    );
+    assert_eq!(
+        resample_planar_f32(&[vec![], vec![]], 48_000, 48_000)
+            .expect("matched empty channels same sr"),
+        vec![Vec::<f32>::new(), Vec::<f32>::new()]
+    );
+}
+
+#[test]
+fn decode_audio_file_to_mono_pcm_rejects_non_regular_files_and_allows_symlinks() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "isor_engine_regular_file_guard_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    // 1. Directory must be rejected before reading.
+    let dir_err = decode_audio_file_to_mono_pcm(&temp_dir, 48_000)
+        .expect_err("directory must be rejected as non-regular file");
+    assert!(
+        matches!(dir_err, EngineError::AudioDecode(ref msg) if msg.contains("not a regular audio file")),
+        "unexpected directory error: {dir_err:?}"
+    );
+
+    // 2. Character device (`/dev/zero`) must be rejected immediately without reading/OOMing.
+    #[cfg(unix)]
+    {
+        let dev_zero = std::path::Path::new("/dev/zero");
+        if dev_zero.exists() {
+            let dev_err = decode_audio_file_to_mono_pcm(dev_zero, 48_000)
+                .expect_err("/dev/zero must be rejected as non-regular file");
+            assert!(
+                matches!(dev_err, EngineError::AudioDecode(ref msg) if msg.contains("not a regular audio file")),
+                "unexpected /dev/zero error: {dev_err:?}"
+            );
+        }
+
+        // 3. Symlink pointing to a regular WAV file must still succeed (std::fs::metadata follows symlinks).
+        let wav_path = temp_dir.join("target_kick.wav");
+        let wav_samples: Vec<f32> = (0..1_024)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.6)
+            .collect();
+        std::fs::write(&wav_path, encode_test_mono_wav_i16(48_000, &wav_samples))
+            .expect("write regular wav");
+        let symlink_path = temp_dir.join("symlink_kick.wav");
+        std::os::unix::fs::symlink(&wav_path, &symlink_path).expect("create symlink");
+        let pcm = decode_audio_file_to_mono_pcm(&symlink_path, 48_000)
+            .expect("symlink to regular wav must decode cleanly");
+        assert_eq!(pcm.len(), 1_024);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
