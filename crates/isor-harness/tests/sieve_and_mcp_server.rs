@@ -7,17 +7,18 @@
 //! - Clean `McpSocketCluster::shutdown().await` unlinking all `.sock` files
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use isor_catalog::{SampleCatalogDb, SampleIndexer};
 use isor_core::{
     BarBeat, ClipId, DEFAULT_PPQ, DEFAULT_SAMPLE_RATE, DeviceId, PitchClass, Scale, ScaleMode,
     SectionId, TimeSignature, TrackId,
 };
 use isor_harness::{
-    ALL_CREW_ROLES, MAX_MCP_SOCKET_PATH_BYTES, McpSocketCluster, PreviewFileGuard,
+    ALL_CREW_ROLES, MAX_MCP_SOCKET_PATH_BYTES, McpCatalogStore, McpSocketCluster, PreviewFileGuard,
     build_musical_context_sieve, build_musical_context_sieve_from_backend,
 };
 use isor_protocol::{
@@ -1031,4 +1032,210 @@ async fn score_syntax_error_preservation_and_low_end_masking_mitigation() {
     let _ = sound.cancel().await;
     let _ = mixer.cancel().await;
     cluster.shutdown().await.expect("clean shutdown");
+}
+
+fn write_test_wav_pcm16_mono(path: &Path, sample_rate: u32, freq_hz: f32, duration_ms: u32) {
+    let total_frames = ((u64::from(sample_rate) * u64::from(duration_ms)) / 1000).max(64) as usize;
+    let data_bytes = (total_frames * 2) as u32;
+    let riff_size = 36 + data_bytes;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let sr = sample_rate as f32;
+    for i in 0..total_frames {
+        let t = i as f32 / sr;
+        let env = (-t * 6.0).exp();
+        let sample = (std::f32::consts::TAU * freq_hz * t).sin() * env * 0.75;
+        let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+
+    std::fs::write(path, out).expect("write synthetic test WAV file");
+}
+
+#[tokio::test]
+async fn sound_role_mcp_socket_queries_sqlite_fts5_catalog_with_role_isolation() {
+    let work_dir = temp_project_dir("sqlite-fts5-mcp");
+    let sample_dir = work_dir.join("samples");
+    std::fs::create_dir_all(&sample_dir).expect("create temp sample dir");
+
+    let kick_wav = sample_dir.join("dusty_lofi_kick_88_bpm_Fm.wav");
+    let hat_wav = sample_dir.join("bright_vinyl_hat_120_bpm.wav");
+    // 87.31 Hz = F2 (MIDI 41) so YIN pitch detection and filename metadata both resolve cleanly.
+    write_test_wav_pcm16_mono(&kick_wav, 48_000, 87.31, 250);
+    write_test_wav_pcm16_mono(&hat_wav, 48_000, 6_500.0, 180);
+
+    let db_path = work_dir.join("catalog.db");
+    let db = SampleCatalogDb::open(&db_path).expect("open SQLite WAL + FTS5 catalog");
+    let shared_db = Arc::new(Mutex::new(db));
+    let catalog_store = Arc::new(McpCatalogStore::with_catalog_db(Arc::clone(&shared_db)));
+
+    let backend = Arc::new(SessionBackend::new(SessionState::default()));
+    let cluster = McpSocketCluster::bind_temp_with_catalog(backend, catalog_store)
+        .await
+        .expect("bind 4-role MCP socket cluster with live SQLite catalog");
+
+    let producer = connect_role_client(&cluster, CrewRole::Producer).await;
+    let composer = connect_role_client(&cluster, CrewRole::Composer).await;
+    let sound = connect_role_client(&cluster, CrewRole::Sound).await;
+    let mixer = connect_role_client(&cluster, CrewRole::Mixer).await;
+
+    // 1. Before indexing any user samples, `@sound` cleanly falls back to built-in studio samples.
+    let initial_args = CatalogSearchSamplesArgs::new("kick", None, Some(88.0), None, 8).unwrap();
+    let fallback_res = call_tool_raw(&sound, McpToolId::CatalogSearchSamples, &initial_args)
+        .await
+        .expect("fallback catalog.search_samples call");
+    let fallback: CatalogSearchSamplesResult = parse_structured_ok(&fallback_res);
+    assert!(
+        fallback
+            .matches
+            .iter()
+            .any(|m| m.sample_id == "smp_kick_boombap_01"),
+        "expected built-in fallback when user SQLite catalog is empty, got {fallback:?}"
+    );
+
+    // 2. Index the temporary folder into the shared SQLite WAL + FTS5 database.
+    {
+        let mut db_guard = shared_db.lock().expect("lock catalog db");
+        db_guard
+            .add_folder(&sample_dir)
+            .expect("register temp sample folder");
+        let cancel = AtomicBool::new(false);
+        let report = SampleIndexer::new()
+            .with_worker_threads(2)
+            .scan_catalog(&mut db_guard, None, &cancel, |_| {})
+            .expect("scan temp sample folder");
+        assert_eq!(report.newly_indexed, 2);
+        assert!(!report.cancelled);
+    }
+
+    // 3. `@sound` calling `catalog.search_samples` over its real Unix socket now returns
+    //    freshly indexed SQLite WAL + FTS5 samples with full acoustic metadata.
+    let fts_args = CatalogSearchSamplesArgs::new(
+        "lofi kick",
+        Some("kick".to_owned()),
+        Some(88.0),
+        Some("F".to_owned()),
+        8,
+    )
+    .unwrap();
+    let sound_res = call_tool_raw(&sound, McpToolId::CatalogSearchSamples, &fts_args)
+        .await
+        .expect("@sound catalog.search_samples over Unix socket");
+    let found: CatalogSearchSamplesResult = parse_structured_ok(&sound_res);
+    assert_eq!(
+        found.matches.len(),
+        1,
+        "expected 1 freshly indexed FTS5 kick match, got {found:?}"
+    );
+    let top = &found.matches[0];
+    assert!(
+        top.name.to_ascii_lowercase().contains("kick"),
+        "unexpected match name: {}",
+        top.name
+    );
+    assert!(
+        top.path.ends_with("dusty_lofi_kick_88_bpm_Fm.wav"),
+        "expected indexed filesystem path, got {}",
+        top.path
+    );
+    assert_eq!(top.category.as_deref(), Some("kick"));
+    assert_eq!(top.bpm, Some(88.0));
+    assert_eq!(top.key.as_deref(), Some("F"));
+    assert_eq!(top.root_midi_note, Some(41));
+    assert_eq!(top.sample_rate, Some(48_000));
+    assert!(top.duration_ms.is_some_and(|ms| ms >= 200));
+    assert!(
+        top.sha256.as_ref().is_some_and(|h| h.len() == 64),
+        "expected 64-char sha256, got {:?}",
+        top.sha256
+    );
+    assert!(
+        top.integrated_lufs.is_some_and(f32::is_finite),
+        "expected finite integrated_lufs, got {:?}",
+        top.integrated_lufs
+    );
+    assert!(
+        top.spectral_centroid_hz
+            .is_some_and(|hz| hz.is_finite() && hz > 0.0),
+        "expected positive finite spectral_centroid_hz, got {:?}",
+        top.spectral_centroid_hz
+    );
+    assert!(
+        top.crest_factor_db
+            .is_some_and(|db| db.is_finite() && db >= 0.0),
+        "expected non-negative finite crest_factor_db, got {:?}",
+        top.crest_factor_db
+    );
+    assert!(
+        !top.tags.is_empty(),
+        "expected semantic/acoustic tags populated on FTS5 match"
+    );
+
+    // 4. Verify strict `@sound`-exclusive role isolation across the other 3 Unix sockets.
+    let sound_tools = sound
+        .peer()
+        .list_all_tools()
+        .await
+        .expect("@sound list_tools");
+    assert!(
+        sound_tools
+            .iter()
+            .any(|t| t.name.as_ref() == McpToolId::CatalogSearchSamples.as_str()),
+        "@sound must advertise catalog.search_samples"
+    );
+
+    for (role, client) in [
+        (CrewRole::Producer, &producer),
+        (CrewRole::Composer, &composer),
+        (CrewRole::Mixer, &mixer),
+    ] {
+        let tools = client
+            .peer()
+            .list_all_tools()
+            .await
+            .expect("list_all_tools on non-sound role");
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t.name.as_ref() == McpToolId::CatalogSearchSamples.as_str()),
+            "{role} must NOT advertise catalog.search_samples"
+        );
+        let denied = call_tool_raw(client, McpToolId::CatalogSearchSamples, &fts_args).await;
+        match denied {
+            Err(ServiceError::McpError(err)) => {
+                assert_eq!(
+                    err.code,
+                    ErrorCode::INVALID_REQUEST,
+                    "{role} denial must use INVALID_REQUEST"
+                );
+                assert!(
+                    err.message.contains("permission denied"),
+                    "{role} denial message should mention permission denied: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected McpError permission denial for {role}, got {other:?}"),
+        }
+    }
+
+    let _ = producer.cancel().await;
+    let _ = composer.cancel().await;
+    let _ = sound.cancel().await;
+    let _ = mixer.cancel().await;
+    cluster.shutdown().await.expect("clean shutdown");
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

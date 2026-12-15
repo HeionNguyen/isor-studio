@@ -14,6 +14,11 @@ use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::catalog::{
+    MAX_CREST_FACTOR_DB, MAX_SAMPLE_LUFS, MAX_SPECTRAL_CENTROID_HZ, MIN_CREST_FACTOR_DB,
+    MIN_SAMPLE_LUFS, MIN_SPECTRAL_CENTROID_HZ, SampleCategory, SpectralBrightness,
+    validate_sha256_hex,
+};
 use crate::commands::{CrewRole, TurnId};
 use crate::format::{
     FormatError, LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, MAX_GAIN_DB, MAX_HPF_HZ,
@@ -21,6 +26,7 @@ use crate::format::{
     MIN_SIDECHAIN_DB, TRUE_PEAK_WARNING_THRESHOLD_DBTP, round_bpm, round_db_f32, round_norm_f32,
     round_norm_f64, validate_f32_range, validate_f64_range, validate_relative_isor_path,
 };
+use crate::media::validate_sample_rate;
 use crate::rack::{
     MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, RackFxSpec,
     RackInstrumentSpec,
@@ -3163,9 +3169,26 @@ struct RawSampleSearchMatch {
     #[serde(default)]
     key: Option<String>,
     score: f32,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u32>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    integrated_lufs: Option<f32>,
+    #[serde(default)]
+    spectral_centroid_hz: Option<f32>,
+    #[serde(default)]
+    crest_factor_db: Option<f32>,
+    #[serde(default)]
+    root_midi_note: Option<u8>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
-/// Ranked local audio sample match returned inside [`CatalogSearchSamplesResult`].
+/// Ranked local audio sample match returned inside [`CatalogSearchSamplesResult`] and
+/// [`crate::SampleSearchResponse`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawSampleSearchMatch")]
 pub struct SampleSearchMatch {
@@ -3179,6 +3202,110 @@ pub struct SampleSearchMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated_lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectral_centroid_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crest_factor_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_midi_note: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Canonical Slice 09 alias for [`SampleSearchMatch`].
+pub type SampleMatch = SampleSearchMatch;
+
+impl SampleSearchMatch {
+    /// Constructs a validated [`SampleSearchMatch`] without optional acoustic metadata.
+    pub fn new(
+        sample_id: impl Into<String>,
+        name: impl Into<String>,
+        path: impl Into<String>,
+        category: Option<String>,
+        bpm: Option<f64>,
+        key: Option<String>,
+        score: f32,
+    ) -> Result<Self, FormatError> {
+        Self::try_from(RawSampleSearchMatch {
+            sample_id: sample_id.into(),
+            name: name.into(),
+            path: path.into(),
+            category,
+            bpm,
+            key,
+            score,
+            sha256: None,
+            duration_ms: None,
+            sample_rate: None,
+            integrated_lufs: None,
+            spectral_centroid_hz: None,
+            crest_factor_db: None,
+            root_midi_note: None,
+            tags: Vec::new(),
+        })
+    }
+
+    /// Constructs a validated [`SampleSearchMatch`] populated with full acoustic metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_acoustics(
+        sample_id: impl Into<String>,
+        name: impl Into<String>,
+        path: impl Into<String>,
+        category: Option<String>,
+        bpm: Option<f64>,
+        key: Option<String>,
+        score: f32,
+        sha256: Option<String>,
+        duration_ms: Option<u32>,
+        sample_rate: Option<u32>,
+        integrated_lufs: Option<f32>,
+        spectral_centroid_hz: Option<f32>,
+        crest_factor_db: Option<f32>,
+        root_midi_note: Option<u8>,
+        tags: Vec<String>,
+    ) -> Result<Self, FormatError> {
+        Self::try_from(RawSampleSearchMatch {
+            sample_id: sample_id.into(),
+            name: name.into(),
+            path: path.into(),
+            category,
+            bpm,
+            key,
+            score,
+            sha256,
+            duration_ms,
+            sample_rate,
+            integrated_lufs,
+            spectral_centroid_hz,
+            crest_factor_db,
+            root_midi_note,
+            tags,
+        })
+    }
+
+    /// Parses the category tag into a strongly typed [`SampleCategory`], defaulting to [`SampleCategory::Other`].
+    #[must_use]
+    pub fn parsed_category(&self) -> SampleCategory {
+        self.category
+            .as_deref()
+            .and_then(SampleCategory::parse)
+            .unwrap_or(SampleCategory::Other)
+    }
+
+    /// Classifies timbral brightness (`Dark`, `Warm`, `Bright`) when `spectral_centroid_hz` is available.
+    #[must_use]
+    pub fn spectral_brightness(&self) -> Option<SpectralBrightness> {
+        self.spectral_centroid_hz
+            .map(SpectralBrightness::from_centroid_hz)
+    }
 }
 
 impl TryFrom<RawSampleSearchMatch> for SampleSearchMatch {
@@ -3193,6 +3320,76 @@ impl TryFrom<RawSampleSearchMatch> for SampleSearchMatch {
             }
             None => None,
         };
+        let sha256 = match raw.sha256 {
+            Some(ref h) => Some(validate_sha256_hex(h, "sample_match.sha256")?),
+            None => None,
+        };
+        let sample_rate = match raw.sample_rate {
+            Some(sr) => {
+                validate_sample_rate("sample_match.sample_rate", sr)?;
+                Some(sr)
+            }
+            None => None,
+        };
+        let integrated_lufs = match raw.integrated_lufs {
+            Some(lufs) => {
+                validate_f32_range(
+                    "sample_match.integrated_lufs",
+                    lufs,
+                    MIN_SAMPLE_LUFS,
+                    MAX_SAMPLE_LUFS,
+                )?;
+                Some(round_db_f32(lufs))
+            }
+            None => None,
+        };
+        let spectral_centroid_hz = match raw.spectral_centroid_hz {
+            Some(hz) => {
+                validate_f32_range(
+                    "sample_match.spectral_centroid_hz",
+                    hz,
+                    MIN_SPECTRAL_CENTROID_HZ,
+                    MAX_SPECTRAL_CENTROID_HZ,
+                )?;
+                Some(round_db_f32(hz))
+            }
+            None => None,
+        };
+        let crest_factor_db = match raw.crest_factor_db {
+            Some(crest) => {
+                validate_f32_range(
+                    "sample_match.crest_factor_db",
+                    crest,
+                    MIN_CREST_FACTOR_DB,
+                    MAX_CREST_FACTOR_DB,
+                )?;
+                Some(round_db_f32(crest))
+            }
+            None => None,
+        };
+        let root_midi_note = match raw.root_midi_note {
+            Some(note) if note > 127 => {
+                return Err(FormatError::OutOfRange {
+                    field: "sample_match.root_midi_note",
+                    value: f64::from(note),
+                    min: 0.0,
+                    max: 127.0,
+                });
+            }
+            other => other,
+        };
+        let mut seen_tags = BTreeSet::new();
+        let mut tags = Vec::with_capacity(raw.tags.len());
+        for raw_tag in raw.tags {
+            let trimmed = raw_tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen_tags.insert(lower.clone()) {
+                tags.push(lower);
+            }
+        }
         Ok(Self {
             sample_id: normalize_non_empty_string(raw.sample_id, "sample_match.sample_id")?,
             name: normalize_non_empty_string(raw.name, "sample_match.name")?,
@@ -3201,6 +3398,14 @@ impl TryFrom<RawSampleSearchMatch> for SampleSearchMatch {
             bpm,
             key: normalize_optional_string(raw.key, "sample_match.key")?,
             score: round_norm_f32(raw.score),
+            sha256,
+            duration_ms: raw.duration_ms,
+            sample_rate,
+            integrated_lufs,
+            spectral_centroid_hz,
+            crest_factor_db,
+            root_midi_note,
+            tags,
         })
     }
 }

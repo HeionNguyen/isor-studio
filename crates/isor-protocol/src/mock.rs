@@ -9,6 +9,10 @@ use isor_core::{
 };
 
 use crate::StudioBackendHandle;
+use crate::catalog::{
+    CatalogIndexStatus, DRUM_PAD_COUNT, DrumPadBinding, SampleAuditionState, SampleCatalogQuery,
+    SampleCatalogState, SampleCategory, SampleFolderSpec, SampleSearchResponse,
+};
 use crate::commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId,
@@ -19,15 +23,16 @@ use crate::format::{
     MIN_GAIN_DB, MIN_HPF_HZ, RACKS_DIR, round_bpm, round_db_f32, round_norm_f64,
     validate_f32_range, validate_f64_range,
 };
-use crate::mcp::{AcousticMetricsReport, ActionPill, QuickChoicePrompt};
+use crate::mcp::{AcousticMetricsReport, ActionPill, QuickChoicePrompt, SampleMatch};
 use crate::media::{
     AudioClipSnapshot, DecodedAudioBuffer, ExportFormat, ExportJob, ImportJob, ImportMediaKind,
     JobId, JobKind, JobProgress, JobStage, JobStatus, WaveformMipmap, format_stem_filename,
 };
 use crate::midi::{LiveMidiMessage, LiveMidiRecord};
 use crate::rack::{
-    CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, MAX_RACK_PARAM_VALUE, MIN_RACK_PARAM_VALUE,
-    MacroBinding, MacroTargetDevice, MacroTargetRef, RackFxSpec, RackInstrumentKind,
+    CoreInstrumentKind, CoreRackSpec, DEFAULT_CORE_MACRO_LABELS, MAX_RACK_PARAM_VALUE,
+    MIN_RACK_PARAM_VALUE, MacroBinding, MacroTargetDevice, MacroTargetRef, RackFxSpec,
+    RackInstrumentKind,
 };
 use crate::score::{
     CompiledMidiClip, CompiledMidiNote, GridResolution, HumanizeSpec, ISOR_SCORE_V1_HEADER,
@@ -231,6 +236,11 @@ struct MockInner {
     export_jobs: Vec<ExportJob>,
     cancelled_jobs: Vec<JobId>,
     pending_jobs: BTreeMap<JobId, PendingMockJob>,
+    sample_folders: Vec<SampleFolderSpec>,
+    catalog_status: CatalogIndexStatus,
+    mock_samples: Vec<SampleMatch>,
+    audition_state: SampleAuditionState,
+    next_folder_seq: u64,
     subscribers: Vec<async_channel::Sender<BackendEvent>>,
     event_capacity: usize,
 }
@@ -872,6 +882,11 @@ impl MockStudioBackend {
                 export_jobs: Vec::new(),
                 cancelled_jobs: Vec::new(),
                 pending_jobs: BTreeMap::new(),
+                sample_folders: Vec::new(),
+                catalog_status: CatalogIndexStatus::default(),
+                mock_samples: default_mock_catalog_samples(),
+                audition_state: SampleAuditionState::stopped(),
+                next_folder_seq: 1,
                 subscribers: Vec::new(),
                 event_capacity: cap,
             })),
@@ -1082,6 +1097,55 @@ impl MockStudioBackend {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.selected_harness = harness;
         Self::broadcast(&mut guard, BackendEvent::HarnessSelected(harness));
+    }
+
+    /// Replaces the deterministic sample fixture list queried by `ProjectCommand::QuerySampleCatalog`.
+    pub fn set_mock_catalog_samples(&self, samples: Vec<SampleMatch>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.catalog_status.indexed_samples = samples.len() as u64;
+        guard.mock_samples = samples;
+    }
+
+    /// Installs a [`SampleCatalogState`] snapshot and broadcasts [`BackendEvent::SampleCatalogUpdated`].
+    pub fn set_mock_catalog_state(&self, state: SampleCatalogState) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.sample_folders = state.folders.clone();
+        guard.catalog_status = state.status.clone();
+        Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
+    }
+
+    /// Returns the current mock [`SampleCatalogState`].
+    #[must_use]
+    pub fn sample_catalog_state(&self) -> SampleCatalogState {
+        let guard = lock_unpoisoned(&self.inner);
+        SampleCatalogState {
+            folders: guard.sample_folders.clone(),
+            status: guard.catalog_status.clone(),
+        }
+    }
+
+    /// Returns the current mock [`SampleAuditionState`].
+    #[must_use]
+    pub fn sample_audition_state(&self) -> SampleAuditionState {
+        lock_unpoisoned(&self.inner).audition_state.clone()
+    }
+
+    /// Directly broadcasts [`BackendEvent::SampleCatalogUpdated`] to subscribers.
+    pub fn emit_sample_catalog_updated(&self, state: SampleCatalogState) {
+        self.set_mock_catalog_state(state);
+    }
+
+    /// Directly broadcasts [`BackendEvent::SampleSearchResults`] to subscribers.
+    pub fn emit_sample_search_results(&self, response: SampleSearchResponse) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        Self::broadcast(&mut guard, BackendEvent::SampleSearchResults(response));
+    }
+
+    /// Directly broadcasts [`BackendEvent::SampleAuditionStateChanged`] to subscribers.
+    pub fn emit_sample_audition_state(&self, state: SampleAuditionState) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.audition_state = state.clone();
+        Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
     }
 
     pub fn push_snapshot(&self, next: SessionViewSnapshot) {
@@ -2641,6 +2705,188 @@ impl StudioBackendHandle for MockStudioBackend {
                 guard.commands.push(cmd);
                 return Ok(());
             }
+            ProjectCommand::AddSampleFolder { path } => {
+                if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "sample_folder.path",
+                    }));
+                }
+                let mut next_folders = guard.sample_folders.clone();
+                let mut next_seq = guard.next_folder_seq;
+                if !next_folders.iter().any(|f| f.path == *path) {
+                    let (seq, folder_id) = loop {
+                        let seq = next_seq;
+                        next_seq = next_seq.saturating_add(1);
+                        let candidate = format!("folder-{seq:03}");
+                        if !next_folders.iter().any(|f| f.folder_id == candidate) {
+                            break (seq, candidate);
+                        }
+                    };
+                    let folder = SampleFolderSpec::new(
+                        folder_id,
+                        path.clone(),
+                        true,
+                        guard.mock_samples.len() as u64,
+                        Some(1_700_000_000_000 + seq),
+                    )?;
+                    next_folders.push(folder);
+                }
+                let total = guard.mock_samples.len() as u64;
+                let mut next_status = guard.catalog_status.clone();
+                next_status.is_scanning = false;
+                next_status.active_job_id = None;
+                next_status.scanned_files = total;
+                next_status.total_files = total;
+                next_status.indexed_samples = total;
+                let state = SampleCatalogState::new(next_folders, next_status)?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
+                guard.next_folder_seq = next_seq;
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
+                return Ok(());
+            }
+            ProjectCommand::RemoveSampleFolder { folder_id } => {
+                if folder_id.trim().is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "sample_folder.folder_id",
+                    }));
+                }
+                let target = folder_id.trim();
+                let mut next_folders = guard.sample_folders.clone();
+                next_folders.retain(|f| f.folder_id != target);
+                let state = SampleCatalogState::new(next_folders, guard.catalog_status.clone())?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
+                return Ok(());
+            }
+            ProjectCommand::RescanSampleCatalog { job_id } => {
+                if job_id.is_some_and(|id| id.as_u64() == 0) {
+                    return Err(ProtocolError::Format(FormatError::InvalidJobSpec(
+                        "rescan job_id must be >= 1",
+                    )));
+                }
+                let total = guard.mock_samples.len() as u64;
+                let mut next_folders = guard.sample_folders.clone();
+                for folder in &mut next_folders {
+                    if folder.enabled {
+                        folder.indexed_count = total;
+                        folder.last_scanned_epoch_ms = Some(1_700_000_100_000);
+                    }
+                }
+                let mut next_status = guard.catalog_status.clone();
+                next_status.is_scanning = false;
+                next_status.active_job_id = None;
+                next_status.scanned_files = total;
+                next_status.total_files = total;
+                next_status.indexed_samples = total;
+                let state = SampleCatalogState::new(next_folders, next_status)?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
+                return Ok(());
+            }
+            ProjectCommand::QuerySampleCatalog(query) => {
+                query.validate()?;
+                let matches = run_mock_sample_query(&guard.mock_samples, query);
+                let response = SampleSearchResponse::new(query.clone(), matches, 250)?;
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleSearchResults(response));
+                return Ok(());
+            }
+            ProjectCommand::AuditionSample {
+                sample_id,
+                path,
+                gain_db,
+            } => {
+                let state =
+                    SampleAuditionState::playing(sample_id.clone(), path.clone(), None, *gain_db)?;
+                guard.audition_state = state.clone();
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
+                return Ok(());
+            }
+            ProjectCommand::StopSampleAudition => {
+                let state = SampleAuditionState::stopped();
+                guard.audition_state = state.clone();
+                guard.commands.push(cmd);
+                Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
+                return Ok(());
+            }
+            ProjectCommand::SetDrumPadSample {
+                track_id,
+                pad_index,
+                sample_path,
+                sample_name,
+                sample_sha256,
+            } => {
+                if usize::from(*pad_index) >= DRUM_PAD_COUNT {
+                    return Err(ProtocolError::Format(FormatError::OutOfRange {
+                        field: "drum_pad.pad_index",
+                        value: f64::from(*pad_index),
+                        min: 0.0,
+                        max: (DRUM_PAD_COUNT - 1) as f64,
+                    }));
+                }
+                let path_str = sample_path.to_str().unwrap_or_default().trim();
+                if path_str.is_empty() {
+                    return Err(ProtocolError::Format(FormatError::EmptyField {
+                        field: "drum_pad.sample_path",
+                    }));
+                }
+                let binding = DrumPadBinding::new(
+                    *pad_index,
+                    Arc::<str>::from(path_str),
+                    sample_name.as_deref().map(Arc::from),
+                    sample_sha256.as_deref().map(Arc::from),
+                )?;
+                let track_id = track_id.clone();
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, &track_id, |rack| {
+                        if rack.instrument.kind
+                            != RackInstrumentKind::Core(CoreInstrumentKind::Drum)
+                        {
+                            return Err(ProtocolError::InvalidCommand(format!(
+                                "track '{track_id}' instrument is not IsorDrum"
+                            )));
+                        }
+                        rack.instrument.set_drum_pad_sample(binding)?;
+                        Ok(())
+                    })
+                })?;
+            }
+            ProjectCommand::ClearDrumPadSample {
+                track_id,
+                pad_index,
+            } => {
+                if usize::from(*pad_index) >= DRUM_PAD_COUNT {
+                    return Err(ProtocolError::Format(FormatError::OutOfRange {
+                        field: "drum_pad.pad_index",
+                        value: f64::from(*pad_index),
+                        min: 0.0,
+                        max: (DRUM_PAD_COUNT - 1) as f64,
+                    }));
+                }
+                let pad_index = *pad_index;
+                let track_id = track_id.clone();
+                guard.mutate_target_doc(|doc| {
+                    mutate_mock_track_rack(doc, &track_id, |rack| {
+                        if rack.instrument.kind
+                            != RackInstrumentKind::Core(CoreInstrumentKind::Drum)
+                        {
+                            return Err(ProtocolError::InvalidCommand(format!(
+                                "track '{track_id}' instrument is not IsorDrum"
+                            )));
+                        }
+                        let _ = rack.instrument.clear_drum_pad_sample(pad_index)?;
+                        Ok(())
+                    })
+                })?;
+            }
         }
 
         guard.revision_id = guard.revision_id.next();
@@ -2667,4 +2913,181 @@ impl StudioBackendHandle for MockStudioBackend {
         guard.subscribers.push(tx);
         rx
     }
+}
+
+fn default_mock_catalog_samples() -> Vec<SampleMatch> {
+    let entries = [
+        SampleMatch::with_acoustics(
+            "mock-kick-808",
+            "808 Deep Sub Kick",
+            "/samples/drums/808_deep_sub_kick.wav",
+            Some(SampleCategory::Kick.as_str().to_owned()),
+            Some(120.0),
+            Some("C".to_owned()),
+            1.0,
+            Some("a".repeat(64)),
+            Some(420),
+            Some(48_000),
+            Some(-8.4),
+            Some(420.0),
+            Some(11.8),
+            Some(36),
+            vec![
+                "kick".to_owned(),
+                "808".to_owned(),
+                "sub".to_owned(),
+                "dark".to_owned(),
+            ],
+        ),
+        SampleMatch::with_acoustics(
+            "mock-snare-crisp",
+            "Crisp Studio Snare",
+            "/samples/drums/crisp_studio_snare.wav",
+            Some(SampleCategory::Snare.as_str().to_owned()),
+            Some(124.0),
+            Some("D".to_owned()),
+            1.0,
+            Some("b".repeat(64)),
+            Some(310),
+            Some(48_000),
+            Some(-10.2),
+            Some(2_150.0),
+            Some(14.5),
+            Some(38),
+            vec!["snare".to_owned(), "crisp".to_owned(), "warm".to_owned()],
+        ),
+        SampleMatch::with_acoustics(
+            "mock-hihat-bright",
+            "Bright Closed Hat",
+            "/samples/drums/bright_closed_hat.wav",
+            Some(SampleCategory::HiHat.as_str().to_owned()),
+            None,
+            None,
+            1.0,
+            Some("c".repeat(64)),
+            Some(95),
+            Some(48_000),
+            Some(-14.0),
+            Some(6_400.0),
+            Some(15.2),
+            None,
+            vec!["hihat".to_owned(), "bright".to_owned(), "tight".to_owned()],
+        ),
+        SampleMatch::with_acoustics(
+            "mock-clap-tight",
+            "Tight Analog Clap",
+            "/samples/drums/tight_analog_clap.wav",
+            Some(SampleCategory::Clap.as_str().to_owned()),
+            None,
+            None,
+            1.0,
+            Some("d".repeat(64)),
+            Some(260),
+            Some(48_000),
+            Some(-11.5),
+            Some(2_680.0),
+            Some(13.1),
+            None,
+            vec!["clap".to_owned(), "analog".to_owned(), "warm".to_owned()],
+        ),
+        SampleMatch::with_acoustics(
+            "mock-loop-120",
+            "Dusty Break Loop 120",
+            "/samples/loops/dusty_break_120.wav",
+            Some(SampleCategory::Loop.as_str().to_owned()),
+            Some(120.0),
+            Some("Am".to_owned()),
+            1.0,
+            Some("e".repeat(64)),
+            Some(4_000),
+            Some(48_000),
+            Some(-12.6),
+            Some(1_850.0),
+            Some(8.4),
+            Some(57),
+            vec![
+                "loop".to_owned(),
+                "break".to_owned(),
+                "120bpm".to_owned(),
+                "warm".to_owned(),
+            ],
+        ),
+    ];
+    entries.into_iter().flatten().collect()
+}
+
+fn run_mock_sample_query(samples: &[SampleMatch], query: &SampleCatalogQuery) -> Vec<SampleMatch> {
+    let q_trimmed = query.query.trim().to_ascii_lowercase();
+    let match_all = q_trimmed.is_empty() || q_trimmed == "*";
+    let terms: Vec<&str> = q_trimmed.split_whitespace().collect();
+    let key_filter = query
+        .target_key
+        .as_deref()
+        .map(|k| k.trim().to_ascii_lowercase());
+
+    let mut scored: Vec<(f32, &SampleMatch)> = Vec::new();
+    for sample in samples {
+        if let Some(cat) = query.category
+            && sample.parsed_category() != cat
+        {
+            continue;
+        }
+        let hay_name = sample.name.to_ascii_lowercase();
+        let hay_path = sample.path.to_ascii_lowercase();
+        let hay_cat = sample
+            .category
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let hay_tags = sample.tags.join(" ").to_ascii_lowercase();
+
+        let mut score = if match_all { 1.0_f32 } else { 0.0_f32 };
+        if !match_all {
+            for term in &terms {
+                if hay_name.contains(term) {
+                    score += 3.0;
+                }
+                if hay_tags.contains(term) {
+                    score += 2.0;
+                }
+                if hay_cat.contains(term) {
+                    score += 1.5;
+                }
+                if hay_path.contains(term) {
+                    score += 1.0;
+                }
+            }
+        }
+        if score <= 0.0 {
+            continue;
+        }
+        if let (Some(target_bpm), Some(rec_bpm)) = (query.target_bpm, sample.bpm) {
+            let best_diff = (target_bpm - rec_bpm)
+                .abs()
+                .min((target_bpm - rec_bpm * 2.0).abs())
+                .min((target_bpm - rec_bpm * 0.5).abs()) as f32;
+            score += (2.0 - (best_diff / 10.0)).max(0.0);
+        }
+        if let (Some(target_k), Some(rec_k)) = (key_filter.as_deref(), sample.key.as_deref())
+            && rec_k.to_ascii_lowercase().starts_with(target_k)
+        {
+            score += 1.5;
+        }
+        scored.push((score, sample));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.sample_id.cmp(&b.1.sample_id))
+    });
+
+    scored
+        .into_iter()
+        .take(query.limit)
+        .map(|(score, sample)| {
+            let mut m = sample.clone();
+            m.score = (score * 1000.0).round() / 1000.0;
+            m
+        })
+        .collect()
 }

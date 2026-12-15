@@ -2,22 +2,28 @@
 //! hi-hat choke groups, 2x oversampled `TapeSaturator`, extreme parameter `NaN`/`Inf` immunity,
 //! and topological sidechain execution order.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use isor_core::{ClipId, DEFAULT_PPQ, DeviceId, NoteId, Pitch, Tick, TrackId};
 use isor_engine::{
     EngineError, GraphCompiler, IsorLoop, IsorLoopParams, LoopAudioBuffer, OfflineBounce,
-    TapeSaturator, TapeSaturatorParams, parse_sfz_regions,
+    TapeSaturator, TapeSaturatorParams, decode_audio_file_to_mono_pcm, parse_sfz_regions,
+    resample_decoded_audio_buffer, resample_planar_f32,
 };
 use isor_protocol::{
     AbSlot, CompiledMidiClip, CompiledMidiNote, CoreFxKind, CoreInstrumentKind, CoreRackSpec,
-    DelaySyncDivision, FormatError, GridResolution, HumanizeSpec, LiveMidiMessage, LiveMidiSource,
-    MacroBinding, MacroTargetDevice, MacroTargetRef, MidiChannel, RackFxKind, RackFxSpec,
-    RackInstrumentKind, RackInstrumentSpec, RealtimeTelemetryReader, RtMidiEvent, ScoreClipMode,
-    SessionViewSnapshot, SidechainRoute, StereoPeakRms, TrackKind, TrackSnapshot,
+    DecodedAudioBuffer, DelaySyncDivision, FormatError, GridResolution, HumanizeSpec,
+    LiveMidiMessage, LiveMidiSource, MacroBinding, MacroTargetDevice, MacroTargetRef, MidiChannel,
+    RackFxKind, RackFxSpec, RackInstrumentKind, RackInstrumentSpec, RealtimeTelemetryReader,
+    RtMidiEvent, ScoreClipMode, SessionViewSnapshot, SidechainRoute, StereoPeakRms, TrackKind,
+    TrackSnapshot,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-fn build_note_clip(id: &str, events: &[(u8, u64, u64, u8)], length_bars: u32) -> Arc<CompiledMidiClip> {
+fn build_note_clip(
+    id: &str,
+    events: &[(u8, u64, u64, u8)],
+    length_bars: u32,
+) -> Arc<CompiledMidiClip> {
     let notes: Vec<CompiledMidiNote> = events
         .iter()
         .enumerate()
@@ -59,9 +65,12 @@ fn all_4_instruments_and_5_fx_extreme_min_max_sweeps_produce_zero_nan_or_inf() {
     for inst_kind in CoreInstrumentKind::ALL {
         let rack = CoreRackSpec::new(RackInstrumentSpec::core(inst_kind), Vec::new(), Vec::new())
             .expect("default inst rack");
-        let mut track =
-            TrackSnapshot::new(TrackId::new("trk_test").expect("id"), "Test", TrackKind::Midi)
-                .expect("track");
+        let mut track = TrackSnapshot::new(
+            TrackId::new("trk_test").expect("id"),
+            "Test",
+            TrackKind::Midi,
+        )
+        .expect("track");
         track.rack = Some(Arc::new(rack));
         track.clips = Arc::from([build_note_clip(
             "clip_inst",
@@ -212,7 +221,8 @@ fn all_4_instruments_and_5_fx_extreme_min_max_sweeps_produce_zero_nan_or_inf() {
         tracks: Arc::from([Arc::new(ext_track)]),
         ..SessionViewSnapshot::default()
     };
-    let ext_out = OfflineBounce::render_snapshot_stereo(&ext_snap, 48_000, 512).expect("ext bounce");
+    let ext_out =
+        OfflineBounce::render_snapshot_stereo(&ext_snap, 48_000, 512).expect("ext bounce");
     assert!(ext_out.iter().all(|&s| s == 0.0));
 }
 
@@ -239,7 +249,10 @@ fn isor_drum_16_pads_and_hihat_choke_group_eliminates_open_hat_tail_without_clic
         };
         let out = OfflineBounce::render_snapshot_stereo(&snap, sr, 2_048).expect("render pad");
         let peak = out.iter().fold(0.0_f32, |a, s| a.max(s.abs()));
-        assert!(peak > 0.02, "drum note {note} must trigger audible pad, got peak={peak}");
+        assert!(
+            peak > 0.02,
+            "drum note {note} must trigger audible pad, got peak={peak}"
+        );
     }
 
     // 2. Open Hi-Hat (`MIDI 46`) solo vs choked by Closed Hi-Hat (`MIDI 42`) at tick 192 (`100 ms` @ 120 BPM = frame `4,800`).
@@ -344,10 +357,14 @@ fn isor_keys_sfz_subset_parser_and_builtin_presets_render_distinct_timbres() {
             tracks: Arc::from([Arc::new(trk)]),
             ..SessionViewSnapshot::default()
         };
-        let out = OfflineBounce::render_snapshot_stereo(&snap, 48_000, 4_096).expect("render preset");
+        let out =
+            OfflineBounce::render_snapshot_stereo(&snap, 48_000, 4_096).expect("render preset");
         assert!(out.iter().all(|s| s.is_finite()));
         let rms = (out.iter().map(|s| s * s).sum::<f32>() / (out.len() as f32)).sqrt();
-        assert!(rms > 0.005, "preset {preset:?} must render audible keys output (rms={rms})");
+        assert!(
+            rms > 0.005,
+            "preset {preset:?} must render audible keys output (rms={rms})"
+        );
     }
 
     // Verify inline `.sfz` pan split (`C3 = 48` panned left `-25%`, `C5 = 72` panned right `+30%`).
@@ -378,8 +395,14 @@ fn isor_keys_sfz_subset_parser_and_builtin_presets_render_distinct_timbres() {
     };
     let (low_l, low_r) = render_pitch(48);
     let (high_l, high_r) = render_pitch(72);
-    assert!(low_l > low_r, "low zone (pan=-25) must favor left channel: L={low_l}, R={low_r}");
-    assert!(high_r > high_l, "high zone (pan=+30) must favor right channel: L={high_l}, R={high_r}");
+    assert!(
+        low_l > low_r,
+        "low zone (pan=-25) must favor left channel: L={low_l}, R={low_r}"
+    );
+    assert!(
+        high_r > high_l,
+        "high zone (pan=+30) must favor right channel: L={high_l}, R={high_r}"
+    );
 }
 
 #[test]
@@ -484,7 +507,8 @@ fn isor_loop_custom_buffer_boundary_crossfade_is_click_free_and_tempo_locked() {
 }
 
 #[test]
-fn topological_sidechain_renders_higher_index_source_before_lower_index_destination_and_preserves_meter_indices() {
+fn topological_sidechain_renders_higher_index_source_before_lower_index_destination_and_preserves_meter_indices()
+ {
     let sr = 48_000;
 
     // Track 0 (`trk_bass`, index 0!) taps sidechain from Track 2 (`trk_kick`, index 2!).
@@ -512,9 +536,12 @@ fn topological_sidechain_renders_higher_index_source_before_lower_index_destinat
         poly_inst.params.insert("amp_sustain".to_owned(), 1.0);
         let bass_rack = CoreRackSpec::new(poly_inst, bass_fx, Vec::new()).expect("bass rack");
 
-        let mut trk_bass =
-            TrackSnapshot::new(TrackId::new("trk_bass").expect("id"), "Bass", TrackKind::Midi)
-                .expect("track");
+        let mut trk_bass = TrackSnapshot::new(
+            TrackId::new("trk_bass").expect("id"),
+            "Bass",
+            TrackKind::Midi,
+        )
+        .expect("track");
         trk_bass.sidechain = Some(
             SidechainRoute::new(TrackId::new("trk_kick").expect("id"), -18.0, 120.0)
                 .expect("route"),
@@ -526,9 +553,12 @@ fn topological_sidechain_renders_higher_index_source_before_lower_index_destinat
             TrackSnapshot::new(TrackId::new("trk_mid").expect("id"), "Mid", TrackKind::Midi)
                 .expect("track");
 
-        let mut trk_kick =
-            TrackSnapshot::new(TrackId::new("trk_kick").expect("id"), "Kick", TrackKind::Midi)
-                .expect("track");
+        let mut trk_kick = TrackSnapshot::new(
+            TrackId::new("trk_kick").expect("id"),
+            "Kick",
+            TrackKind::Midi,
+        )
+        .expect("track");
         trk_kick.mute = kick_muted;
         trk_kick.gain_db = 6.0;
         trk_kick.rack = Some(Arc::new(
@@ -584,14 +614,20 @@ fn topological_sidechain_renders_higher_index_source_before_lower_index_destinat
 
         let mut meters_dry = [StereoPeakRms::SILENCE; 3];
         let mut meters_ducked = [StereoPeakRms::SILENCE; 3];
-        bounce_dry.telemetry_reader().read_track_meters(&mut meters_dry);
+        bounce_dry
+            .telemetry_reader()
+            .read_track_meters(&mut meters_dry);
         bounce_ducked
             .telemetry_reader()
             .read_track_meters(&mut meters_ducked);
 
         // Original session index invariants:
         // [0] = trk_bass (audible, ducked on block 0!), [1] = trk_mid (silent), [2] = trk_kick (audible when unmuted).
-        assert_eq!(meters_ducked[1], StereoPeakRms::SILENCE, "track[1] is silent");
+        assert_eq!(
+            meters_ducked[1],
+            StereoPeakRms::SILENCE,
+            "track[1] is silent"
+        );
         assert!(
             meters_ducked[2].peak_l > 0.1,
             "track[2] meter must reflect trk_kick at original index 2"
@@ -609,19 +645,20 @@ fn topological_sidechain_renders_higher_index_source_before_lower_index_destinat
         TrackSnapshot::new(TrackId::new("trk_a").expect("id"), "A", TrackKind::Midi).expect("a");
     let mut trk_b =
         TrackSnapshot::new(TrackId::new("trk_b").expect("id"), "B", TrackKind::Midi).expect("b");
-    trk_a.sidechain = Some(
-        SidechainRoute::new(TrackId::new("trk_b").expect("id"), -6.0, 100.0).expect("a<-b"),
-    );
-    trk_b.sidechain = Some(
-        SidechainRoute::new(TrackId::new("trk_a").expect("id"), -6.0, 100.0).expect("b<-a"),
-    );
+    trk_a.sidechain =
+        Some(SidechainRoute::new(TrackId::new("trk_b").expect("id"), -6.0, 100.0).expect("a<-b"));
+    trk_b.sidechain =
+        Some(SidechainRoute::new(TrackId::new("trk_a").expect("id"), -6.0, 100.0).expect("b<-a"));
     let cyclic_snap = SessionViewSnapshot {
         tracks: Arc::from([Arc::new(trk_a), Arc::new(trk_b)]),
         ..SessionViewSnapshot::default()
     };
     let err = GraphCompiler::compile(&cyclic_snap, sr).expect_err("cycle must fail");
     assert!(
-        matches!(err, EngineError::Format(FormatError::CyclicSidechain { .. })),
+        matches!(
+            err,
+            EngineError::Format(FormatError::CyclicSidechain { .. })
+        ),
         "expected CyclicSidechain error, got {err:?}"
     );
 }
@@ -670,14 +707,20 @@ fn delay_sync_divisions_and_live_midi_hot_swap_preserve_held_voices_across_reord
         )
         .expect("poly rack"),
     );
-    let mut trk_lead =
-        TrackSnapshot::new(TrackId::new("trk_lead").expect("id"), "Lead", TrackKind::Midi)
-            .expect("lead");
+    let mut trk_lead = TrackSnapshot::new(
+        TrackId::new("trk_lead").expect("id"),
+        "Lead",
+        TrackKind::Midi,
+    )
+    .expect("lead");
     trk_lead.rack = Some(Arc::clone(&poly_rack));
 
-    let trk_extra =
-        TrackSnapshot::new(TrackId::new("trk_extra").expect("id"), "Extra", TrackKind::Midi)
-            .expect("extra");
+    let trk_extra = TrackSnapshot::new(
+        TrackId::new("trk_extra").expect("id"),
+        "Extra",
+        TrackKind::Midi,
+    )
+    .expect("extra");
 
     let snap1 = SessionViewSnapshot {
         tracks: Arc::from([Arc::new(trk_lead.clone())]),
@@ -726,4 +769,413 @@ fn delay_sync_divisions_and_live_midi_hot_swap_preserve_held_voices_across_reord
         "held live MIDI voice must migrate to trk_lead's new index 1 on hot-swap, got {:?}",
         meters[1]
     );
+}
+
+fn encode_test_mono_wav_i16(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let data_bytes: u32 = (samples.len() * usize::from(block_align)) as u32;
+    let riff_size: u32 = 36 + data_bytes;
+
+    let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32_767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+fn count_zero_crossings(interleaved_stereo: &[f32]) -> usize {
+    let mut crossings = 0usize;
+    let mut prev = 0.0_f32;
+    for (idx, &[l, _]) in interleaved_stereo.as_chunks::<2>().0.iter().enumerate() {
+        if idx > 0 && ((prev < 0.0 && l >= 0.0) || (prev > 0.0 && l <= 0.0)) {
+            crossings += 1;
+        }
+        prev = l;
+    }
+    crossings
+}
+
+#[test]
+fn drum_custom_pad_override_plays_custom_pcm_and_falls_back_to_default_kit() {
+    use isor_protocol::DrumPadBinding;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let sr = 48_000_u32;
+    let src_sr = 44_100_u32;
+
+    // Synthesize a distinct 44.1 kHz 1,200 Hz sine burst WAV on disk to prove decoding + resampling
+    // (`44.1 kHz -> 48 kHz`) and unmistakable sonic contrast against the default low-end kick.
+    let wav_frames = (src_sr / 4) as usize; // 250 ms
+    let tone_samples: Vec<f32> = (0..wav_frames)
+        .map(|i| {
+            let t = (i as f32) / (src_sr as f32);
+            (core::f32::consts::TAU * 1_200.0 * t).sin() * 0.85
+        })
+        .collect();
+    let wav_bytes = encode_test_mono_wav_i16(src_sr, &tone_samples);
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "isor_engine_custom_pad_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let custom_wav_path = temp_dir.join("custom_kick_1200hz.wav");
+    let corrupt_wav_path = temp_dir.join("corrupt_rim.wav");
+    let missing_wav_path = temp_dir.join("does_not_exist.wav");
+    std::fs::write(&custom_wav_path, &wav_bytes).expect("write valid wav");
+    std::fs::write(&corrupt_wav_path, b"not a valid riff wav file").expect("write corrupt wav");
+
+    let build_drum_snap = |midi_note: u8, custom_pads: BTreeMap<u8, DrumPadBinding>| {
+        let mut inst = RackInstrumentSpec::core(CoreInstrumentKind::Drum);
+        inst.drum_pad_samples = custom_pads;
+        let rack = CoreRackSpec::new(inst, Vec::new(), Vec::new()).expect("drum rack");
+        let mut trk = TrackSnapshot::new(
+            TrackId::new("trk_drums").expect("id"),
+            "Custom Kit",
+            TrackKind::Midi,
+        )
+        .expect("track");
+        trk.register_hint = Some(Arc::from("percussion"));
+        trk.rack = Some(Arc::new(rack));
+        trk.clips = Arc::from([build_note_clip("clip_hit", &[(midi_note, 0, 480, 118)], 1)]);
+
+        let mut snap = SessionViewSnapshot::default();
+        snap.transport.bpm = 120.0;
+        snap.transport.is_playing = true;
+        snap.tracks = Arc::from([Arc::new(trk)]);
+        snap
+    };
+
+    let mut pad_overrides = BTreeMap::new();
+    pad_overrides.insert(
+        0,
+        DrumPadBinding::new(
+            0,
+            custom_wav_path.to_string_lossy().as_ref(),
+            Some(Arc::from("1200Hz Kick")),
+            None,
+        )
+        .expect("pad 0 binding"),
+    );
+    pad_overrides.insert(
+        1,
+        DrumPadBinding::new(
+            1,
+            corrupt_wav_path.to_string_lossy().as_ref(),
+            Some(Arc::from("Corrupt Rim")),
+            None,
+        )
+        .expect("pad 1 binding"),
+    );
+    pad_overrides.insert(
+        3,
+        DrumPadBinding::new(
+            3,
+            missing_wav_path.to_string_lossy().as_ref(),
+            Some(Arc::from("Missing Clap")),
+            None,
+        )
+        .expect("pad 3 binding"),
+    );
+
+    let render_frames = 4_096;
+
+    // 1. Pad 0 (MIDI 36): custom 1200 Hz WAV vs default synthesized kick.
+    let default_kick = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(36, BTreeMap::new()),
+        sr,
+        render_frames,
+    )
+    .expect("render default kick");
+    let custom_kick = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(36, pad_overrides.clone()),
+        sr,
+        render_frames,
+    )
+    .expect("render custom kick");
+
+    assert!(custom_kick.iter().all(|s| s.is_finite()));
+    let custom_peak = custom_kick.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        custom_peak > 0.1,
+        "custom pad 0 WAV must render audible output, got peak={custom_peak}"
+    );
+    let max_kick_diff = default_kick
+        .iter()
+        .zip(custom_kick.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(
+        max_kick_diff > 0.15,
+        "custom pad 0 WAV must differ measurably from default synthesized kick (max_diff={max_kick_diff})"
+    );
+    let custom_zc = count_zero_crossings(&custom_kick);
+    let default_zc = count_zero_crossings(&default_kick);
+    assert!(
+        custom_zc > default_zc + 80,
+        "resampled 1200 Hz custom pad should have far more zero crossings ({custom_zc}) than default low-end kick ({default_zc})"
+    );
+
+    // 2. Unassigned Pad 2 (MIDI 38 Snare): must match `default_studio_drum_kit()` sample-for-sample.
+    let default_snare = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(38, BTreeMap::new()),
+        sr,
+        render_frames,
+    )
+    .expect("render default snare");
+    let custom_kit_snare = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(38, pad_overrides.clone()),
+        sr,
+        render_frames,
+    )
+    .expect("render unassigned snare");
+    let max_snare_diff = default_snare
+        .iter()
+        .zip(custom_kit_snare.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(
+        max_snare_diff < 1e-6,
+        "unassigned pad 2 must fall back identically to default studio drum kit (diff={max_snare_diff})"
+    );
+
+    // 3. Corrupt Pad 1 (MIDI 37 Rim) & Missing Pad 3 (MIDI 39 Clap): graceful fallback without error/panic.
+    let default_rim = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(37, BTreeMap::new()),
+        sr,
+        render_frames,
+    )
+    .expect("render default rim");
+    let corrupt_rim = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(37, pad_overrides.clone()),
+        sr,
+        render_frames,
+    )
+    .expect("render corrupt fallback rim");
+    let max_rim_diff = default_rim
+        .iter()
+        .zip(corrupt_rim.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(
+        max_rim_diff < 1e-6,
+        "corrupt custom pad file must fall back cleanly to default kit (diff={max_rim_diff})"
+    );
+
+    let default_clap = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(39, BTreeMap::new()),
+        sr,
+        render_frames,
+    )
+    .expect("render default clap");
+    let missing_clap = OfflineBounce::render_snapshot_stereo(
+        &build_drum_snap(39, pad_overrides),
+        sr,
+        render_frames,
+    )
+    .expect("render missing fallback clap");
+    let max_clap_diff = default_clap
+        .iter()
+        .zip(missing_clap.iter())
+        .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(
+        max_clap_diff < 1e-6,
+        "missing custom pad file must fall back cleanly to default kit (diff={max_clap_diff})"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+fn slice_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / (samples.len() as f64)).sqrt() as f32
+}
+
+#[test]
+fn resample_planar_and_decoded_buffer_sanitize_non_finite_inputs_before_rubato() {
+    let sr_in = 44_100_u32;
+    let sr_out = 48_000_u32;
+    let frames_in = 2_205_usize; // 50 ms (> 2 FFT chunks of 1,024 frames)
+    let expected_frames_out = 2_400_usize;
+
+    let mut ch0: Vec<f32> = (0..frames_in)
+        .map(|i| {
+            let t = (i as f32) / (sr_in as f32);
+            (std::f32::consts::TAU * 440.0 * t).sin() * 0.5
+        })
+        .collect();
+    let mut ch1: Vec<f32> = (0..frames_in)
+        .map(|i| {
+            let t = (i as f32) / (sr_in as f32);
+            (std::f32::consts::TAU * 660.0 * t).sin() * 0.5
+        })
+        .collect();
+
+    // Inject non-finite samples inside the first 1,024-frame FFT window and second window.
+    ch0[500] = f32::NAN;
+    ch1[500] = f32::INFINITY;
+    ch1[1_500] = f32::NEG_INFINITY;
+
+    let resampled = resample_planar_f32(&[ch0.clone(), ch1.clone()], sr_in, sr_out)
+        .expect("resample planar with NaN/Inf must succeed");
+    assert_eq!(resampled.len(), 2);
+    assert_eq!(resampled[0].len(), expected_frames_out);
+    assert_eq!(resampled[1].len(), expected_frames_out);
+    assert!(resampled[0].iter().all(|s| s.is_finite()));
+    assert!(resampled[1].iter().all(|s| s.is_finite()));
+
+    // First FFT block (~0..1024 output frames) must preserve surrounding sine energy instead of collapsing to 0.0.
+    let first_block_rms_l = slice_rms(&resampled[0][..1_024]);
+    let first_block_rms_r = slice_rms(&resampled[1][..1_024]);
+    assert!(
+        first_block_rms_l > 0.25,
+        "NaN in ch0 must not collapse FFT block to silence (rms={first_block_rms_l})"
+    );
+    assert!(
+        first_block_rms_r > 0.25,
+        "Inf in ch1 must not collapse FFT block to silence (rms={first_block_rms_r})"
+    );
+
+    // Verify `resample_decoded_audio_buffer` for both mono-shared and stereo buffers.
+    let mono_buf = DecodedAudioBuffer::new_mono(sr_in, ch0.clone()).expect("mono buffer");
+    let (mono_l, mono_r) =
+        resample_decoded_audio_buffer(&mono_buf, sr_out).expect("resample mono decoded buffer");
+    assert!(Arc::ptr_eq(&mono_l, &mono_r));
+    assert_eq!(mono_l.len(), expected_frames_out);
+    assert!(mono_l.iter().all(|s| s.is_finite()));
+    assert!(
+        slice_rms(&mono_l[..1_024]) > 0.25,
+        "mono decoded buffer with NaN must preserve surrounding audio"
+    );
+
+    let stereo_buf = DecodedAudioBuffer::new_stereo(sr_in, ch0, ch1).expect("stereo buffer");
+    let (stereo_l, stereo_r) =
+        resample_decoded_audio_buffer(&stereo_buf, sr_out).expect("resample stereo decoded buffer");
+    assert_eq!(stereo_l.len(), expected_frames_out);
+    assert_eq!(stereo_r.len(), expected_frames_out);
+    assert!(stereo_l.iter().all(|s| s.is_finite()));
+    assert!(stereo_r.iter().all(|s| s.is_finite()));
+    assert!(
+        slice_rms(&stereo_l[..1_024]) > 0.25 && slice_rms(&stereo_r[..1_024]) > 0.25,
+        "stereo decoded buffer with NaN/Inf must preserve surrounding audio"
+    );
+}
+
+#[test]
+fn resample_planar_f32_rejects_mismatched_channel_lengths_on_all_paths() {
+    // Mismatched with empty channel 0 on `sr_in != sr_out`.
+    let err_empty_ch0 = resample_planar_f32(&[vec![], vec![0.5, 0.5]], 44_100, 48_000)
+        .expect_err("empty channel 0 with non-empty channel 1 must be rejected");
+    assert!(
+        matches!(err_empty_ch0, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for empty ch0 mismatch: {err_empty_ch0:?}"
+    );
+
+    // Mismatched on `sr_in == sr_out` fast path.
+    let err_same_sr = resample_planar_f32(&[vec![0.5], vec![0.5, 0.5]], 48_000, 48_000)
+        .expect_err("mismatched channel lengths must be rejected even when sr_in == sr_out");
+    assert!(
+        matches!(err_same_sr, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for same-sr mismatch: {err_same_sr:?}"
+    );
+
+    // Mismatched with empty channel 0 on `sr_in == sr_out`.
+    let err_same_sr_empty = resample_planar_f32(&[vec![], vec![0.25]], 48_000, 48_000)
+        .expect_err("empty ch0 mismatch must be rejected on sr_in == sr_out");
+    assert!(
+        matches!(err_same_sr_empty, EngineError::AudioDecode(ref msg) if msg.contains("mismatched")),
+        "unexpected error for same-sr empty ch0 mismatch: {err_same_sr_empty:?}"
+    );
+
+    // Valid empty inputs still succeed cleanly.
+    assert!(
+        resample_planar_f32(&[], 44_100, 48_000)
+            .expect("zero channels")
+            .is_empty()
+    );
+    assert_eq!(
+        resample_planar_f32(&[vec![], vec![]], 44_100, 48_000).expect("matched empty channels"),
+        vec![Vec::<f32>::new(), Vec::<f32>::new()]
+    );
+    assert_eq!(
+        resample_planar_f32(&[vec![], vec![]], 48_000, 48_000)
+            .expect("matched empty channels same sr"),
+        vec![Vec::<f32>::new(), Vec::<f32>::new()]
+    );
+}
+
+#[test]
+fn decode_audio_file_to_mono_pcm_rejects_non_regular_files_and_allows_symlinks() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "isor_engine_regular_file_guard_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    // 1. Directory must be rejected before reading.
+    let dir_err = decode_audio_file_to_mono_pcm(&temp_dir, 48_000)
+        .expect_err("directory must be rejected as non-regular file");
+    assert!(
+        matches!(dir_err, EngineError::AudioDecode(ref msg) if msg.contains("not a regular audio file")),
+        "unexpected directory error: {dir_err:?}"
+    );
+
+    // 2. Character device (`/dev/zero`) must be rejected immediately without reading/OOMing.
+    #[cfg(unix)]
+    {
+        let dev_zero = std::path::Path::new("/dev/zero");
+        if dev_zero.exists() {
+            let dev_err = decode_audio_file_to_mono_pcm(dev_zero, 48_000)
+                .expect_err("/dev/zero must be rejected as non-regular file");
+            assert!(
+                matches!(dev_err, EngineError::AudioDecode(ref msg) if msg.contains("not a regular audio file")),
+                "unexpected /dev/zero error: {dev_err:?}"
+            );
+        }
+
+        // 3. Symlink pointing to a regular WAV file must still succeed (std::fs::metadata follows symlinks).
+        let wav_path = temp_dir.join("target_kick.wav");
+        let wav_samples: Vec<f32> = (0..1_024)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.6)
+            .collect();
+        std::fs::write(&wav_path, encode_test_mono_wav_i16(48_000, &wav_samples))
+            .expect("write regular wav");
+        let symlink_path = temp_dir.join("symlink_kick.wav");
+        std::os::unix::fs::symlink(&wav_path, &symlink_path).expect("create symlink");
+        let pcm = decode_audio_file_to_mono_pcm(&symlink_path, 48_000)
+            .expect("symlink to regular wav must decode cleanly");
+        assert_eq!(pcm.len(), 1_024);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

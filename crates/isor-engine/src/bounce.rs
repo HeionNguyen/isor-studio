@@ -1,21 +1,22 @@
 //! Deterministic hardware-free offline bounce harness driving [`RtProcessor`].
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::GraphCompiler;
 use crate::error::EngineError;
 use crate::graph::{CompiledGraph, GraphUpdate, MAX_BLOCK_FRAMES, sanitize_sample};
 use crate::host::{
+    DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY, DEFAULT_AUDITION_QUEUE_CAPACITY,
     DEFAULT_CMD_QUEUE_CAPACITY, DEFAULT_GARBAGE_QUEUE_CAPACITY, DEFAULT_GRAPH_QUEUE_CAPACITY,
 };
 use crate::midi_host::DEFAULT_MIDI_QUEUE_CAPACITY;
-use crate::rt::processor::{RtCommand, RtProcessor};
+use crate::rt::processor::{AuditionCommand, RetiredAuditionBuffer, RtCommand, RtProcessor};
 use isor_core::{CoreError, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, TrackId};
 use isor_protocol::{
     AbSlot, AtomicTelemetryBank, LiveMidiSource, OfflineRenderBuffer, ProtocolError,
     RealtimeTelemetryReader, RtMidiEvent, SessionViewSnapshot,
 };
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical sub-block frame chunk size shared by offline master and stem bounces for deterministic parity.
 pub const OFFLINE_RENDER_CHUNK_FRAMES: usize = 1024;
@@ -30,7 +31,9 @@ pub struct OfflineBounce {
     graph_tx: Producer<GraphUpdate>,
     ui_midi_tx: Producer<RtMidiEvent>,
     hw_midi_tx: Producer<RtMidiEvent>,
+    audition_tx: Producer<AuditionCommand>,
     garbage_rx: Consumer<Box<CompiledGraph>>,
+    audition_garbage_rx: Consumer<RetiredAuditionBuffer>,
     telemetry: Arc<AtomicTelemetryBank>,
     transport_epoch: Arc<AtomicU64>,
 }
@@ -49,6 +52,10 @@ impl OfflineBounce {
             RingBuffer::<Box<CompiledGraph>>::new(DEFAULT_GARBAGE_QUEUE_CAPACITY);
         let (ui_midi_tx, ui_midi_rx) = RingBuffer::<RtMidiEvent>::new(DEFAULT_MIDI_QUEUE_CAPACITY);
         let (hw_midi_tx, hw_midi_rx) = RingBuffer::<RtMidiEvent>::new(DEFAULT_MIDI_QUEUE_CAPACITY);
+        let (audition_tx, audition_rx) =
+            RingBuffer::<AuditionCommand>::new(DEFAULT_AUDITION_QUEUE_CAPACITY);
+        let (audition_garbage_tx, audition_garbage_rx) =
+            RingBuffer::<RetiredAuditionBuffer>::new(DEFAULT_AUDITION_GARBAGE_QUEUE_CAPACITY);
 
         let processor = RtProcessor::new(
             sr,
@@ -57,6 +64,8 @@ impl OfflineBounce {
             garbage_tx,
             ui_midi_rx,
             vec![hw_midi_rx].into_boxed_slice(),
+            audition_rx,
+            audition_garbage_tx,
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
             vec![0.0_f32; MAX_BLOCK_FRAMES].into_boxed_slice(),
@@ -72,7 +81,9 @@ impl OfflineBounce {
             graph_tx,
             ui_midi_tx,
             hw_midi_tx,
+            audition_tx,
             garbage_rx,
+            audition_garbage_rx,
             telemetry,
             transport_epoch,
         }
@@ -91,7 +102,8 @@ impl OfflineBounce {
             Some(prev) => Some(GraphCompiler::compile(prev, sample_rate)?),
             None => None,
         };
-        let loop_samples = GraphCompiler::compile_loop_samples(&base_snapshot.transport, sample_rate)?;
+        let loop_samples =
+            GraphCompiler::compile_loop_samples(&base_snapshot.transport, sample_rate)?;
         bounce
             .push_graph_update(GraphUpdate {
                 slot_a,
@@ -146,6 +158,20 @@ impl OfflineBounce {
         }
     }
 
+    /// Enqueues a one-shot [`AuditionCommand`] onto the lock-free audition ring (`0` allocs).
+    pub fn send_audition_command(
+        &mut self,
+        cmd: AuditionCommand,
+    ) -> Result<(), PushError<AuditionCommand>> {
+        self.audition_tx.push(cmd)
+    }
+
+    /// Returns `true` when an uncompleted one-shot sample audition buffer is sounding.
+    #[must_use]
+    pub const fn is_audition_active(&self) -> bool {
+        self.processor.is_audition_active()
+    }
+
     /// Renders `output.len() / channels` frames into `output` on the RT hot path (`0` allocs, `0` drops).
     pub fn process_interleaved(&mut self, output: &mut [f32], channels: usize) {
         self.processor.process_interleaved_f32(output, channels);
@@ -179,6 +205,22 @@ impl OfflineBounce {
         count
     }
 
+    /// Number of retired [`RetiredAuditionBuffer`] instances waiting in `audition_garbage_rx` (`0` allocs/drops).
+    #[must_use]
+    pub fn pending_retired_auditions(&self) -> usize {
+        self.audition_garbage_rx.slots()
+    }
+
+    /// Drains and drops all retired [`RetiredAuditionBuffer`] instances on the non-RT caller thread.
+    pub fn drain_retired_auditions(&mut self) -> usize {
+        let mut count = 0usize;
+        while let Ok(retired) = self.audition_garbage_rx.pop() {
+            drop(retired);
+            count += 1;
+        }
+        count
+    }
+
     /// Convenience control-plane helper rendering `total_frames` stereo frames of `snapshot` to interleaved `f32`.
     pub fn render_snapshot_stereo(
         snapshot: &SessionViewSnapshot,
@@ -187,12 +229,8 @@ impl OfflineBounce {
     ) -> Result<Vec<f32>, EngineError> {
         let mut playing_snapshot = snapshot.clone();
         playing_snapshot.transport.is_playing = true;
-        let mut bounce = Self::from_snapshots(
-            &playing_snapshot,
-            None,
-            AbSlot::OriginalA,
-            sample_rate,
-        )?;
+        let mut bounce =
+            Self::from_snapshots(&playing_snapshot, None, AbSlot::OriginalA, sample_rate)?;
         let mut output = vec![0.0_f32; total_frames.saturating_mul(2)];
         bounce.process_interleaved(&mut output, 2);
         let _ = bounce.drain_retired_graphs();
@@ -363,5 +401,6 @@ impl OfflineBounce {
 impl Drop for OfflineBounce {
     fn drop(&mut self) {
         let _ = self.drain_retired_graphs();
+        let _ = self.drain_retired_auditions();
     }
 }

@@ -1389,11 +1389,20 @@ impl RoleScopedMcpServer {
         }
     }
 
-    fn execute_catalog_search_samples(
+    async fn execute_catalog_search_samples(
         &self,
         args: CatalogSearchSamplesArgs,
     ) -> Result<CallToolResponse, ErrorData> {
-        match self.catalog.search_samples(&args) {
+        let catalog = Arc::clone(&self.catalog);
+        let search_res = tokio::task::spawn_blocking(move || catalog.search_samples(&args))
+            .await
+            .map_err(|join_err| {
+                ErrorData::internal_error(
+                    format!("catalog search worker task failed: {join_err}"),
+                    None,
+                )
+            })?;
+        match search_res {
             Ok(res) => encode_structured_ok(&res),
             Err(err) => {
                 map_protocol_error(McpToolId::CatalogSearchSamples, ProtocolError::Format(err))
@@ -1905,7 +1914,7 @@ impl ServerHandler for RoleScopedMcpServer {
             }
             McpToolId::CatalogSearchSamples => {
                 let args: CatalogSearchSamplesArgs = decode_tool_args(&request)?;
-                self.execute_catalog_search_samples(args)
+                self.execute_catalog_search_samples(args).await
             }
             McpToolId::CatalogSearchPlugins => {
                 let args: CatalogSearchPluginsArgs = decode_tool_args(&request)?;
@@ -2055,8 +2064,17 @@ pub struct McpSocketCluster {
 impl McpSocketCluster {
     /// Binds all 4 role-locked sockets inside a fresh short `/tmp/isor-mcp-<pid>-<seq>/` runtime directory.
     pub async fn bind_temp(backend: Arc<SessionBackend>) -> Result<Self, HarnessError> {
-        let dir = default_mcp_runtime_dir();
         let catalog = Arc::new(McpCatalogStore::with_builtin_defaults());
+        Self::bind_temp_with_catalog(backend, catalog).await
+    }
+
+    /// Binds all 4 role-locked sockets inside a fresh short `/tmp/isor-mcp-<pid>-<seq>/` runtime
+    /// directory with an explicit shared [`McpCatalogStore`].
+    pub async fn bind_temp_with_catalog(
+        backend: Arc<SessionBackend>,
+        catalog: Arc<McpCatalogStore>,
+    ) -> Result<Self, HarnessError> {
+        let dir = default_mcp_runtime_dir();
         Self::bind_internal(dir, true, backend, catalog).await
     }
 
@@ -2167,6 +2185,12 @@ impl McpSocketCluster {
     #[must_use]
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// Returns the shared [`McpCatalogStore`] bound to all 4 role sockets in this cluster.
+    #[must_use]
+    pub const fn catalog(&self) -> &Arc<McpCatalogStore> {
+        &self.catalog
     }
 
     /// Returns the Unix domain socket path bound exclusively to `role`.

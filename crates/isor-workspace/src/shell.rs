@@ -12,10 +12,12 @@ use isor_chat_ui::{ChatFeedState, ChatInputKeyOutcome, CrewChatDock, QuickChoice
 use isor_core::{BarBeat, ClipId, SamplePos, Scale, TempoMap, Tick, TrackId};
 use isor_mixer_ui::{MacroRackView, MixerConsoleView, MixerMeterPaintProbe, arm_mixer_wake_frames};
 use isor_protocol::{
-    AbSlot, AcpHarnessKind, ActionPill, BackendEvent, CrewChatRequest, CrewRole, ExportBarRange,
-    ExportFormat, ImportJob, ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage,
-    LiveMidiSource, LoopRange, MusicalDiffBarState, ProjectCommand, RealtimeTelemetryReader,
-    SessionViewSnapshot, StudioBackendHandle, TrackKind, TrackSnapshot, TurnId, async_channel,
+    AbSlot, AcpHarnessKind, ActionPill, BackendEvent, CoreInstrumentKind, CrewChatRequest,
+    CrewRole, DEFAULT_AUDITION_GAIN_DB, DRUM_PAD_COUNT, ExportBarRange, ExportFormat, ImportJob,
+    ImportMediaKind, JobId, JobKind, JobProgress, LiveMidiMessage, LiveMidiSource, LoopRange,
+    MusicalDiffBarState, ProjectCommand, RackInstrumentKind, RealtimeTelemetryReader,
+    SampleCategory, SampleMatch, SessionViewSnapshot, StudioBackendHandle, TrackKind,
+    TrackSnapshot, TurnId, async_channel,
 };
 use isor_timeline_ui::{
     ChordTrackStrip, MidiClipLane, PianoRoll, PianoRollState, PlayheadPaintProbe, SongBlockRuler,
@@ -25,17 +27,22 @@ use isor_timeline_ui::{
 use isor_ui_kit::{PeakMeter, StudioButton, StudioButtonSize, StudioTheme, format_gain_db};
 
 use crate::actions::{
-    AcceptPreviewAction, BlurChat, CloseExportDialog, FocusChat, KEY_CONTEXT_CHAT_INPUT,
-    KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_EXPORT_DIALOG, KEY_CONTEXT_PENDING_PREVIEW,
+    AcceptPreviewAction, BlurChat, CloseExportDialog, CloseSampleBrowser, FocusChat,
+    KEY_CONTEXT_CHAT_INPUT, KEY_CONTEXT_COMPUTER_KEYBOARD, KEY_CONTEXT_EXPORT_DIALOG,
+    KEY_CONTEXT_PENDING_PREVIEW, KEY_CONTEXT_SAMPLE_BROWSER, KEY_CONTEXT_SAMPLE_BROWSER_INPUT,
     KEY_CONTEXT_WORKSPACE, OpenExportDialog, Redo, ReturnToStart, RevertPreviewAction,
     ToggleAbPreview, ToggleBottomDrawer, ToggleComputerKeyboard, ToggleCrewDock, ToggleLoop,
-    TogglePlay, Undo, register_workspace_keybindings,
+    TogglePlay, ToggleSampleBrowser, Undo, register_workspace_keybindings,
 };
 use crate::backend_bridge::{
     BackendDispatchError, BackendDispatchJob, DEFAULT_COMMAND_QUEUE_CAPACITY, ErasedStudioBackend,
 };
 use crate::computer_midi::{ComputerMidiController, ComputerMidiKeyOutcome};
 use crate::export_dialog::{ExportDialogState, render_export_dialog_overlay};
+use crate::sample_browser::{
+    SampleBrowserState, SampleTextInputOutcome, handle_text_input_key_down,
+    render_sample_browser_panel,
+};
 use crate::state::{
     ChatEntry, InspectorTab, MAX_PIXELS_PER_BAR, MIN_PIXELS_PER_BAR, TRACK_HEADER_WIDTH_PX,
     WorkspaceLayoutConfig, compute_timeline_bar_span, format_playhead_clocks,
@@ -112,6 +119,7 @@ pub struct IsorWorkspace {
     pub(crate) telemetry: Arc<dyn RealtimeTelemetryReader>,
     dispatch_tx: async_channel::Sender<BackendDispatchJob>,
     cancel_tx: async_channel::Sender<ProjectCommand>,
+    catalog_tx: async_channel::Sender<ProjectCommand>,
     media_tx: async_channel::Sender<ProjectCommand>,
     in_flight_media_jobs: Arc<AtomicUsize>,
     pub(crate) snapshot: SessionViewSnapshot,
@@ -125,6 +133,7 @@ pub struct IsorWorkspace {
     mixer_wake_frames: Arc<AtomicU32>,
     next_job_id: JobId,
     pub(crate) export_dialog: ExportDialogState,
+    pub(crate) sample_browser: SampleBrowserState,
     last_import_progress: Option<JobProgress>,
     render_count: usize,
     selected_track_id: Option<TrackId>,
@@ -135,7 +144,9 @@ pub struct IsorWorkspace {
     last_error: Option<String>,
     workspace_focus: FocusHandle,
     chat_input_focus: FocusHandle,
-    _focus_subscriptions: [Subscription; 2],
+    pub(crate) sample_search_focus: FocusHandle,
+    pub(crate) sample_folder_focus: FocusHandle,
+    _focus_subscriptions: [Subscription; 6],
     _piano_roll_subscription: Subscription,
     _dispatch_task: Task<()>,
     _event_task: Task<()>,
@@ -178,6 +189,8 @@ impl IsorWorkspace {
             async_channel::bounded::<BackendDispatchJob>(DEFAULT_COMMAND_QUEUE_CAPACITY);
         let (cancel_tx, cancel_rx) =
             async_channel::bounded::<ProjectCommand>(DEFAULT_COMMAND_QUEUE_CAPACITY);
+        let (catalog_tx, catalog_rx) =
+            async_channel::bounded::<ProjectCommand>(DEFAULT_COMMAND_QUEUE_CAPACITY);
         let (media_tx, media_rx) =
             async_channel::bounded::<ProjectCommand>(DEFAULT_COMMAND_QUEUE_CAPACITY);
         let (error_tx, error_rx) =
@@ -203,7 +216,7 @@ impl IsorWorkspace {
         });
 
         // Lane 2: Out-of-band cancellation lane on `cx.background_executor()` so `[Cancel]`
-        // never queues behind long-running media import/export jobs.
+        // never queues behind long-running media import/export/rescan jobs.
         let cancel_backend = Arc::clone(&backend);
         let cancel_error_tx = error_tx.clone();
         let cancel_worker = cx.background_executor().spawn(async move {
@@ -215,8 +228,23 @@ impl IsorWorkspace {
             }
         });
 
-        // Lane 3: Dedicated OS worker thread for synchronous audio/MIDI import & offline export
-        // so neither GPUI foreground nor cooperative `TestDispatcher` workers are blocked.
+        // Catalog / audition sub-lane on `cx.background_executor()` so interactive FTS5 search,
+        // folder mutations, and one-shot audition stay ordered with respect to each other while
+        // never starving transport/control-plane commands or blocking behind `media_tx`.
+        let catalog_backend = Arc::clone(&backend);
+        let catalog_error_tx = error_tx.clone();
+        let catalog_worker = cx.background_executor().spawn(async move {
+            while let Ok(cmd) = catalog_rx.recv().await {
+                if let Err(err) = catalog_backend.send_command(cmd) {
+                    let _ =
+                        catalog_error_tx.force_send(BackendDispatchError::general(err.to_string()));
+                }
+            }
+        });
+
+        // Lane 3: Dedicated OS worker thread for synchronous audio/MIDI import, offline export,
+        // and background catalog rescanning so neither GPUI foreground nor cooperative
+        // `TestDispatcher` workers are blocked.
         let media_backend = Arc::clone(&backend);
         let media_error_tx = error_tx;
         let media_in_flight = Arc::clone(&in_flight_media_jobs);
@@ -230,12 +258,17 @@ impl IsorWorkspace {
                         ProjectCommand::ExportMedia(job) => Some(job.job_id),
                         _ => None,
                     };
+                    let rescan_job_id = match &cmd {
+                        ProjectCommand::RescanSampleCatalog { job_id } => *job_id,
+                        _ => None,
+                    };
                     if let Err(err) = media_backend.send_command(cmd) {
-                        let dispatch_err = match export_job_id {
-                            Some(job_id) => {
-                                BackendDispatchError::export_failed(job_id, err.to_string())
-                            }
-                            None => BackendDispatchError::general(err.to_string()),
+                        let dispatch_err = if let Some(job_id) = export_job_id {
+                            BackendDispatchError::export_failed(job_id, err.to_string())
+                        } else if let Some(job_id) = rescan_job_id {
+                            BackendDispatchError::rescan_failed(job_id, err.to_string())
+                        } else {
+                            BackendDispatchError::general(err.to_string())
                         };
                         let _ = media_error_tx.force_send(dispatch_err);
                     }
@@ -248,6 +281,7 @@ impl IsorWorkspace {
         let dispatch_task = cx.spawn(async move |this, cx| {
             let _bg_control = dispatch_worker;
             let _bg_cancel = cancel_worker;
+            let _bg_catalog = catalog_worker;
             while let Ok(dispatch_err) = error_rx.recv().await {
                 if this
                     .update(cx, |ws, cx| {
@@ -275,6 +309,8 @@ impl IsorWorkspace {
 
         let workspace_focus = cx.focus_handle();
         let chat_input_focus = cx.focus_handle();
+        let sample_search_focus = cx.focus_handle();
+        let sample_folder_focus = cx.focus_handle();
         let on_chat_focus = cx.on_focus(&chat_input_focus, window, |ws, window, cx| {
             if ws.flush_computer_midi_notes(cx) {
                 ws.zone1_paint_state.schedule_next_frame_wake(window);
@@ -282,6 +318,24 @@ impl IsorWorkspace {
             cx.notify();
         });
         let on_chat_blur = cx.on_blur(&chat_input_focus, window, |_, _, cx| {
+            cx.notify();
+        });
+        let on_sample_search_focus = cx.on_focus(&sample_search_focus, window, |ws, window, cx| {
+            if ws.flush_computer_midi_notes(cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
+            cx.notify();
+        });
+        let on_sample_search_blur = cx.on_blur(&sample_search_focus, window, |_, _, cx| {
+            cx.notify();
+        });
+        let on_sample_folder_focus = cx.on_focus(&sample_folder_focus, window, |ws, window, cx| {
+            if ws.flush_computer_midi_notes(cx) {
+                ws.zone1_paint_state.schedule_next_frame_wake(window);
+            }
+            cx.notify();
+        });
+        let on_sample_folder_blur = cx.on_blur(&sample_folder_focus, window, |_, _, cx| {
             cx.notify();
         });
         workspace_focus.focus(window);
@@ -317,6 +371,7 @@ impl IsorWorkspace {
             telemetry,
             dispatch_tx,
             cancel_tx,
+            catalog_tx,
             media_tx,
             in_flight_media_jobs,
             snapshot: initial_snapshot,
@@ -330,6 +385,7 @@ impl IsorWorkspace {
             mixer_wake_frames: Arc::new(AtomicU32::new(0)),
             next_job_id: JobId::FIRST,
             export_dialog,
+            sample_browser: SampleBrowserState::new(),
             last_import_progress: None,
             render_count: 0,
             selected_track_id,
@@ -340,7 +396,16 @@ impl IsorWorkspace {
             last_error: initial_last_error,
             workspace_focus,
             chat_input_focus,
-            _focus_subscriptions: [on_chat_focus, on_chat_blur],
+            sample_search_focus,
+            sample_folder_focus,
+            _focus_subscriptions: [
+                on_chat_focus,
+                on_chat_blur,
+                on_sample_search_focus,
+                on_sample_search_blur,
+                on_sample_folder_focus,
+                on_sample_folder_blur,
+            ],
             _piano_roll_subscription: piano_roll_sub,
             _dispatch_task: dispatch_task,
             _event_task: event_task,
@@ -865,6 +930,290 @@ impl IsorWorkspace {
         &self.mixer_meter_probe
     }
 
+    // --- Sample Browser & Local Sample Folder Manager ---
+
+    /// Returns `true` if the Local Sample Browser & Folder Manager drawer is open.
+    #[must_use]
+    pub const fn is_sample_browser_open(&self) -> bool {
+        self.sample_browser.is_open
+    }
+
+    /// Inspects the current [`SampleBrowserState`] for rendering and deterministic headless tests.
+    #[must_use]
+    pub const fn sample_browser_state(&self) -> &SampleBrowserState {
+        &self.sample_browser
+    }
+
+    /// Returns `true` if the Sample Browser is open and either its search or folder path text input is focused.
+    #[must_use]
+    pub fn is_sample_browser_input_focused(&self, window: &Window) -> bool {
+        self.sample_browser.is_open
+            && (self.sample_search_focus.is_focused(window)
+                || self.sample_folder_focus.is_focused(window))
+    }
+
+    /// Opens the Local Sample Browser panel and triggers an initial catalog query if none ran yet.
+    pub fn open_sample_browser(&mut self, cx: &mut Context<Self>) {
+        if !self.sample_browser.is_open {
+            self.sample_browser.is_open = true;
+            if !self.sample_browser.has_queried_once {
+                let query = self.sample_browser.build_query();
+                self.dispatch_project_command(ProjectCommand::QuerySampleCatalog(query), cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Closes the Local Sample Browser panel.
+    pub fn close_sample_browser(&mut self, cx: &mut Context<Self>) {
+        if self.sample_browser.is_open {
+            self.sample_browser.is_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_sample_browser_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sample_browser.is_open {
+            let return_focus = self.sample_search_focus.is_focused(window)
+                || self.sample_folder_focus.is_focused(window);
+            self.sample_browser.is_open = false;
+            if return_focus {
+                self.workspace_focus.focus(window);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Toggles the Local Sample Browser panel open or closed.
+    pub fn toggle_sample_browser(&mut self, cx: &mut Context<Self>) {
+        if self.sample_browser.is_open {
+            self.close_sample_browser(cx);
+        } else {
+            self.open_sample_browser(cx);
+        }
+    }
+
+    /// Updates the FTS5 search input text and dispatches [`ProjectCommand::QuerySampleCatalog`]
+    /// off the foreground thread.
+    pub fn set_sample_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
+        self.sample_browser.search_query = query.into();
+        self.query_sample_catalog(cx);
+        cx.notify();
+    }
+
+    /// Selects a [`SampleCategory`] filter (or `None` for All) and dispatches
+    /// [`ProjectCommand::QuerySampleCatalog`].
+    pub fn select_sample_category(
+        &mut self,
+        category: Option<SampleCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sample_browser.selected_category = category;
+        self.query_sample_catalog(cx);
+        cx.notify();
+    }
+
+    /// Dispatches [`ProjectCommand::QuerySampleCatalog`] for the active search query & category.
+    pub fn query_sample_catalog(&mut self, cx: &mut Context<Self>) {
+        let query = self.sample_browser.build_query();
+        self.dispatch_project_command(ProjectCommand::QuerySampleCatalog(query), cx);
+    }
+
+    /// Sets the add-folder path text draft in the Folder Manager input field.
+    pub fn set_sample_folder_draft(&mut self, draft: impl Into<String>, cx: &mut Context<Self>) {
+        self.sample_browser.folder_input_draft = draft.into();
+        cx.notify();
+    }
+
+    /// Dispatches [`ProjectCommand::AddSampleFolder`] for `path` if non-empty.
+    pub fn add_sample_folder_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return false;
+        }
+        let dispatched =
+            self.try_dispatch_project_command(ProjectCommand::AddSampleFolder { path }, cx);
+        if dispatched {
+            cx.notify();
+        }
+        dispatched
+    }
+
+    /// Submits the current add-folder input draft as [`ProjectCommand::AddSampleFolder`] and clears it.
+    pub fn submit_sample_folder_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let trimmed = self.sample_browser.folder_input_draft.trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let dispatched = self.add_sample_folder_path(PathBuf::from(trimmed), cx);
+        if dispatched {
+            self.sample_browser.folder_input_draft.clear();
+            cx.notify();
+        }
+        dispatched
+    }
+
+    /// Dispatches [`ProjectCommand::RemoveSampleFolder`] for `folder_id`.
+    pub fn remove_sample_folder(
+        &mut self,
+        folder_id: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = folder_id.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let dispatched = self.try_dispatch_project_command(
+            ProjectCommand::RemoveSampleFolder { folder_id: trimmed },
+            cx,
+        );
+        if dispatched {
+            cx.notify();
+        }
+        dispatched
+    }
+
+    /// Dispatches [`ProjectCommand::RescanSampleCatalog`] on the dedicated media/indexing worker
+    /// thread so control-plane commands and `CancelJob` remain unblocked.
+    pub fn rescan_sample_catalog(&mut self, cx: &mut Context<Self>) -> Option<JobId> {
+        if self.sample_browser.is_scanning() {
+            return self.sample_browser.active_rescan_job_id;
+        }
+        let job_id = self.allocate_job_id();
+        if self.try_dispatch_project_command(
+            ProjectCommand::RescanSampleCatalog {
+                job_id: Some(job_id),
+            },
+            cx,
+        ) {
+            self.sample_browser.mark_rescan_started(job_id);
+            cx.notify();
+            Some(job_id)
+        } else {
+            None
+        }
+    }
+
+    /// Dispatches [`ProjectCommand::CancelJob`] on the out-of-band cancellation lane for an
+    /// active background sample catalog rescan.
+    pub fn cancel_sample_rescan(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job_id) = self.sample_browser.active_rescan_job_id else {
+            return false;
+        };
+        if self.try_dispatch_project_command(ProjectCommand::CancelJob { job_id }, cx) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dispatches [`ProjectCommand::AuditionSample`] for `sample` at default gain (`0.0 dB`).
+    pub fn audition_sample(&mut self, sample: &SampleMatch, cx: &mut Context<Self>) -> bool {
+        let path = PathBuf::from(sample.path.trim());
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        self.try_dispatch_project_command(
+            ProjectCommand::AuditionSample {
+                sample_id: Some(sample.sample_id.clone()),
+                path,
+                gain_db: DEFAULT_AUDITION_GAIN_DB,
+            },
+            cx,
+        )
+    }
+
+    /// Toggles audition playback for `sample`: stops if already auditioning this sample, else starts.
+    pub fn toggle_audition_sample(&mut self, sample: &SampleMatch, cx: &mut Context<Self>) {
+        if self.sample_browser.is_sample_auditioning(sample) {
+            self.stop_sample_audition(cx);
+        } else {
+            let _ = self.audition_sample(sample, cx);
+        }
+    }
+
+    /// Dispatches [`ProjectCommand::StopSampleAudition`].
+    pub fn stop_sample_audition(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_project_command(ProjectCommand::StopSampleAudition, cx);
+    }
+
+    /// Sets the active quick-assign target `IsorDrum` pad index (`0..16`).
+    pub fn set_sample_target_drum_pad(&mut self, pad_index: u8, cx: &mut Context<Self>) {
+        if self.sample_browser.set_target_drum_pad(pad_index) {
+            cx.notify();
+        }
+    }
+
+    /// Steps the active quick-assign target `IsorDrum` pad index cyclically across `0..16`.
+    pub fn step_sample_target_drum_pad(&mut self, delta: i8, cx: &mut Context<Self>) {
+        self.sample_browser.step_target_drum_pad(delta);
+        cx.notify();
+    }
+
+    /// Returns the currently selected track's [`TrackId`] if and only if its active instrument is `IsorDrum`.
+    #[must_use]
+    pub fn selected_drum_track_id(&self) -> Option<TrackId> {
+        let selected_track = self
+            .selected_track_id
+            .as_ref()
+            .and_then(|sel| self.snapshot.tracks.iter().find(|t| &t.id == sel))
+            .or_else(|| self.snapshot.tracks.first())?;
+        let rack = selected_track.resolved_rack();
+        if rack.instrument.kind == RackInstrumentKind::Core(CoreInstrumentKind::Drum) {
+            Some(selected_track.id.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Quick-assigns `sample` onto `pad_index` (`0..16`) of the currently selected `IsorDrum` track
+    /// by dispatching [`ProjectCommand::SetDrumPadSample`].
+    pub fn assign_sample_to_drum_pad(
+        &mut self,
+        sample: &SampleMatch,
+        pad_index: u8,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if usize::from(pad_index) >= DRUM_PAD_COUNT {
+            return false;
+        }
+        let Some(track_id) = self.selected_drum_track_id() else {
+            return false;
+        };
+        let path_trimmed = sample.path.trim();
+        if path_trimmed.is_empty() {
+            return false;
+        }
+        let sample_name = {
+            let trimmed = sample.name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let sample_sha256 = sample
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.try_dispatch_project_command(
+            ProjectCommand::SetDrumPadSample {
+                track_id,
+                pad_index,
+                sample_path: PathBuf::from(path_trimmed),
+                sample_name,
+                sample_sha256,
+            },
+            cx,
+        )
+    }
+
     /// Returns the cached [`TempoMap`] synchronized with `self.snapshot.transport`.
     #[must_use]
     pub fn current_tempo_map(&self) -> Arc<TempoMap> {
@@ -895,9 +1244,14 @@ impl IsorWorkspace {
     }
 
     /// Enqueues a [`ProjectCommand`] onto the appropriate non-blocking execution lane:
-    /// - [`ProjectCommand::ImportMedia`] / [`ProjectCommand::ExportMedia`] -> dedicated
-    ///   `"isor-workspace-media"` OS worker thread (`media_tx`)
-    /// - [`ProjectCommand::CancelJob`] -> out-of-band cancellation worker (`cancel_tx`)
+    /// - [`ProjectCommand::ImportMedia`] / [`ProjectCommand::ExportMedia`] /
+    ///   [`ProjectCommand::RescanSampleCatalog`] -> dedicated `"isor-workspace-media"` OS worker
+    ///   thread (`media_tx`)
+    /// - [`ProjectCommand::CancelJob`] / [`ProjectCommand::CancelCrewTurn`] -> out-of-band
+    ///   cancellation worker (`cancel_tx`)
+    /// - Sample catalog & audition commands (`AddSampleFolder`, `RemoveSampleFolder`,
+    ///   `QuerySampleCatalog`, `AuditionSample`, `StopSampleAudition`) -> ordered catalog/audition
+    ///   worker (`catalog_tx`)
     /// - All other commands -> ordered control-plane worker (`dispatch_tx`)
     ///
     /// Returns `true` if enqueue succeeded, or `false` after recording `self.last_error`.
@@ -907,7 +1261,9 @@ impl IsorWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         match cmd {
-            ProjectCommand::ImportMedia(_) | ProjectCommand::ExportMedia(_) => {
+            ProjectCommand::ImportMedia(_)
+            | ProjectCommand::ExportMedia(_)
+            | ProjectCommand::RescanSampleCatalog { .. } => {
                 self.in_flight_media_jobs.fetch_add(1, Ordering::AcqRel);
                 if let Err(err) = self.media_tx.try_send(cmd) {
                     self.in_flight_media_jobs.fetch_sub(1, Ordering::AcqRel);
@@ -920,6 +1276,18 @@ impl IsorWorkspace {
             ProjectCommand::CancelJob { .. } | ProjectCommand::CancelCrewTurn { .. } => {
                 if let Err(err) = self.cancel_tx.try_send(cmd) {
                     self.last_error = Some(format!("cancel command queue unavailable: {err}"));
+                    cx.notify();
+                    return false;
+                }
+                true
+            }
+            ProjectCommand::AddSampleFolder { .. }
+            | ProjectCommand::RemoveSampleFolder { .. }
+            | ProjectCommand::QuerySampleCatalog(_)
+            | ProjectCommand::AuditionSample { .. }
+            | ProjectCommand::StopSampleAudition => {
+                if let Err(err) = self.catalog_tx.try_send(cmd) {
+                    self.last_error = Some(format!("catalog command queue unavailable: {err}"));
                     cx.notify();
                     return false;
                 }
@@ -947,6 +1315,9 @@ impl IsorWorkspace {
     fn handle_dispatch_error(&mut self, err: BackendDispatchError, cx: &mut Context<Self>) {
         if let Some(job_id) = err.export_job_id {
             let _ = self.export_dialog.mark_job_failed(job_id, &err.message);
+        }
+        if let Some(job_id) = err.rescan_job_id {
+            let _ = self.sample_browser.mark_rescan_failed(job_id, &err.message);
         }
         self.last_error = Some(err.message);
         cx.notify();
@@ -1130,6 +1501,30 @@ impl IsorWorkspace {
             BackendEvent::HarnessSelected(kind) => {
                 self.chat_feed.set_selected_harness(kind);
             }
+            BackendEvent::SampleCatalogUpdated(state) => {
+                let was_scanning = self.sample_browser.is_scanning();
+                let catalog_changed = self.sample_browser.catalog.folders != state.folders
+                    || self.sample_browser.catalog.status.indexed_samples
+                        != state.status.indexed_samples;
+                self.sample_browser.apply_catalog_state(state);
+                if !self.sample_browser.catalog.status.is_scanning
+                    && (was_scanning || catalog_changed)
+                {
+                    if self.sample_browser.is_open {
+                        self.query_sample_catalog(cx);
+                    } else {
+                        self.sample_browser.has_queried_once = false;
+                    }
+                }
+            }
+            BackendEvent::SampleSearchResults(response) => {
+                if !self.sample_browser.apply_search_results(response) {
+                    return;
+                }
+            }
+            BackendEvent::SampleAuditionStateChanged(state) => {
+                self.sample_browser.apply_audition_state(state);
+            }
         }
         cx.notify();
     }
@@ -1231,7 +1626,8 @@ impl IsorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_input_focus.is_focused(window) {
+        if self.chat_input_focus.is_focused(window) || self.is_sample_browser_input_focused(window)
+        {
             return;
         }
         self.toggle_play_command(cx);
@@ -1243,7 +1639,8 @@ impl IsorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_input_focus.is_focused(window) {
+        if self.chat_input_focus.is_focused(window) || self.is_sample_browser_input_focused(window)
+        {
             return;
         }
         self.return_to_start_command(cx);
@@ -1255,7 +1652,10 @@ impl IsorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_input_focus.is_focused(window) || self.computer_midi.is_armed() {
+        if self.chat_input_focus.is_focused(window)
+            || self.is_sample_browser_input_focused(window)
+            || self.computer_midi.is_armed()
+        {
             return;
         }
         self.toggle_loop_command(cx);
@@ -1329,6 +1729,14 @@ impl IsorWorkspace {
             cx.notify();
             return;
         }
+        if self.export_dialog.is_open {
+            self.close_export_dialog(cx);
+            return;
+        }
+        if self.sample_browser.is_open {
+            self.close_sample_browser_with_window(window, cx);
+            return;
+        }
         self.focus_workspace(window, cx);
     }
 
@@ -1384,6 +1792,91 @@ impl IsorWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_export_dialog(cx);
+    }
+
+    pub(crate) fn on_toggle_sample_browser_action(
+        &mut self,
+        _: &ToggleSampleBrowser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sample_browser.is_open {
+            self.close_sample_browser_with_window(window, cx);
+        } else {
+            self.open_sample_browser(cx);
+        }
+    }
+
+    fn on_close_sample_browser_action(
+        &mut self,
+        _: &CloseSampleBrowser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_sample_browser_with_window(window, cx);
+    }
+
+    pub(crate) fn on_sample_search_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+        self.sample_search_focus.focus(window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn on_sample_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match handle_text_input_key_down(&mut self.sample_browser.search_query, event) {
+            SampleTextInputOutcome::Ignored => {}
+            SampleTextInputOutcome::Changed | SampleTextInputOutcome::Submitted => {
+                cx.stop_propagation();
+                self.query_sample_catalog(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn on_sample_folder_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flush_computer_midi_notes(cx) {
+            self.zone1_paint_state.schedule_next_frame_wake(window);
+        }
+        self.sample_folder_focus.focus(window);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn on_sample_folder_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match handle_text_input_key_down(&mut self.sample_browser.folder_input_draft, event) {
+            SampleTextInputOutcome::Ignored => {}
+            SampleTextInputOutcome::Changed => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            SampleTextInputOutcome::Submitted => {
+                cx.stop_propagation();
+                let _ = self.submit_sample_folder_draft(cx);
+            }
+        }
     }
 
     fn on_chat_key_down(
@@ -1522,7 +2015,8 @@ impl IsorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_input_focus.is_focused(window) {
+        if self.chat_input_focus.is_focused(window) || self.is_sample_browser_input_focused(window)
+        {
             return;
         }
         let mods = event.keystroke.modifiers;
@@ -1627,7 +2121,10 @@ impl IsorWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _: &MouseDownEvent, window, cx| {
-                    if ws.chat_input_focus.is_focused(window) {
+                    if ws.chat_input_focus.is_focused(window)
+                        || ws.sample_search_focus.is_focused(window)
+                        || ws.sample_folder_focus.is_focused(window)
+                    {
                         ws.workspace_focus.focus(window);
                         cx.notify();
                     }
@@ -2040,6 +2537,7 @@ impl Render for IsorWorkspace {
 
         let theme = StudioTheme::global_or_default(cx);
         let chat_focused = self.chat_input_focus.is_focused(window);
+        let sample_input_focused = self.is_sample_browser_input_focused(window);
         let mut root_context = String::from(KEY_CONTEXT_WORKSPACE);
         if self.snapshot.has_pending_preview {
             root_context.push(' ');
@@ -2048,6 +2546,9 @@ impl Render for IsorWorkspace {
         if chat_focused {
             root_context.push(' ');
             root_context.push_str(KEY_CONTEXT_CHAT_INPUT);
+        } else if sample_input_focused {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_SAMPLE_BROWSER_INPUT);
         } else if self.computer_midi.is_armed() {
             root_context.push(' ');
             root_context.push_str(KEY_CONTEXT_COMPUTER_KEYBOARD);
@@ -2056,8 +2557,16 @@ impl Render for IsorWorkspace {
             root_context.push(' ');
             root_context.push_str(KEY_CONTEXT_EXPORT_DIALOG);
         }
+        if self.sample_browser.is_open {
+            root_context.push(' ');
+            root_context.push_str(KEY_CONTEXT_SAMPLE_BROWSER);
+        }
 
         let top_bar = self.render_zone1_top_bar(&theme, cx);
+        let sample_browser_panel = self
+            .sample_browser
+            .is_open
+            .then(|| render_sample_browser_panel(self, &theme, window, cx));
         let timeline = self.render_zone2_timeline(&theme, cx);
         let bottom_drawer = self
             .layout
@@ -2087,8 +2596,13 @@ impl Render for IsorWorkspace {
             .min_h_0()
             .flex()
             .flex_row()
-            .overflow_hidden()
-            .child(center_column);
+            .overflow_hidden();
+
+        if let Some(browser) = sample_browser_panel {
+            body_row = body_row.child(browser);
+        }
+
+        body_row = body_row.child(center_column);
 
         if let Some(dock) = crew_dock {
             body_row = body_row.child(dock);
@@ -2117,6 +2631,8 @@ impl Render for IsorWorkspace {
             .on_action(cx.listener(Self::on_revert_preview_action))
             .on_action(cx.listener(Self::on_open_export_dialog_action))
             .on_action(cx.listener(Self::on_close_export_dialog_action))
+            .on_action(cx.listener(Self::on_toggle_sample_browser_action))
+            .on_action(cx.listener(Self::on_close_sample_browser_action))
             .on_key_down(cx.listener(Self::on_workspace_key_down))
             .on_key_up(cx.listener(Self::on_workspace_key_up))
             .flex()

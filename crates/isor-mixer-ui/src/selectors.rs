@@ -2,7 +2,7 @@
 //!
 //! All selectors are compile-time `'static` string literals (`0` heap leaks, `0` `Box::leak`).
 
-use isor_protocol::{CoreFxKind, CoreInstrumentKind, DelaySyncDivision};
+use isor_protocol::{CoreFxKind, CoreInstrumentKind, DRUM_PAD_COUNT, DelaySyncDivision};
 
 /// Root container selector for [`crate::MacroRackView`].
 pub const MACRO_RACK_ROOT_SELECTOR: &str = "macro-rack-view";
@@ -78,6 +78,99 @@ pub const INSTRUMENT_PARAM_KNOB_SELECTORS: [&str; MAX_SELECTOR_DEVICE_PARAMS] = 
 pub const fn instrument_param_knob_selector(param_idx: usize) -> Option<&'static str> {
     if param_idx < MAX_SELECTOR_DEVICE_PARAMS {
         Some(INSTRUMENT_PARAM_KNOB_SELECTORS[param_idx])
+    } else {
+        None
+    }
+}
+
+/// 16-pad `IsorDrum` grid container selector inside [`crate::MacroRackView`].
+pub const DRUM_PAD_GRID_SELECTOR: &str = "macro-rack-drum-pad-grid";
+
+/// 16-pad `IsorDrum` cell selectors (`0..16`, MIDI `36..=51`).
+pub const DRUM_PAD_CELL_SELECTORS: [&str; DRUM_PAD_COUNT] = [
+    "macro-rack-drum-pad-0",
+    "macro-rack-drum-pad-1",
+    "macro-rack-drum-pad-2",
+    "macro-rack-drum-pad-3",
+    "macro-rack-drum-pad-4",
+    "macro-rack-drum-pad-5",
+    "macro-rack-drum-pad-6",
+    "macro-rack-drum-pad-7",
+    "macro-rack-drum-pad-8",
+    "macro-rack-drum-pad-9",
+    "macro-rack-drum-pad-10",
+    "macro-rack-drum-pad-11",
+    "macro-rack-drum-pad-12",
+    "macro-rack-drum-pad-13",
+    "macro-rack-drum-pad-14",
+    "macro-rack-drum-pad-15",
+];
+
+/// 16-pad `IsorDrum` quick-audition button selectors (`0..16`).
+pub const DRUM_PAD_AUDITION_SELECTORS: [&str; DRUM_PAD_COUNT] = [
+    "macro-rack-drum-pad-audition-0",
+    "macro-rack-drum-pad-audition-1",
+    "macro-rack-drum-pad-audition-2",
+    "macro-rack-drum-pad-audition-3",
+    "macro-rack-drum-pad-audition-4",
+    "macro-rack-drum-pad-audition-5",
+    "macro-rack-drum-pad-audition-6",
+    "macro-rack-drum-pad-audition-7",
+    "macro-rack-drum-pad-audition-8",
+    "macro-rack-drum-pad-audition-9",
+    "macro-rack-drum-pad-audition-10",
+    "macro-rack-drum-pad-audition-11",
+    "macro-rack-drum-pad-audition-12",
+    "macro-rack-drum-pad-audition-13",
+    "macro-rack-drum-pad-audition-14",
+    "macro-rack-drum-pad-audition-15",
+];
+
+/// 16-pad `IsorDrum` revert-to-default clear button selectors (`0..16`).
+pub const DRUM_PAD_CLEAR_SELECTORS: [&str; DRUM_PAD_COUNT] = [
+    "macro-rack-drum-pad-clear-0",
+    "macro-rack-drum-pad-clear-1",
+    "macro-rack-drum-pad-clear-2",
+    "macro-rack-drum-pad-clear-3",
+    "macro-rack-drum-pad-clear-4",
+    "macro-rack-drum-pad-clear-5",
+    "macro-rack-drum-pad-clear-6",
+    "macro-rack-drum-pad-clear-7",
+    "macro-rack-drum-pad-clear-8",
+    "macro-rack-drum-pad-clear-9",
+    "macro-rack-drum-pad-clear-10",
+    "macro-rack-drum-pad-clear-11",
+    "macro-rack-drum-pad-clear-12",
+    "macro-rack-drum-pad-clear-13",
+    "macro-rack-drum-pad-clear-14",
+    "macro-rack-drum-pad-clear-15",
+];
+
+/// Returns the static `debug_selector` for `IsorDrum` pad cell `0..16`.
+#[must_use]
+pub const fn drum_pad_cell_selector(pad: usize) -> Option<&'static str> {
+    if pad < DRUM_PAD_COUNT {
+        Some(DRUM_PAD_CELL_SELECTORS[pad])
+    } else {
+        None
+    }
+}
+
+/// Returns the static `debug_selector` for `IsorDrum` pad audition button `0..16`.
+#[must_use]
+pub const fn drum_pad_audition_selector(pad: usize) -> Option<&'static str> {
+    if pad < DRUM_PAD_COUNT {
+        Some(DRUM_PAD_AUDITION_SELECTORS[pad])
+    } else {
+        None
+    }
+}
+
+/// Returns the static `debug_selector` for `IsorDrum` pad revert-to-default button `0..16`.
+#[must_use]
+pub const fn drum_pad_clear_selector(pad: usize) -> Option<&'static str> {
+    if pad < DRUM_PAD_COUNT {
+        Some(DRUM_PAD_CLEAR_SELECTORS[pad])
     } else {
         None
     }

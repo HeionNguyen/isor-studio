@@ -1,6 +1,7 @@
 //! Shared immutable UI/Backend wire snapshots, `.isor/` TOML DTOs, bounded command/event
 //! protocols, lock-free telemetry traits, and `MockStudioBackend` for headless verification.
 
+pub mod catalog;
 pub mod commands;
 pub mod crew;
 pub mod format;
@@ -16,6 +17,15 @@ pub mod telemetry;
 use std::sync::Arc;
 
 pub use async_channel;
+pub use catalog::{
+    BRIGHT_CENTROID_HZ_THRESHOLD, CatalogIndexStatus, DEFAULT_AUDITION_GAIN_DB,
+    DEFAULT_CATALOG_QUERY_LIMIT, DEFAULT_DRUM_PAD_LABELS, DRUM_PAD_BASE_MIDI_NOTE, DRUM_PAD_COUNT,
+    DrumPadBinding, MAX_CATALOG_QUERY_LIMIT, MAX_CREST_FACTOR_DB, MAX_SAMPLE_LUFS,
+    MAX_SPECTRAL_CENTROID_HZ, MIN_CREST_FACTOR_DB, MIN_SAMPLE_LUFS, MIN_SPECTRAL_CENTROID_HZ,
+    SampleAuditionState, SampleCatalogQuery, SampleCatalogState, SampleCategory, SampleDragPayload,
+    SampleFolderSpec, SampleSearchResponse, SpectralBrightness, WARM_CENTROID_HZ_THRESHOLD,
+    validate_sha256_hex,
+};
 pub use commands::{
     BackendEvent, CrewChatRequest, CrewRole, DEFAULT_EVENT_CHANNEL_CAPACITY,
     DEFAULT_MAX_UNDO_DEPTH, ProjectCommand, ProtocolError, TurnId, validate_role_isor_write_path,
@@ -23,15 +33,15 @@ pub use commands::{
 pub use crew::*;
 pub use format::{
     ASSETS_DIR, ASSETS_MANIFEST_FILE, AssetManifestTomlDto, AudioAssetTomlDto, AudioClipTomlDto,
-    CACHE_DIR, CURRENT_SCHEMA_VERSION, ChordTrackTomlDto, FormatError, FxDeviceTomlDto,
-    ISOR_SCHEMA_VERSION, InstrumentTomlDto, KeySignatureTomlDto, LOW_END_MASKING_MAX_HZ,
-    LOW_END_MASKING_MIN_HZ, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ, MAX_MACRO_SLOTS,
-    MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ, MIN_RELEASE_MS,
-    MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto, MacroTargetTomlDto, MasterBusTomlDto,
-    MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto, SCORES_DIR, SESSION_TOML_FILE,
-    SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto, TRUE_PEAK_WARNING_THRESHOLD_DBTP,
-    TrackTomlDto, round_bpm, round_db_f32, round_norm_f32, round_norm_f64,
-    validate_relative_isor_path,
+    CACHE_DIR, CURRENT_SCHEMA_VERSION, ChordTrackTomlDto, DrumPadTomlDto, FormatError,
+    FxDeviceTomlDto, ISOR_SCHEMA_VERSION, InstrumentTomlDto, KeySignatureTomlDto,
+    LOW_END_MASKING_MAX_HZ, LOW_END_MASKING_MIN_HZ, MAX_CEILING_DBTP, MAX_GAIN_DB, MAX_HPF_HZ,
+    MAX_MACRO_SLOTS, MAX_RELEASE_MS, MAX_SIDECHAIN_DB, MIN_CEILING_DBTP, MIN_GAIN_DB, MIN_HPF_HZ,
+    MIN_RELEASE_MS, MIN_SIDECHAIN_DB, MIXER_TOML_FILE, MacroSlotTomlDto, MacroTargetTomlDto,
+    MasterBusTomlDto, MixerStripTomlDto, MixerTomlDto, RACKS_DIR, RackTomlDto, SCORES_DIR,
+    SESSION_TOML_FILE, SectionTomlDto, SessionTomlDto, SidechainSourceTomlDto,
+    TRUE_PEAK_WARNING_THRESHOLD_DBTP, TrackTomlDto, round_bpm, round_db_f32, round_norm_f32,
+    round_norm_f64, validate_relative_isor_path,
 };
 pub use isor_core::*;
 pub use mcp::{
@@ -47,13 +57,13 @@ pub use mcp::{
     PluginSearchKind, PluginSearchMatch, QuickChoiceOption, QuickChoicePrompt,
     RackConfigureChainArgs, RackParamUpdate, RackSetParamsAndMacrosArgs, ReportQuickChoicesArgs,
     ReportQuickChoicesResult, SIEVE_HEADER_V1, SIEVE_MAX_TOKENS_CAP, SIEVE_MIN_TOKENS_CAP,
-    SIEVE_SCHEMA_VERSION, SampleSearchMatch, ScoreClipTransform, ScoreCompileFailureDto,
-    ScoreDeleteClipArgs, ScoreToolDiagnostic, ScoreTransformClipArgs, ScoreWriteClipArgs,
-    ScoreWriteClipResult, SectionUpsertMapArgs, SectionUpsertSpec, SessionSetGlobalsArgs,
-    SidechainLinkSpec, SieveAcousticAlert, StarterPresetCategory, StarterPresetDescriptor,
-    TrackAcousticWarning, TrackManageRosterArgs, TrackPeakMetric, TrackRangeInspection,
-    TrackRosterOp, draft2020_12_object_schema, estimate_sieve_tokens, parse_chord_progression_dsl,
-    parse_time_signature_str,
+    SIEVE_SCHEMA_VERSION, SampleMatch, SampleSearchMatch, ScoreClipTransform,
+    ScoreCompileFailureDto, ScoreDeleteClipArgs, ScoreToolDiagnostic, ScoreTransformClipArgs,
+    ScoreWriteClipArgs, ScoreWriteClipResult, SectionUpsertMapArgs, SectionUpsertSpec,
+    SessionSetGlobalsArgs, SidechainLinkSpec, SieveAcousticAlert, StarterPresetCategory,
+    StarterPresetDescriptor, TrackAcousticWarning, TrackManageRosterArgs, TrackPeakMetric,
+    TrackRangeInspection, TrackRosterOp, draft2020_12_object_schema, estimate_sieve_tokens,
+    parse_chord_progression_dsl, parse_time_signature_str,
 };
 pub use media::{
     AudioClipSnapshot, CANONICAL_MIPMAP_FACTORS, DecodedAudioBuffer, ExportBarRange, ExportFormat,

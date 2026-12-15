@@ -3,8 +3,26 @@
 //! Everything in this module executes exclusively on non-RT control threads during [`crate::GraphCompiler::compile`].
 //! Real-time callbacks only read immutable sample slices or mutate pre-allocated delay buffers in place.
 
+use crate::error::EngineError;
 use core::f32::consts::TAU;
-use std::sync::{Arc, OnceLock};
+use isor_core::{CoreError, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+use isor_protocol::DecodedAudioBuffer;
+use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+use rubato::{
+    Async, Fft, FixedAsync, FixedSync, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction,
+};
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
 
 /// Maximum supported hardware sample rate for pre-allocated RT delay lines (`192 kHz`).
 pub const MAX_RT_SAMPLE_RATE: u32 = 192_000;
@@ -227,8 +245,8 @@ fn synth_rim(sr: f32) -> Arc<[f32]> {
     let mut rng = 0x21AA_7711_u32;
     for i in 0..len {
         let t = (i as f32) / sr;
-        let woody = ((TAU * 465.0 * t).sin() * 0.55 + (TAU * 1_190.0 * t).sin() * 0.45)
-            * (-t * 58.0).exp();
+        let woody =
+            ((TAU * 465.0 * t).sin() * 0.55 + (TAU * 1_190.0 * t).sin() * 0.45) * (-t * 58.0).exp();
         let snap = next_noise(&mut rng) * (-t * 165.0).exp() * 0.45;
         let sample = ((woody + snap) * 1.3).tanh() * 0.82;
         out.push(apply_tail_fade(sample, i, len));
@@ -649,7 +667,10 @@ const PRESET_CHAMBER_STRINGS_SFZ: &str = r#"
 
 /// Compiles inline `.sfz` text (or a built-in preset fallback) into validated [`SfzRegion`]s on the control plane.
 #[must_use]
-pub fn compile_keys_sfz_regions(preset: Option<&str>, inline_sfz: Option<&str>) -> Box<[SfzRegion]> {
+pub fn compile_keys_sfz_regions(
+    preset: Option<&str>,
+    inline_sfz: Option<&str>,
+) -> Box<[SfzRegion]> {
     if let Some(sfz_text) = inline_sfz {
         let parsed = parse_sfz_regions(sfz_text);
         if !parsed.is_empty() {
@@ -892,7 +913,9 @@ fn parse_sfz_key(raw: &str) -> Option<u8> {
     for c in chars {
         upper.push(c);
     }
-    isor_core::Pitch::parse(&upper).ok().map(isor_core::Pitch::midi)
+    isor_core::Pitch::parse(&upper)
+        .ok()
+        .map(isor_core::Pitch::midi)
 }
 
 fn parse_sfz_builtin_sample(raw: &str) -> SfzBuiltinSample {
@@ -1094,4 +1117,489 @@ impl LushReverbBuffers {
             }),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Control-Plane Sample Decoding, Offline Resampling & Bounded Pad Cache
+// ---------------------------------------------------------------------------
+
+const RUBATO_CHUNK_SIZE: usize = 1_024;
+const MAX_CUSTOM_PAD_CACHE_ENTRIES: usize = 256;
+const MAX_CONTROL_SAMPLE_ABS: f32 = 16.0;
+
+#[inline]
+fn sanitize_control_f32(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-MAX_CONTROL_SAMPLE_ABS, MAX_CONTROL_SAMPLE_ABS)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn needs_control_sanitize(sample: f32) -> bool {
+    !sample.is_finite() || sample.abs() > MAX_CONTROL_SAMPLE_ABS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CustomPadCacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: Option<u128>,
+    target_sample_rate: u32,
+}
+
+#[derive(Default)]
+struct CustomPadCache {
+    entries: HashMap<CustomPadCacheKey, Arc<[f32]>>,
+    order: VecDeque<CustomPadCacheKey>,
+}
+
+impl CustomPadCache {
+    fn get(&self, key: &CustomPadCacheKey) -> Option<Arc<[f32]>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: CustomPadCacheKey, pcm: Arc<[f32]>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = pcm;
+            return;
+        }
+        while self.entries.len() >= MAX_CUSTOM_PAD_CACHE_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, pcm);
+    }
+}
+
+static CUSTOM_PAD_CACHE: OnceLock<Mutex<CustomPadCache>> = OnceLock::new();
+
+fn custom_pad_cache() -> &'static Mutex<CustomPadCache> {
+    CUSTOM_PAD_CACHE.get_or_init(|| Mutex::new(CustomPadCache::default()))
+}
+
+/// Offline high-quality resampling (`rubato 5.1.0`) for planar `f32` audio on control threads.
+///
+/// Uses linear-phase `Fft` resampling for standard rational sample-rate ratios, falling back to
+/// `Async::new_sinc` for exotic ratios, and truncates to the exact integer-rational frame count
+/// so IEEE-754 `.ceil()` never adds a spurious trailing sample.
+pub fn resample_planar_f32(
+    planar_in: &[Vec<f32>],
+    sr_in: u32,
+    sr_out: u32,
+) -> Result<Vec<Vec<f32>>, EngineError> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sr_in) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(sr_in)));
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sr_out) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(sr_out)));
+    }
+
+    let channels = planar_in.len();
+    let Some(first_channel) = planar_in.first() else {
+        return Ok(Vec::new());
+    };
+    let input_len = first_channel.len();
+    if planar_in.iter().any(|ch| ch.len() != input_len) {
+        return Err(EngineError::AudioDecode(
+            "planar channels have mismatched frame lengths".to_owned(),
+        ));
+    }
+    if input_len == 0 {
+        return Ok(vec![Vec::new(); channels]);
+    }
+    if sr_in == sr_out {
+        return Ok(planar_in
+            .iter()
+            .map(|ch| ch.iter().copied().map(sanitize_control_f32).collect())
+            .collect());
+    }
+
+    let sanitized_input = planar_in
+        .iter()
+        .flat_map(|ch| ch.iter().copied())
+        .any(needs_control_sanitize)
+        .then(|| {
+            planar_in
+                .iter()
+                .map(|ch| ch.iter().copied().map(sanitize_control_f32).collect())
+                .collect::<Vec<Vec<f32>>>()
+        });
+    let resampler_in = sanitized_input.as_deref().unwrap_or(planar_in);
+
+    let (mut planar_out, produced) = match Fft::<f32>::new(
+        sr_in as usize,
+        sr_out as usize,
+        RUBATO_CHUNK_SIZE,
+        channels,
+        FixedSync::Both,
+    ) {
+        Ok(mut resampler) => run_resampler_all(&mut resampler, resampler_in, channels, input_len)?,
+        Err(_) => {
+            let ratio = f64::from(sr_out) / f64::from(sr_in);
+            let params = SincInterpolationParameters {
+                sinc_len: 128,
+                f_cutoff: None,
+                interpolation: SincInterpolationType::Linear,
+                oversampling_factor: 128,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            let mut resampler = Async::<f32>::new_sinc(
+                ratio,
+                1.1,
+                &params,
+                RUBATO_CHUNK_SIZE,
+                channels,
+                FixedAsync::Input,
+            )
+            .map_err(|err| {
+                EngineError::AudioDecode(format!("failed to construct rubato resampler: {err}"))
+            })?;
+            run_resampler_all(&mut resampler, resampler_in, channels, input_len)?
+        }
+    };
+
+    // Exact integer-rational frame count avoids +1 IEEE-754 ceil() overshoot.
+    let exact_u128 = (u128::from(input_len as u64) * u128::from(sr_out) + u128::from(sr_in / 2))
+        / u128::from(sr_in);
+    let exact_len = usize::try_from(exact_u128).unwrap_or(produced);
+    let final_len = produced.min(exact_len).max(1);
+    for ch in &mut planar_out {
+        ch.truncate(final_len);
+        for s in ch.iter_mut() {
+            *s = sanitize_control_f32(*s);
+        }
+    }
+
+    Ok(planar_out)
+}
+
+fn run_resampler_all<R: Resampler<f32>>(
+    resampler: &mut R,
+    planar_in: &[Vec<f32>],
+    channels: usize,
+    input_len: usize,
+) -> Result<(Vec<Vec<f32>>, usize), EngineError> {
+    let needed = resampler.process_all_needed_output_len(input_len);
+    let mut planar_out = vec![vec![0.0_f32; needed]; channels];
+
+    let adapter_in = SequentialSliceOfVecs::new(planar_in, channels, input_len)
+        .map_err(|err| EngineError::AudioDecode(format!("rubato input adapter error: {err}")))?;
+    let mut adapter_out = SequentialSliceOfVecs::new_mut(&mut planar_out, channels, needed)
+        .map_err(|err| EngineError::AudioDecode(format!("rubato output adapter error: {err}")))?;
+
+    let (_consumed, produced) = resampler
+        .process_all_into_buffer(&adapter_in, &mut adapter_out, input_len, None)
+        .map_err(|err| EngineError::AudioDecode(format!("rubato resampling error: {err}")))?;
+
+    Ok((planar_out, produced))
+}
+
+/// Immutable stereo PCM slices (`(left, right)`) prepared on the control plane for RT playback.
+pub type StereoPcmSlices = (Arc<[f32]>, Arc<[f32]>);
+
+/// Resamples a [`DecodedAudioBuffer`] to `target_sample_rate` on the control plane, returning
+/// zero-copy `Arc<[f32]>` stereo slices when `buffer.sample_rate == target_sample_rate`.
+pub fn resample_decoded_audio_buffer(
+    buffer: &DecodedAudioBuffer,
+    target_sample_rate: u32,
+) -> Result<StereoPcmSlices, EngineError> {
+    if buffer.left.is_empty() || buffer.right.is_empty() || buffer.left.len() != buffer.right.len()
+    {
+        return Err(EngineError::AudioDecode(
+            "decoded audio buffer must contain non-empty matched stereo frames".to_owned(),
+        ));
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&buffer.sample_rate) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(
+            buffer.sample_rate,
+        )));
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&target_sample_rate) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(
+            target_sample_rate,
+        )));
+    }
+
+    if buffer.sample_rate == target_sample_rate {
+        return Ok((Arc::clone(&buffer.left), Arc::clone(&buffer.right)));
+    }
+
+    if Arc::ptr_eq(&buffer.left, &buffer.right) {
+        let planar_in = vec![
+            buffer
+                .left
+                .iter()
+                .copied()
+                .map(sanitize_control_f32)
+                .collect(),
+        ];
+        let mut resampled =
+            resample_planar_f32(&planar_in, buffer.sample_rate, target_sample_rate)?;
+        let mono_vec = resampled.pop().unwrap_or_default();
+        if mono_vec.is_empty() {
+            return Err(EngineError::AudioDecode(
+                "resampled mono audition buffer is empty".to_owned(),
+            ));
+        }
+        let mono: Arc<[f32]> = Arc::from(mono_vec);
+        return Ok((Arc::clone(&mono), mono));
+    }
+
+    let planar_in = vec![
+        buffer
+            .left
+            .iter()
+            .copied()
+            .map(sanitize_control_f32)
+            .collect(),
+        buffer
+            .right
+            .iter()
+            .copied()
+            .map(sanitize_control_f32)
+            .collect(),
+    ];
+    let mut resampled = resample_planar_f32(&planar_in, buffer.sample_rate, target_sample_rate)?;
+    if resampled.len() < 2 {
+        return Err(EngineError::AudioDecode(
+            "resampled stereo buffer missing channel".to_owned(),
+        ));
+    }
+    let right_vec = resampled.pop().unwrap_or_default();
+    let left_vec = resampled.pop().unwrap_or_default();
+    if left_vec.is_empty() || right_vec.is_empty() {
+        return Err(EngineError::AudioDecode(
+            "resampled stereo audition buffer is empty".to_owned(),
+        ));
+    }
+    Ok((Arc::from(left_vec), Arc::from(right_vec)))
+}
+
+/// Decodes an audio file (`.wav`, `.flac`, `.mp3`) on the control plane into mono `Arc<[f32]>`
+/// PCM resampled to `target_sample_rate`, backed by a bounded `(path, len, mtime, sample_rate)` cache.
+pub fn decode_audio_file_to_mono_pcm(
+    path: &Path,
+    target_sample_rate: u32,
+) -> Result<Arc<[f32]>, EngineError> {
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&target_sample_rate) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(
+            target_sample_rate,
+        )));
+    }
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        EngineError::AudioDecode(format!("failed to stat '{}': {err}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(EngineError::AudioDecode(format!(
+            "'{}' is not a regular audio file",
+            path.display()
+        )));
+    }
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos());
+    let cache_key = CustomPadCacheKey {
+        path: path.to_path_buf(),
+        file_len: meta.len(),
+        modified_nanos,
+        target_sample_rate,
+    };
+
+    if let Ok(guard) = custom_pad_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Ok(cached);
+    }
+
+    let bytes = std::fs::read(path).map_err(|err| {
+        EngineError::AudioDecode(format!("failed to read '{}': {err}", path.display()))
+    })?;
+    let ext_hint = path.extension().and_then(|e| e.to_str());
+    let (decoded_sr, mono_raw) = decode_audio_bytes_to_mono_f32(bytes, ext_hint, path)?;
+
+    let mono_resampled = if decoded_sr == target_sample_rate {
+        mono_raw
+    } else {
+        let planar_in = vec![mono_raw];
+        let mut out = resample_planar_f32(&planar_in, decoded_sr, target_sample_rate)?;
+        out.pop().unwrap_or_default()
+    };
+
+    if mono_resampled.is_empty() {
+        return Err(EngineError::AudioDecode(format!(
+            "decoded audio '{}' contains zero frames",
+            path.display()
+        )));
+    }
+
+    let pcm: Arc<[f32]> = Arc::from(mono_resampled);
+    if let Ok(mut guard) = custom_pad_cache().lock() {
+        guard.insert(cache_key, Arc::clone(&pcm));
+    }
+    Ok(pcm)
+}
+
+/// Decodes and caches a custom [`DrumPadSample`] for `pad_index` (`0..16`), inheriting the
+/// corresponding default pad's stereo `base_pan` and `is_hihat` choke membership.
+pub fn load_custom_drum_pad_sample(
+    pad_index: usize,
+    path: &Path,
+    target_sample_rate: u32,
+) -> Result<DrumPadSample, EngineError> {
+    let idx = pad_index % DRUM_PAD_COUNT;
+    let default_pad = &default_studio_drum_kit().pads[idx];
+    let samples = decode_audio_file_to_mono_pcm(path, target_sample_rate)?;
+    Ok(DrumPadSample {
+        samples,
+        sample_rate: target_sample_rate as f32,
+        base_pan: default_pad.base_pan,
+        is_hihat: default_pad.is_hihat,
+    })
+}
+
+fn decode_audio_bytes_to_mono_f32(
+    bytes: Vec<u8>,
+    ext_hint: Option<&str>,
+    source_path: &Path,
+) -> Result<(u32, Vec<f32>), EngineError> {
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|err| {
+            EngineError::AudioDecode(format!("probe '{}': {err}", source_path.display()))
+        })?;
+
+    let track = format.default_track(TrackType::Audio).ok_or_else(|| {
+        EngineError::AudioDecode(format!(
+            "no default audio track in '{}'",
+            source_path.display()
+        ))
+    })?;
+    let track_id = track.id;
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| {
+            EngineError::AudioDecode(format!(
+                "missing audio codec parameters in '{}'",
+                source_path.display()
+            ))
+        })?
+        .clone();
+
+    let sample_rate = audio_params.sample_rate.ok_or_else(|| {
+        EngineError::AudioDecode(format!(
+            "missing sample rate in '{}'",
+            source_path.display()
+        ))
+    })?;
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(EngineError::Core(CoreError::InvalidSampleRate(sample_rate)));
+    }
+
+    let raw_channels = audio_params
+        .channels
+        .as_ref()
+        .map(|ch| ch.count())
+        .unwrap_or(0);
+    if raw_channels == 0 {
+        return Err(EngineError::AudioDecode(format!(
+            "audio stream reports 0 channels in '{}'",
+            source_path.display()
+        )));
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .map_err(|err| {
+            EngineError::AudioDecode(format!("decoder '{}': {err}", source_path.display()))
+        })?;
+
+    let mut mono = Vec::new();
+    let mut scratch: Vec<Vec<f32>> = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => {
+                return Err(EngineError::AudioDecode(format!(
+                    "packet '{}': {err}",
+                    source_path.display()
+                )));
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                decoded.copy_to_vecs_planar(&mut scratch);
+                let active_channels = scratch.len();
+                if active_channels == 0 {
+                    continue;
+                }
+                let frame_count = scratch.iter().map(Vec::len).min().unwrap_or(0);
+                if frame_count == 0 {
+                    continue;
+                }
+                mono.reserve(frame_count);
+                if active_channels == 1 {
+                    for &s in &scratch[0][..frame_count] {
+                        mono.push(sanitize_control_f32(s));
+                    }
+                } else {
+                    let inv_ch = 1.0_f32 / (active_channels as f32);
+                    for frame in 0..frame_count {
+                        let mut sum = 0.0_f32;
+                        for ch in &scratch {
+                            sum += sanitize_control_f32(ch[frame]);
+                        }
+                        mono.push(sanitize_control_f32(sum * inv_ch));
+                    }
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(err) => {
+                return Err(EngineError::AudioDecode(format!(
+                    "decode '{}': {err}",
+                    source_path.display()
+                )));
+            }
+        }
+    }
+
+    if mono.is_empty() {
+        return Err(EngineError::AudioDecode(format!(
+            "decoded audio '{}' contains zero frames",
+            source_path.display()
+        )));
+    }
+
+    Ok((sample_rate, mono))
 }

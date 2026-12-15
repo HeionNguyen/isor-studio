@@ -77,6 +77,7 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/refs/serde_json-1.0.154.md`](docs/refs/serde_json-1.0.154.md) — Verified `serde_json = "1.0.154"` `Value`/`Map` (`JsonObject`) helpers and MCP tool argument/result encoding.
 - [`docs/refs/clap-4.6.10.md`](docs/refs/clap-4.6.10.md) — Verified `clap = "4.6.10"` (`derive`, `env`) global flag & `ValueEnum` patterns for `ISOR_SESSION_SOCKET` and `ISOR_CREW_ROLE`.
 - [`docs/refs/agent-client-protocol-5.8.0.md`](docs/refs/agent-client-protocol-5.8.0.md) — Verified `agent-client-protocol = "5.8.0"` (`Send + 'static` `Client.v1()` / `Agent.v1()`, `ByteStreams` stdio `tokio-util/compat`, scoped `McpServer::Stdio`, non-blocking permission & cancellation dispatch, macOS `killpg` process-group cleanup).
+- [`docs/refs/rusqlite-0.43.0.md`](docs/refs/rusqlite-0.43.0.md) — Verified `rusqlite = "0.43.0"` (`bundled` SQLite `3.54.1`, `SQLITE_ENABLE_FTS5`, `bm25()`, WAL/`NORMAL`/`busy_timeout` PRAGMAs, `Transaction`, `params!`, and zero-panic error handling).
 - [`scripts/repo-gate.sh`](scripts/repo-gate.sh) — Executable DAG boundary, Hard Real-Time Audio & synchronization invariant checks.
 - [`docs/01-PRODUCT-VISION-AND-UX.md`](docs/01-PRODUCT-VISION-AND-UX.md) — MVP scope locks, Single-Window 4-Zone Linear Timeline UX, Musical Diff A/B workflow.
 - [`docs/02-SYSTEM-ARCHITECTURE.md`](docs/02-SYSTEM-ARCHITECTURE.md) — Crate dependency graph, `isor-protocol` contracts, CoreAudio RT graph, 4-Inst/5-FX Core Rack, CLAP/VST3 `shm` sandbox.
@@ -84,4 +85,4 @@ Consult the specification or verified crate reference sheet relevant to the acti
 - [`docs/04-ISOR-FORMAT-AND-SCORE-DSL.md`](docs/04-ISOR-FORMAT-AND-SCORE-DSL.md) — `<name>.isor/` TOML schemas, `IsorScore` symbolic grammar, Groove/Humanizer engine, WAV/FLAC/Stem/MIDI I/O.
 - [`docs/05-ARCHITECTURE-ROADMAP.md`](docs/05-ARCHITECTURE-ROADMAP.md) — Ordered vertical architecture milestones (`Slice 00` – `Slice 12`) across Shared, Backend, and GPUI layers.
 - [`docs/06-DEVELOPMENT-GUIDE.md`](docs/06-DEVELOPMENT-GUIDE.md) — macOS build environment (`sccache`, `cargo-nextest`), headless verification gates, and contributor workflow.
-- [`CHANGELOG.md`](CHANGELOG.md) — Chronological engineering changelog across vertical architecture slices (`Slice 00` – `Slice 08`).
+- [`CHANGELOG.md`](CHANGELOG.md) — Chronological engineering changelog across vertical architecture slices (`Slice 00` – `Slice 09`).

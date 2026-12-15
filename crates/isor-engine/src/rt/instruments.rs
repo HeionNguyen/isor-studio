@@ -1,10 +1,9 @@
 //! Real-time 4-Instrument Core Rack engines (`IsorDrum`, `IsorKeys`, `IsorPoly`, `IsorLoop`)
 //! executing with `0` heap allocations, `0` deallocations, `0` locks, and `NaN`/`Inf` immunity.
 
-use core::f32::consts::{FRAC_PI_2, PI, TAU};
 use crate::compiler::constant_power_pan;
 use crate::dsp_tables::{
-    DRUM_PAD_COUNT, LoopAudioBuffer, SfzLoopMode, SfzRegion, StudioDrumKit,
+    DRUM_PAD_COUNT, DrumPadSample, LoopAudioBuffer, SfzLoopMode, SfzRegion, StudioDrumKit,
     default_studio_drum_kit, map_midi_note_to_drum_pad,
 };
 use crate::rt::dsp::{
@@ -13,6 +12,7 @@ use crate::rt::dsp::{
     rt_db_to_linear, sample_hermite_clamped, sample_linear_looped, sanitize_rt,
 };
 use crate::rt::synth::MIDI_CHANNEL_COUNT;
+use core::f32::consts::{FRAC_PI_2, PI, TAU};
 use isor_protocol::LiveMidiMessage;
 
 /// Maximum simultaneous drum voices in [`IsorDrum`] (extra headroom so choked hi-hats ramp down cleanly without voice theft clicks).
@@ -99,10 +99,12 @@ impl DrumVoice {
     }
 }
 
-/// 16-pad deterministic studio drum sampler with anti-click hi-hat choke groups (`1..=8`).
+/// 16-pad deterministic studio drum sampler with optional per-pad custom PCM overrides
+/// and anti-click hi-hat choke groups (`1..=8`).
 #[derive(Clone, Debug)]
 pub struct IsorDrum {
     kit: &'static StudioDrumKit,
+    custom_pads: [Option<DrumPadSample>; DRUM_PAD_COUNT],
     params: IsorDrumParams,
     voices: [DrumVoice; MAX_DRUM_VOICES],
     channel_bend_ratio: [f32; MIDI_CHANNEL_COUNT],
@@ -124,17 +126,31 @@ pub struct IsorDrum {
 impl IsorDrum {
     #[must_use]
     pub fn new(sample_rate: u32, params: IsorDrumParams) -> Self {
+        Self::with_custom_pads(sample_rate, params, [const { None }; DRUM_PAD_COUNT])
+    }
+
+    #[must_use]
+    pub fn with_custom_pads(
+        sample_rate: u32,
+        params: IsorDrumParams,
+        custom_pads: [Option<DrumPadSample>; DRUM_PAD_COUNT],
+    ) -> Self {
         let kit = default_studio_drum_kit();
         let hat_cg = params.hat_choke_group.min(8);
         let mut pad_choke_groups = [0_u8; DRUM_PAD_COUNT];
-        for (idx, pad) in kit.pads.iter().enumerate() {
-            if pad.is_hihat {
+        for (idx, default_pad) in kit.pads.iter().enumerate() {
+            let is_hihat = match &custom_pads[idx] {
+                Some(custom) => custom.is_hihat,
+                None => default_pad.is_hihat,
+            };
+            if is_hihat {
                 pad_choke_groups[idx] = hat_cg;
             }
         }
 
         let mut drum = Self {
             kit,
+            custom_pads,
             params,
             voices: [DrumVoice::IDLE; MAX_DRUM_VOICES],
             channel_bend_ratio: [1.0; MIDI_CHANNEL_COUNT],
@@ -154,6 +170,21 @@ impl IsorDrum {
         };
         drum.recompute_coeffs();
         drum
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_custom_pad(&self, pad_index: usize) -> bool {
+        pad_index < DRUM_PAD_COUNT && self.custom_pads[pad_index].is_some()
+    }
+
+    #[inline]
+    fn pad_sample(&self, pad_index: usize) -> &DrumPadSample {
+        let idx = pad_index % DRUM_PAD_COUNT;
+        match &self.custom_pads[idx] {
+            Some(custom) => custom,
+            None => &self.kit.pads[idx],
+        }
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
@@ -223,13 +254,11 @@ impl IsorDrum {
             .set_coeffs(SvfResponse::LowPass, sr, lpf_hz, 0.707_106_77, 0.0);
         self.hpf
             .set_coeffs(SvfResponse::HighPass, sr, hpf_hz, 0.707_106_77, 0.0);
-        self.output_gain = rt_db_to_linear(
-            if p.level_db.is_finite() {
-                p.level_db.clamp(-36.0, 18.0)
-            } else {
-                0.0
-            },
-        );
+        self.output_gain = rt_db_to_linear(if p.level_db.is_finite() {
+            p.level_db.clamp(-36.0, 18.0)
+        } else {
+            0.0
+        });
     }
 
     #[must_use]
@@ -249,9 +278,8 @@ impl IsorDrum {
         for v in &prev.voices {
             if v.is_active() && v.is_live && dst < MAX_DRUM_VOICES {
                 let mut copied = *v;
-                let pad = &self.kit.pads[(copied.pad_index as usize) % DRUM_PAD_COUNT];
-                copied.base_step =
-                    f64::from(pad.sample_rate / self.sample_rate) * self.pitch_ratio;
+                let pad = self.pad_sample(copied.pad_index as usize);
+                copied.base_step = f64::from(pad.sample_rate / self.sample_rate) * self.pitch_ratio;
                 self.voices[dst] = copied;
                 self.next_age = self.next_age.max(copied.age.saturating_add(1));
                 dst += 1;
@@ -285,7 +313,7 @@ impl IsorDrum {
         let age = self.next_age;
         self.next_age = self.next_age.wrapping_add(1).max(1);
 
-        let pad = &self.kit.pads[pad_idx];
+        let pad = self.pad_sample(pad_idx);
         let spread = if self.params.pan_spread.is_finite() {
             self.params.pan_spread.clamp(0.0, 1.0)
         } else {
@@ -373,11 +401,17 @@ impl IsorDrum {
         out_l[..frames].fill(0.0);
         out_r[..frames].fill(0.0);
 
+        let kit_pads = &self.kit.pads;
+        let custom_pads = &self.custom_pads;
         for v in &mut self.voices {
             if !v.is_active() {
                 continue;
             }
-            let pad = &self.kit.pads[(v.pad_index as usize) % DRUM_PAD_COUNT];
+            let pad_idx = (v.pad_index as usize) % DRUM_PAD_COUNT;
+            let pad = match &custom_pads[pad_idx] {
+                Some(custom) => custom,
+                None => &kit_pads[pad_idx],
+            };
             let pcm = &pad.samples;
             let pcm_len = pcm.len() as f64;
             let bend = f64::from(self.channel_bend_ratio[(v.channel & 0x0F) as usize]);
@@ -621,13 +655,11 @@ impl IsorKeys {
         } else {
             0.6
         };
-        self.output_gain = rt_db_to_linear(
-            if p.level_db.is_finite() {
-                p.level_db.clamp(-36.0, 18.0)
-            } else {
-                0.0
-            },
-        );
+        self.output_gain = rt_db_to_linear(if p.level_db.is_finite() {
+            p.level_db.clamp(-36.0, 18.0)
+        } else {
+            0.0
+        });
     }
 
     #[must_use]
@@ -720,23 +752,25 @@ impl IsorKeys {
         let p = self.params;
 
         // Combine `.sfz` region `ampeg_*` with rack parameter overrides/ratios.
-        let atk_s = reg.ampeg_attack_s.map_or(
-            p.attack_ms.clamp(0.5, 5_000.0) * 0.001,
-            |ra| (ra * (p.attack_ms.clamp(0.5, 5_000.0) / 4.0)).clamp(0.0004, 10.0),
-        );
+        let atk_s = reg
+            .ampeg_attack_s
+            .map_or(p.attack_ms.clamp(0.5, 5_000.0) * 0.001, |ra| {
+                (ra * (p.attack_ms.clamp(0.5, 5_000.0) / 4.0)).clamp(0.0004, 10.0)
+            });
         let hold_samples = (reg.ampeg_hold_s.clamp(0.0, 5.0) * sr) as u32;
-        let dec_s = reg.ampeg_decay_s.map_or(
-            p.decay_ms.clamp(5.0, 12_000.0) * 0.001,
-            |rd| (rd * (p.decay_ms.clamp(5.0, 12_000.0) / 1_400.0)).clamp(0.005, 16.0),
-        );
-        let sus_lvl = reg.ampeg_sustain.map_or(
-            p.sustain.clamp(0.0, 1.0),
-            |rs| (rs * (p.sustain.clamp(0.0, 1.0) / 0.65)).clamp(0.0, 1.0),
-        );
-        let rel_s = reg.ampeg_release_s.map_or(
-            p.release_ms.clamp(5.0, 12_000.0) * 0.001,
-            |rr| (rr * (p.release_ms.clamp(5.0, 12_000.0) / 420.0)).clamp(0.005, 16.0),
-        );
+        let dec_s = reg
+            .ampeg_decay_s
+            .map_or(p.decay_ms.clamp(5.0, 12_000.0) * 0.001, |rd| {
+                (rd * (p.decay_ms.clamp(5.0, 12_000.0) / 1_400.0)).clamp(0.005, 16.0)
+            });
+        let sus_lvl = reg.ampeg_sustain.map_or(p.sustain.clamp(0.0, 1.0), |rs| {
+            (rs * (p.sustain.clamp(0.0, 1.0) / 0.65)).clamp(0.0, 1.0)
+        });
+        let rel_s = reg
+            .ampeg_release_s
+            .map_or(p.release_ms.clamp(5.0, 12_000.0) * 0.001, |rr| {
+                (rr * (p.release_ms.clamp(5.0, 12_000.0) / 420.0)).clamp(0.005, 16.0)
+            });
 
         let atk_samples = (atk_s * sr).max(4.0);
         let dec_samples = (dec_s * sr).max(8.0);
@@ -824,10 +858,7 @@ impl IsorKeys {
         let ch = (channel & 0x0F) as usize;
         let sustain_held = is_live && self.channel_sustain[ch];
         for v in &mut self.voices {
-            if v.is_active()
-                && v.is_live == is_live
-                && v.channel == (ch as u8)
-                && v.pitch == pitch
+            if v.is_active() && v.is_live == is_live && v.channel == (ch as u8) && v.pitch == pitch
             {
                 if let Some(reg) = self.regions.get(v.region_idx)
                     && matches!(reg.loop_mode, SfzLoopMode::OneShot)
@@ -1292,13 +1323,11 @@ impl IsorPoly {
         }
 
         self.recompute_lfo_increments();
-        self.output_gain = rt_db_to_linear(
-            if p.level_db.is_finite() {
-                p.level_db.clamp(-36.0, 18.0)
-            } else {
-                0.0
-            },
-        );
+        self.output_gain = rt_db_to_linear(if p.level_db.is_finite() {
+            p.level_db.clamp(-36.0, 18.0)
+        } else {
+            0.0
+        });
     }
 
     #[must_use]
@@ -1403,10 +1432,7 @@ impl IsorPoly {
         let ch = (channel & 0x0F) as usize;
         let sustain_held = is_live && self.channel_sustain[ch];
         for v in &mut self.voices {
-            if v.is_active()
-                && v.is_live == is_live
-                && v.channel == (ch as u8)
-                && v.pitch == pitch
+            if v.is_active() && v.is_live == is_live && v.channel == (ch as u8) && v.pitch == pitch
             {
                 if sustain_held {
                     v.sustained = true;
@@ -1594,11 +1620,15 @@ impl IsorPoly {
                 if !v.is_active() {
                     continue;
                 }
-                let amp_e = v.amp_env.tick(self.amp_atk_inc, self.amp_dec_dec, self.amp_sus);
+                let amp_e = v
+                    .amp_env
+                    .tick(self.amp_atk_inc, self.amp_dec_dec, self.amp_sus);
                 if !v.amp_env.is_active() {
                     break;
                 }
-                let filt_e = v.filt_env.tick(self.filt_atk_inc, self.filt_dec_dec, self.filt_sus);
+                let filt_e = v
+                    .filt_env
+                    .tick(self.filt_atk_inc, self.filt_dec_dec, self.filt_sus);
 
                 let bend = self.channel_bend_ratio[(v.channel & 0x0F) as usize];
                 let voice_hz = v.base_hz * bend * vibrato_ratio;
@@ -1870,13 +1900,11 @@ impl IsorLoop {
         } else {
             1.0
         };
-        self.output_gain = rt_db_to_linear(
-            if p.level_db.is_finite() {
-                p.level_db.clamp(-36.0, 18.0)
-            } else {
-                0.0
-            },
-        );
+        self.output_gain = rt_db_to_linear(if p.level_db.is_finite() {
+            p.level_db.clamp(-36.0, 18.0)
+        } else {
+            0.0
+        });
     }
 
     #[must_use]
@@ -1944,10 +1972,7 @@ impl IsorLoop {
         let ch = (channel & 0x0F) as usize;
         let sustain_held = is_live && self.channel_sustain[ch];
         for v in &mut self.voices {
-            if v.is_active()
-                && v.is_live == is_live
-                && v.channel == (ch as u8)
-                && v.pitch == pitch
+            if v.is_active() && v.is_live == is_live && v.channel == (ch as u8) && v.pitch == pitch
             {
                 if sustain_held {
                     v.sustained = true;

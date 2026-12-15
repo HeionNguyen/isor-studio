@@ -8,18 +8,20 @@ use isor_core::{DEFAULT_SAMPLE_RATE, RevisionId, SamplePos};
 use isor_protocol::{
     AbSlot, AcpHarnessKind, ActionPill, ActionPillId, ActionPillTarget, AtomicTelemetryBank,
     AudioClipSnapshot, BackendEvent, CrewChatRequest, CrewRole, CrewTurnEvent,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, EngineBridge, EngineTelemetrySnapshot, ExportFormat, ExportJob,
-    FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage, JobStatus, LiveMidiMessage,
-    MAX_TELEMETRY_TRACKS, McpMutationResult, McpToolId, PreviewAcousticUpdate, ProjectCommand,
-    ProtocolError, QuickChoicePrompt, QuickChoiceReply, RealtimeTelemetryReader,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DecodedAudioBuffer, EngineBridge, EngineTelemetrySnapshot,
+    ExportFormat, ExportJob, FormatError, ImportJob, JobId, JobKind, JobProgress, JobStage,
+    JobStatus, LiveMidiMessage, MAX_TELEMETRY_TRACKS, McpMutationResult, McpToolId,
+    PreviewAcousticUpdate, ProjectCommand, ProtocolError, QuickChoicePrompt, QuickChoiceReply,
+    RealtimeTelemetryReader, SampleAuditionState, SampleCatalogState, SampleSearchResponse,
     SessionViewSnapshot, SieveAcousticAlert, StereoPeakRms, StudioBackendHandle, TransportMeta,
     TurnId, async_channel, format_stem_filename, validate_role_isor_write_path,
 };
 
 use crate::error::SessionError;
 use crate::media::{
-    compute_export_window, encode_flac_24bit_stereo, encode_wav_stereo,
-    export_session_to_smf_format1, import_audio_file, import_smf_bytes_to_clip,
+    compute_export_window, decode_audio_bytes_to_planar_f32, encode_flac_24bit_stereo,
+    encode_wav_stereo, export_session_to_smf_format1, import_audio_file, import_smf_bytes_to_clip,
+    resample_planar_f32,
 };
 use crate::persistence::{
     atomic_write_file, load_isor_folder, persist_audio_asset_to_project, save_isor_folder,
@@ -253,6 +255,8 @@ struct BackendInner {
     cancelled_turns: VecDeque<Option<TurnId>>,
     crew_turn_events: VecDeque<CrewTurnEvent>,
     latest_acoustic_alerts: Option<(RevisionId, Vec<SieveAcousticAlert>)>,
+    audition_state: SampleAuditionState,
+    last_audition_seq: u64,
 }
 
 /// Atomic state, Action Pill metadata, and optional role-scoped staging path returned by a
@@ -393,6 +397,7 @@ pub struct SessionBackend {
     engine_sync_gate: Arc<Mutex<()>>,
     next_turn_id: Arc<AtomicU64>,
     next_action_pill_id: Arc<AtomicU64>,
+    next_audition_seq: Arc<AtomicU64>,
     inner: Arc<Mutex<BackendInner>>,
 }
 
@@ -486,6 +491,7 @@ impl SessionBackend {
             engine_sync_gate,
             next_turn_id: Arc::new(AtomicU64::new(1)),
             next_action_pill_id: Arc::new(AtomicU64::new(1)),
+            next_audition_seq: Arc::new(AtomicU64::new(0)),
             inner: Arc::new(Mutex::new(BackendInner {
                 store,
                 subscribers: Vec::new(),
@@ -498,6 +504,8 @@ impl SessionBackend {
                 cancelled_turns: VecDeque::new(),
                 crew_turn_events: VecDeque::new(),
                 latest_acoustic_alerts: None,
+                audition_state: SampleAuditionState::stopped(),
+                last_audition_seq: 0,
             })),
         }
     }
@@ -673,6 +681,35 @@ impl SessionBackend {
     pub fn emit_turn_completed(&self, turn_id: TurnId) {
         let mut guard = lock_unpoisoned(&self.inner);
         Self::broadcast(&mut guard, BackendEvent::TurnCompleted { turn_id });
+    }
+
+    /// Returns the most recently broadcast one-shot [`SampleAuditionState`].
+    #[must_use]
+    pub fn sample_audition_state(&self) -> SampleAuditionState {
+        lock_unpoisoned(&self.inner).audition_state.clone()
+    }
+
+    /// Broadcasts [`BackendEvent::SampleCatalogUpdated`] via `force_send` inside the state lock.
+    pub fn emit_sample_catalog_updated(&self, state: SampleCatalogState) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
+    }
+
+    /// Broadcasts [`BackendEvent::SampleSearchResults`] via `force_send` inside the state lock.
+    pub fn emit_sample_search_results(&self, response: SampleSearchResponse) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        Self::broadcast(&mut guard, BackendEvent::SampleSearchResults(response));
+    }
+
+    /// Updates tracked audition state and broadcasts [`BackendEvent::SampleAuditionStateChanged`]
+    /// via `force_send` inside the state lock, advancing the monotonic audition sequence watermark
+    /// so in-flight older audition commands cannot clobber this state.
+    pub fn emit_sample_audition_state(&self, state: SampleAuditionState) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let audition_seq = self.allocate_audition_seq();
+        guard.last_audition_seq = guard.last_audition_seq.max(audition_seq);
+        guard.audition_state = state.clone();
+        Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
     }
 
     #[must_use]
@@ -1581,6 +1618,94 @@ impl SessionBackend {
         Ok(())
     }
 
+    fn allocate_audition_seq(&self) -> u64 {
+        self.next_audition_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn commit_audition_state_if_newer(
+        &self,
+        audition_seq: u64,
+        state: SampleAuditionState,
+    ) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if audition_seq > guard.last_audition_seq {
+            guard.last_audition_seq = audition_seq;
+            guard.audition_state = state.clone();
+            Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_audition_sample(
+        &self,
+        sample_id: Option<String>,
+        path: PathBuf,
+        gain_db: f32,
+    ) -> Result<(), ProtocolError> {
+        let playing_state = SampleAuditionState::playing(sample_id, path.clone(), None, gain_db)?;
+
+        let raw_bytes = fs::read(&path).map_err(|source| SessionError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let ext_hint = path.extension().and_then(|e| e.to_str());
+        let decoded_planar =
+            decode_audio_bytes_to_planar_f32(raw_bytes, ext_hint, &path, None, None)?;
+
+        let target_sample_rate = self.telemetry().sample_rate().max(1);
+        let final_planar = if decoded_planar.sample_rate != target_sample_rate {
+            resample_planar_f32(
+                &decoded_planar.planar,
+                decoded_planar.sample_rate,
+                target_sample_rate,
+            )?
+        } else {
+            decoded_planar.planar
+        };
+
+        let decoded_buffer = if decoded_planar.channels == 1 {
+            let mono = final_planar.into_iter().next().unwrap_or_default();
+            Arc::new(DecodedAudioBuffer::new_mono(target_sample_rate, mono)?)
+        } else {
+            let mut iter = final_planar.into_iter();
+            let left = iter.next().unwrap_or_default();
+            let right = iter.next().unwrap_or_else(|| left.clone());
+            Arc::new(DecodedAudioBuffer::new_stereo(
+                target_sample_rate,
+                left,
+                right,
+            )?)
+        };
+
+        let audition_seq = {
+            let _sync_guard = lock_unpoisoned(&self.engine_sync_gate);
+            if let Some(ref bridge) = self.engine_bridge {
+                bridge.trigger_sample_audition(decoded_buffer, playing_state.gain_db)?;
+            }
+            self.allocate_audition_seq()
+        };
+
+        self.commit_audition_state_if_newer(audition_seq, playing_state);
+        Ok(())
+    }
+
+    fn handle_stop_sample_audition(&self) -> Result<(), ProtocolError> {
+        let audition_seq = {
+            let _sync_guard = lock_unpoisoned(&self.engine_sync_gate);
+            if let Some(ref bridge) = self.engine_bridge {
+                bridge.stop_sample_audition()?;
+            }
+            self.allocate_audition_seq()
+        };
+
+        self.commit_audition_state_if_newer(audition_seq, SampleAuditionState::stopped());
+        Ok(())
+    }
+
     fn execute_engine_sync(&self, plan: EngineSyncPlan) -> Result<(), ProtocolError> {
         let Some(ref bridge) = self.engine_bridge else {
             return Ok(());
@@ -1725,6 +1850,24 @@ impl StudioBackendHandle for SessionBackend {
                 guard.cancelled_turns.push_back(turn_id);
                 return Ok(());
             }
+            ProjectCommand::AuditionSample {
+                sample_id,
+                path,
+                gain_db,
+            } => {
+                return self.handle_audition_sample(sample_id, path, gain_db);
+            }
+            ProjectCommand::StopSampleAudition => {
+                return self.handle_stop_sample_audition();
+            }
+            catalog_cmd @ (ProjectCommand::AddSampleFolder { .. }
+            | ProjectCommand::RemoveSampleFolder { .. }
+            | ProjectCommand::RescanSampleCatalog { .. }
+            | ProjectCommand::QuerySampleCatalog(_)) => {
+                let mut guard = lock_unpoisoned(&self.inner);
+                let _ = guard.store.apply_command(catalog_cmd)?;
+                return Ok(());
+            }
             other => {
                 let (plan, sync_guard) = {
                     let mut guard = lock_unpoisoned(&self.inner);
@@ -1858,17 +2001,128 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
         | ProjectCommand::SaveProject { .. }
         | ProjectCommand::SetAcpHarness(_)
         | ProjectCommand::SelectQuickChoice(_)
-        | ProjectCommand::CancelCrewTurn { .. } => CommandSyncFlags {
+        | ProjectCommand::CancelCrewTurn { .. }
+        | ProjectCommand::AddSampleFolder { .. }
+        | ProjectCommand::RemoveSampleFolder { .. }
+        | ProjectCommand::RescanSampleCatalog { .. }
+        | ProjectCommand::QuerySampleCatalog(_)
+        | ProjectCommand::AuditionSample { .. }
+        | ProjectCommand::StopSampleAudition => CommandSyncFlags {
             updates_graphs: false,
             updates_transport: false,
             updates_ab_slot: false,
             seek_pos: None,
         },
+        ProjectCommand::SetDrumPadSample { .. } | ProjectCommand::ClearDrumPadSample { .. } => {
+            CommandSyncFlags {
+                updates_graphs: true,
+                updates_transport: false,
+                updates_ab_slot: false,
+                seek_pos: None,
+            }
+        }
         _ => CommandSyncFlags {
             updates_graphs: true,
             updates_transport: false,
             updates_ab_slot: false,
             seek_pos: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_events(
+        rx: &isor_protocol::async_channel::Receiver<BackendEvent>,
+    ) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn emit_sample_audition_state_advances_sequence_watermark_and_rejects_stale_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = SessionBackend::new(SessionState::default());
+        let rx = backend.subscribe_events();
+        let _ = drain_events(&rx);
+
+        // Simulate an in-flight audition/stop handler that already allocated its sequence
+        // number under `engine_sync_gate` before releasing `engine_sync_gate` and waiting
+        // to acquire `self.inner`.
+        let stale_seq = backend.allocate_audition_seq();
+        assert_eq!(stale_seq, 1);
+
+        let manual_playing = SampleAuditionState::playing(
+            Some("smp-manual".to_owned()),
+            PathBuf::from("/samples/manual_kick.wav"),
+            Some(Arc::from("Manual Kick")),
+            -1.5,
+        )?;
+        backend.emit_sample_audition_state(manual_playing.clone());
+
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 2);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 2);
+        assert_eq!(backend.sample_audition_state(), manual_playing);
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(
+                manual_playing.clone()
+            )]
+        );
+
+        // Stale handler from `stale_seq` (1 < 2) must not clobber state or emit an event.
+        let stale_playing = SampleAuditionState::playing(
+            Some("smp-stale".to_owned()),
+            PathBuf::from("/samples/stale_snare.wav"),
+            Some(Arc::from("Stale Snare")),
+            -4.0,
+        )?;
+        assert!(!backend.commit_audition_state_if_newer(stale_seq, stale_playing));
+        assert!(!backend.commit_audition_state_if_newer(stale_seq, SampleAuditionState::stopped()));
+        // Strict monotonicity: equal sequence watermark (2 == 2) must also be rejected.
+        assert!(!backend.commit_audition_state_if_newer(2, SampleAuditionState::stopped()));
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 2);
+        assert_eq!(backend.sample_audition_state(), manual_playing);
+        assert!(drain_events(&rx).is_empty());
+
+        // A genuinely newer audition command allocates seq 3 (> 2) and commits cleanly.
+        backend.send_command(ProjectCommand::StopSampleAudition)?;
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 3);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 3);
+        assert_eq!(
+            backend.sample_audition_state(),
+            SampleAuditionState::stopped()
+        );
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(
+                SampleAuditionState::stopped()
+            )]
+        );
+
+        // A subsequent `emit_sample_audition_state` advances the watermark to 4 so
+        // another earlier sequence (3) cannot overwrite it either.
+        let second_manual = SampleAuditionState::playing(
+            Some("smp-manual-2".to_owned()),
+            PathBuf::from("/samples/manual_hat.wav"),
+            Some(Arc::from("Manual Hat")),
+            0.0,
+        )?;
+        backend.emit_sample_audition_state(second_manual.clone());
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 4);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 4);
+        assert!(!backend.commit_audition_state_if_newer(3, SampleAuditionState::stopped()));
+        assert_eq!(backend.sample_audition_state(), second_manual);
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(second_manual)]
+        );
+
+        Ok(())
     }
 }
