@@ -702,9 +702,12 @@ impl SessionBackend {
     }
 
     /// Updates tracked audition state and broadcasts [`BackendEvent::SampleAuditionStateChanged`]
-    /// via `force_send` inside the state lock.
+    /// via `force_send` inside the state lock, advancing the monotonic audition sequence watermark
+    /// so in-flight older audition commands cannot clobber this state.
     pub fn emit_sample_audition_state(&self, state: SampleAuditionState) {
         let mut guard = lock_unpoisoned(&self.inner);
+        let audition_seq = self.allocate_audition_seq();
+        guard.last_audition_seq = guard.last_audition_seq.max(audition_seq);
         guard.audition_state = state.clone();
         Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
     }
@@ -1615,6 +1618,28 @@ impl SessionBackend {
         Ok(())
     }
 
+    fn allocate_audition_seq(&self) -> u64 {
+        self.next_audition_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn commit_audition_state_if_newer(
+        &self,
+        audition_seq: u64,
+        state: SampleAuditionState,
+    ) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        if audition_seq > guard.last_audition_seq {
+            guard.last_audition_seq = audition_seq;
+            guard.audition_state = state.clone();
+            Self::broadcast(&mut guard, BackendEvent::SampleAuditionStateChanged(state));
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_audition_sample(
         &self,
         sample_id: Option<String>,
@@ -1661,20 +1686,10 @@ impl SessionBackend {
             if let Some(ref bridge) = self.engine_bridge {
                 bridge.trigger_sample_audition(decoded_buffer, playing_state.gain_db)?;
             }
-            self.next_audition_seq
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1)
+            self.allocate_audition_seq()
         };
 
-        let mut guard = lock_unpoisoned(&self.inner);
-        if audition_seq >= guard.last_audition_seq {
-            guard.last_audition_seq = audition_seq;
-            guard.audition_state = playing_state.clone();
-            Self::broadcast(
-                &mut guard,
-                BackendEvent::SampleAuditionStateChanged(playing_state),
-            );
-        }
+        self.commit_audition_state_if_newer(audition_seq, playing_state);
         Ok(())
     }
 
@@ -1684,21 +1699,10 @@ impl SessionBackend {
             if let Some(ref bridge) = self.engine_bridge {
                 bridge.stop_sample_audition()?;
             }
-            self.next_audition_seq
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1)
+            self.allocate_audition_seq()
         };
 
-        let stopped = SampleAuditionState::stopped();
-        let mut guard = lock_unpoisoned(&self.inner);
-        if audition_seq >= guard.last_audition_seq {
-            guard.last_audition_seq = audition_seq;
-            guard.audition_state = stopped.clone();
-            Self::broadcast(
-                &mut guard,
-                BackendEvent::SampleAuditionStateChanged(stopped),
-            );
-        }
+        self.commit_audition_state_if_newer(audition_seq, SampleAuditionState::stopped());
         Ok(())
     }
 
@@ -2023,5 +2027,102 @@ fn classify_command(cmd: &ProjectCommand) -> CommandSyncFlags {
             updates_ab_slot: false,
             seek_pos: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_events(
+        rx: &isor_protocol::async_channel::Receiver<BackendEvent>,
+    ) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    fn emit_sample_audition_state_advances_sequence_watermark_and_rejects_stale_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = SessionBackend::new(SessionState::default());
+        let rx = backend.subscribe_events();
+        let _ = drain_events(&rx);
+
+        // Simulate an in-flight audition/stop handler that already allocated its sequence
+        // number under `engine_sync_gate` before releasing `engine_sync_gate` and waiting
+        // to acquire `self.inner`.
+        let stale_seq = backend.allocate_audition_seq();
+        assert_eq!(stale_seq, 1);
+
+        let manual_playing = SampleAuditionState::playing(
+            Some("smp-manual".to_owned()),
+            PathBuf::from("/samples/manual_kick.wav"),
+            Some(Arc::from("Manual Kick")),
+            -1.5,
+        )?;
+        backend.emit_sample_audition_state(manual_playing.clone());
+
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 2);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 2);
+        assert_eq!(backend.sample_audition_state(), manual_playing);
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(
+                manual_playing.clone()
+            )]
+        );
+
+        // Stale handler from `stale_seq` (1 < 2) must not clobber state or emit an event.
+        let stale_playing = SampleAuditionState::playing(
+            Some("smp-stale".to_owned()),
+            PathBuf::from("/samples/stale_snare.wav"),
+            Some(Arc::from("Stale Snare")),
+            -4.0,
+        )?;
+        assert!(!backend.commit_audition_state_if_newer(stale_seq, stale_playing));
+        assert!(!backend.commit_audition_state_if_newer(stale_seq, SampleAuditionState::stopped()));
+        // Strict monotonicity: equal sequence watermark (2 == 2) must also be rejected.
+        assert!(!backend.commit_audition_state_if_newer(2, SampleAuditionState::stopped()));
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 2);
+        assert_eq!(backend.sample_audition_state(), manual_playing);
+        assert!(drain_events(&rx).is_empty());
+
+        // A genuinely newer audition command allocates seq 3 (> 2) and commits cleanly.
+        backend.send_command(ProjectCommand::StopSampleAudition)?;
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 3);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 3);
+        assert_eq!(
+            backend.sample_audition_state(),
+            SampleAuditionState::stopped()
+        );
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(
+                SampleAuditionState::stopped()
+            )]
+        );
+
+        // A subsequent `emit_sample_audition_state` advances the watermark to 4 so
+        // another earlier sequence (3) cannot overwrite it either.
+        let second_manual = SampleAuditionState::playing(
+            Some("smp-manual-2".to_owned()),
+            PathBuf::from("/samples/manual_hat.wav"),
+            Some(Arc::from("Manual Hat")),
+            0.0,
+        )?;
+        backend.emit_sample_audition_state(second_manual.clone());
+        assert_eq!(backend.next_audition_seq.load(Ordering::Acquire), 4);
+        assert_eq!(lock_unpoisoned(&backend.inner).last_audition_seq, 4);
+        assert!(!backend.commit_audition_state_if_newer(3, SampleAuditionState::stopped()));
+        assert_eq!(backend.sample_audition_state(), second_manual);
+        assert_eq!(
+            drain_events(&rx),
+            vec![BackendEvent::SampleAuditionStateChanged(second_manual)]
+        );
+
+        Ok(())
     }
 }
