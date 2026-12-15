@@ -1125,14 +1125,20 @@ impl LushReverbBuffers {
 
 const RUBATO_CHUNK_SIZE: usize = 1_024;
 const MAX_CUSTOM_PAD_CACHE_ENTRIES: usize = 256;
+const MAX_CONTROL_SAMPLE_ABS: f32 = 16.0;
 
 #[inline]
 fn sanitize_control_f32(sample: f32) -> f32 {
     if sample.is_finite() {
-        sample.clamp(-16.0, 16.0)
+        sample.clamp(-MAX_CONTROL_SAMPLE_ABS, MAX_CONTROL_SAMPLE_ABS)
     } else {
         0.0
     }
+}
+
+#[inline]
+fn needs_control_sanitize(sample: f32) -> bool {
+    !sample.is_finite() || sample.abs() > MAX_CONTROL_SAMPLE_ABS
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1195,21 +1201,36 @@ pub fn resample_planar_f32(
     }
 
     let channels = planar_in.len();
-    if channels == 0 || sr_in == sr_out {
-        return Ok(planar_in
-            .iter()
-            .map(|ch| ch.iter().copied().map(sanitize_control_f32).collect())
-            .collect());
-    }
-    let input_len = planar_in[0].len();
-    if input_len == 0 {
-        return Ok(vec![Vec::new(); channels]);
-    }
+    let Some(first_channel) = planar_in.first() else {
+        return Ok(Vec::new());
+    };
+    let input_len = first_channel.len();
     if planar_in.iter().any(|ch| ch.len() != input_len) {
         return Err(EngineError::AudioDecode(
             "planar channels have mismatched frame lengths".to_owned(),
         ));
     }
+    if input_len == 0 {
+        return Ok(vec![Vec::new(); channels]);
+    }
+    if sr_in == sr_out {
+        return Ok(planar_in
+            .iter()
+            .map(|ch| ch.iter().copied().map(sanitize_control_f32).collect())
+            .collect());
+    }
+
+    let sanitized_input = planar_in
+        .iter()
+        .flat_map(|ch| ch.iter().copied())
+        .any(needs_control_sanitize)
+        .then(|| {
+            planar_in
+                .iter()
+                .map(|ch| ch.iter().copied().map(sanitize_control_f32).collect())
+                .collect::<Vec<Vec<f32>>>()
+        });
+    let resampler_in = sanitized_input.as_deref().unwrap_or(planar_in);
 
     let (mut planar_out, produced) = match Fft::<f32>::new(
         sr_in as usize,
@@ -1218,7 +1239,7 @@ pub fn resample_planar_f32(
         channels,
         FixedSync::Both,
     ) {
-        Ok(mut resampler) => run_resampler_all(&mut resampler, planar_in, channels, input_len)?,
+        Ok(mut resampler) => run_resampler_all(&mut resampler, resampler_in, channels, input_len)?,
         Err(_) => {
             let ratio = f64::from(sr_out) / f64::from(sr_in);
             let params = SincInterpolationParameters {
@@ -1239,7 +1260,7 @@ pub fn resample_planar_f32(
             .map_err(|err| {
                 EngineError::AudioDecode(format!("failed to construct rubato resampler: {err}"))
             })?;
-            run_resampler_all(&mut resampler, planar_in, channels, input_len)?
+            run_resampler_all(&mut resampler, resampler_in, channels, input_len)?
         }
     };
 
@@ -1310,7 +1331,14 @@ pub fn resample_decoded_audio_buffer(
     }
 
     if Arc::ptr_eq(&buffer.left, &buffer.right) {
-        let planar_in = vec![buffer.left.to_vec()];
+        let planar_in = vec![
+            buffer
+                .left
+                .iter()
+                .copied()
+                .map(sanitize_control_f32)
+                .collect(),
+        ];
         let mut resampled =
             resample_planar_f32(&planar_in, buffer.sample_rate, target_sample_rate)?;
         let mono_vec = resampled.pop().unwrap_or_default();
@@ -1323,7 +1351,20 @@ pub fn resample_decoded_audio_buffer(
         return Ok((Arc::clone(&mono), mono));
     }
 
-    let planar_in = vec![buffer.left.to_vec(), buffer.right.to_vec()];
+    let planar_in = vec![
+        buffer
+            .left
+            .iter()
+            .copied()
+            .map(sanitize_control_f32)
+            .collect(),
+        buffer
+            .right
+            .iter()
+            .copied()
+            .map(sanitize_control_f32)
+            .collect(),
+    ];
     let mut resampled = resample_planar_f32(&planar_in, buffer.sample_rate, target_sample_rate)?;
     if resampled.len() < 2 {
         return Err(EngineError::AudioDecode(
@@ -1355,6 +1396,12 @@ pub fn decode_audio_file_to_mono_pcm(
     let meta = std::fs::metadata(path).map_err(|err| {
         EngineError::AudioDecode(format!("failed to stat '{}': {err}", path.display()))
     })?;
+    if !meta.is_file() {
+        return Err(EngineError::AudioDecode(format!(
+            "'{}' is not a regular audio file",
+            path.display()
+        )));
+    }
     let modified_nanos = meta
         .modified()
         .ok()
