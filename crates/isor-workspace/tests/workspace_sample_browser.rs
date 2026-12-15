@@ -11,23 +11,24 @@ use isor_mixer_ui::{
     DRUM_PAD_GRID_SELECTOR, drum_pad_cell_selector, drum_pad_clear_selector, drum_pad_display_label,
 };
 use isor_protocol::{
-    BackendEvent, CatalogIndexStatus, CrewChatRequest, DEFAULT_DRUM_PAD_LABELS, DRUM_PAD_COUNT,
-    JobId, MockStudioBackend, ProjectCommand, ProtocolError, RealtimeTelemetryReader,
-    SampleCatalogState, SampleCategory, SessionViewSnapshot, SpectralBrightness,
+    BackendEvent, CatalogIndexStatus, CrewChatRequest, DEFAULT_CATALOG_QUERY_LIMIT,
+    DEFAULT_DRUM_PAD_LABELS, DRUM_PAD_COUNT, JobId, MockStudioBackend, ProjectCommand,
+    ProtocolError, RealtimeTelemetryReader, SampleCatalogQuery, SampleCatalogState, SampleCategory,
+    SampleFolderSpec, SampleSearchResponse, SessionViewSnapshot, SpectralBrightness,
     StudioBackendHandle, TrackKind, TrackSnapshot, TurnId, async_channel,
 };
 use isor_workspace::{
     DEFAULT_WORKSPACE_WINDOW_HEIGHT_PX, DEFAULT_WORKSPACE_WINDOW_WIDTH_PX, InspectorTab,
     IsorWorkspace, MAX_SELECTOR_SAMPLE_FOLDERS, MAX_SELECTOR_SAMPLE_RESULTS,
-    SAMPLE_BROWSER_ADD_FOLDER_BTN_SELECTOR, SAMPLE_BROWSER_CATEGORY_ALL_SELECTOR,
-    SAMPLE_BROWSER_FOLDER_INPUT_SELECTOR, SAMPLE_BROWSER_PROGRESS_BAR_SELECTOR,
-    SAMPLE_BROWSER_RESCAN_BTN_SELECTOR, SAMPLE_BROWSER_ROOT_SELECTOR,
-    SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR, SAMPLE_BROWSER_STATUS_SELECTOR,
-    SAMPLE_BROWSER_STOP_AUDITION_BTN_SELECTOR, SAMPLE_BROWSER_TARGET_PAD_NEXT_SELECTOR,
-    SAMPLE_BROWSER_TARGET_PAD_PREV_SELECTOR, SAMPLE_BROWSER_TARGET_PAD_READOUT_SELECTOR,
-    TOP_SAMPLES_BTN_SELECTOR, ToggleSampleBrowser, format_sample_bpm,
-    format_sample_brightness_badge, format_sample_lufs, format_target_pad_label,
-    register_workspace_keybindings, sample_browser_assign_btn_selector,
+    SAMPLE_BROWSER_ADD_FOLDER_BTN_SELECTOR, SAMPLE_BROWSER_CANCEL_RESCAN_BTN_SELECTOR,
+    SAMPLE_BROWSER_CATEGORY_ALL_SELECTOR, SAMPLE_BROWSER_FOLDER_INPUT_SELECTOR,
+    SAMPLE_BROWSER_PROGRESS_BAR_SELECTOR, SAMPLE_BROWSER_RESCAN_BTN_SELECTOR,
+    SAMPLE_BROWSER_ROOT_SELECTOR, SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR,
+    SAMPLE_BROWSER_STATUS_SELECTOR, SAMPLE_BROWSER_STOP_AUDITION_BTN_SELECTOR,
+    SAMPLE_BROWSER_TARGET_PAD_NEXT_SELECTOR, SAMPLE_BROWSER_TARGET_PAD_PREV_SELECTOR,
+    SAMPLE_BROWSER_TARGET_PAD_READOUT_SELECTOR, SampleBrowserState, TOP_SAMPLES_BTN_SELECTOR,
+    ToggleSampleBrowser, format_sample_bpm, format_sample_brightness_badge, format_sample_lufs,
+    format_target_pad_label, register_workspace_keybindings, sample_browser_assign_btn_selector,
     sample_browser_audition_btn_selector, sample_browser_brightness_badge_selector,
     sample_browser_category_selector, sample_browser_drag_handle_selector,
     sample_browser_folder_row_selector, sample_browser_remove_folder_selector,
@@ -777,5 +778,417 @@ fn rescan_early_backend_error_clears_scanning_state_and_surfaces_error(cx: &mut 
                 .map(str::to_owned)
         }),
         Some("persistence I/O error: SQLite catalog read-only filesystem".to_owned())
+    );
+}
+
+#[gpui::test]
+fn sample_browser_focus_restores_on_top_toggle_close_and_timeline_click(cx: &mut TestAppContext) {
+    let initial = build_sample_browser_snapshot();
+    let (_backend, view, vcx) = mount_workspace(cx, initial);
+
+    // 1. Open Sample Browser, focus search input, and close via Zone 1 `[Samples]` button.
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    assert!(view.read_with(vcx, |ws, _| ws.is_sample_browser_open()));
+
+    click_selector(vcx, SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR);
+    assert!(vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    // Space while search input is focused must NOT trigger transport playback.
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+
+    // Clicking `[Samples]` in Zone 1 closes the drawer AND restores focus to `workspace_focus`.
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    assert!(!view.read_with(vcx, |ws, _| ws.is_sample_browser_open()));
+    assert!(!vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    // Workspace keybinding `Space` must immediately toggle playback without stranding focus.
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |ws, _| ws.is_playing()),
+        "Space must toggle playback after closing Sample Browser from [Samples] while search input was focused"
+    );
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+
+    // 2. Re-open Sample Browser, focus folder input, and close via Zone 1 `[Samples]` button.
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    click_selector(vcx, SAMPLE_BROWSER_FOLDER_INPUT_SELECTOR);
+    assert!(vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    assert!(!view.read_with(vcx, |ws, _| ws.is_sample_browser_open()));
+    assert!(!vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |ws, _| ws.is_playing()),
+        "Space must toggle playback after closing Sample Browser from [Samples] while folder input was focused"
+    );
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+
+    // 3. Re-open Sample Browser, focus search input, and click Zone 2 timeline to blur input.
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    click_selector(vcx, SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR);
+    assert!(vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    click_selector(vcx, "zone-2-timeline");
+    assert!(
+        view.read_with(vcx, |ws, _| ws.is_sample_browser_open()),
+        "clicking Zone 2 timeline blurs Sample Browser input without closing the panel"
+    );
+    assert!(!vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |ws, _| ws.is_playing()),
+        "Space must toggle playback after clicking Zone 2 timeline to blur search input"
+    );
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+
+    // 4. Focus folder input and click Zone 2 timeline -> blurs folder input and restores Space.
+    click_selector(vcx, SAMPLE_BROWSER_FOLDER_INPUT_SELECTOR);
+    assert!(vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+    click_selector(vcx, "zone-2-timeline");
+    assert!(!vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |ws, _| ws.is_playing()),
+        "Space must toggle playback after clicking Zone 2 timeline to blur folder input"
+    );
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |ws, _| ws.is_playing()));
+
+    // 5. Defensive guard: even if closed programmatically without window, is_sample_browser_input_focused returns false.
+    click_selector(vcx, SAMPLE_BROWSER_SEARCH_INPUT_SELECTOR);
+    assert!(vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+    view.update(vcx, |ws, cx| ws.close_sample_browser(cx));
+    vcx.run_until_parked();
+    assert!(!vcx.update(|w, app| view.read(app).is_sample_browser_input_focused(w)));
+}
+
+#[gpui::test]
+fn sample_browser_drops_stale_out_of_order_search_results_and_refreshes_on_catalog_updates(
+    cx: &mut TestAppContext,
+) {
+    let initial = build_sample_browser_snapshot();
+    let (backend, view, vcx) = mount_workspace(cx, initial);
+
+    // Capture the mock fixtures before resetting them for scan-completion testing.
+    view.update(vcx, |ws, cx| ws.open_sample_browser(cx));
+    vcx.run_until_parked();
+    let full_fixtures = view.read_with(vcx, |ws, _| ws.sample_browser_state().results.clone());
+    assert_eq!(full_fixtures.len(), 5);
+    let snare_match = full_fixtures
+        .iter()
+        .find(|m| m.sample_id == "mock-snare-crisp")
+        .cloned()
+        .expect("snare fixture");
+    let hihat_match = full_fixtures
+        .iter()
+        .find(|m| m.sample_id == "mock-hihat-bright")
+        .cloned()
+        .expect("hihat fixture");
+
+    // 1. Direct state-level guard: mismatched query text or category returns false without mutating.
+    let mut browser_state = SampleBrowserState::new();
+    browser_state.search_query = "kick".to_owned();
+    browser_state.selected_category = Some(SampleCategory::Kick);
+    let stale_query_resp = SampleSearchResponse::new(
+        SampleCatalogQuery::new(
+            "snare",
+            Some(SampleCategory::Kick),
+            None,
+            None,
+            DEFAULT_CATALOG_QUERY_LIMIT,
+        )
+        .expect("stale query"),
+        vec![snare_match.clone()],
+        120,
+    )
+    .expect("stale response");
+    assert!(!browser_state.apply_search_results(stale_query_resp));
+    assert!(browser_state.results.is_empty());
+
+    let stale_cat_resp = SampleSearchResponse::new(
+        SampleCatalogQuery::new(
+            "kick",
+            Some(SampleCategory::Snare),
+            None,
+            None,
+            DEFAULT_CATALOG_QUERY_LIMIT,
+        )
+        .expect("stale cat query"),
+        vec![snare_match.clone()],
+        120,
+    )
+    .expect("stale cat response");
+    assert!(!browser_state.apply_search_results(stale_cat_resp));
+    assert!(browser_state.results.is_empty());
+
+    // 2. Workspace-level out-of-order response guard: query "kick" -> inject late "snare" and HiHat responses.
+    view.update(vcx, |ws, cx| ws.set_sample_search_query("kick", cx));
+    vcx.run_until_parked();
+    let kick_results = view.read_with(vcx, |ws, _| ws.sample_browser_state().results.clone());
+    assert_eq!(kick_results.len(), 1);
+    assert_eq!(kick_results[0].sample_id, "mock-kick-808");
+
+    let renders_before_stale = view.read_with(vcx, |ws, _| ws.render_count());
+    let late_snare = SampleSearchResponse::new(
+        SampleCatalogQuery::new("snare", None, None, None, DEFAULT_CATALOG_QUERY_LIMIT)
+            .expect("snare query"),
+        vec![snare_match.clone()],
+        900,
+    )
+    .expect("late snare response");
+    backend.emit_sample_search_results(late_snare);
+    let late_hihat = SampleSearchResponse::new(
+        SampleCatalogQuery::new(
+            "kick",
+            Some(SampleCategory::HiHat),
+            None,
+            None,
+            DEFAULT_CATALOG_QUERY_LIMIT,
+        )
+        .expect("hihat query"),
+        vec![hihat_match],
+        850,
+    )
+    .expect("late hihat response");
+    backend.emit_sample_search_results(late_hihat);
+    vcx.run_until_parked();
+
+    let after_stale = view.read_with(vcx, |ws, _| ws.sample_browser_state().results.clone());
+    assert_eq!(
+        after_stale.len(),
+        1,
+        "stale out-of-order responses must not overwrite active query results"
+    );
+    assert_eq!(after_stale[0].sample_id, "mock-kick-808");
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.render_count()),
+        renders_before_stale,
+        "dropped stale SampleSearchResults should not trigger redundant workspace re-renders"
+    );
+
+    // 3. Catalog scan completion refreshes an open Sample Browser automatically.
+    backend.set_mock_catalog_samples(Vec::new());
+    view.update(vcx, |ws, cx| ws.set_sample_search_query("", cx));
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.sample_browser_state().results.is_empty()));
+
+    let added_folder = SampleFolderSpec::new(
+        "folder-001",
+        PathBuf::from("/Users/studio/fresh_kit"),
+        true,
+        0,
+        None,
+    )
+    .expect("valid folder spec");
+    backend.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            vec![added_folder.clone()],
+            CatalogIndexStatus::new(true, None, 0, 5, 0, 0, None).expect("scanning status"),
+        )
+        .expect("scanning state"),
+    );
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |ws, _| ws.sample_browser_state().results.is_empty()));
+
+    // Scan finishes with 5 indexed samples -> open browser auto-queries and populates matches.
+    backend.set_mock_catalog_samples(full_fixtures.clone());
+    let indexed_folder = SampleFolderSpec::new(
+        "folder-001",
+        PathBuf::from("/Users/studio/fresh_kit"),
+        true,
+        5,
+        Some(1_700_000_000_001),
+    )
+    .expect("indexed folder spec");
+    backend.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            vec![indexed_folder],
+            CatalogIndexStatus::new(false, None, 5, 5, 5, 0, None).expect("complete status"),
+        )
+        .expect("complete state"),
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.sample_browser_state().results.len()),
+        5,
+        "completing a background scan must refresh results in an open Sample Browser"
+    );
+
+    // 4. Removing a folder refreshes an open Sample Browser so removed samples disappear.
+    backend.set_mock_catalog_samples(Vec::new());
+    backend.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(false, None, 0, 0, 0, 0, None).expect("empty status"),
+        )
+        .expect("empty state"),
+    );
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |ws, _| ws.sample_browser_state().results.is_empty()),
+        "removing a sample folder must clear stale matches from an open Sample Browser"
+    );
+
+    // 5. Catalog change while closed resets `has_queried_once` so next open fetches fresh results.
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    assert!(!view.read_with(vcx, |ws, _| ws.is_sample_browser_open()));
+    assert!(view.read_with(vcx, |ws, _| ws.sample_browser_state().has_queried_once));
+
+    backend.set_mock_catalog_samples(full_fixtures);
+    backend.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            vec![added_folder],
+            CatalogIndexStatus::new(false, None, 5, 5, 5, 0, None).expect("restored status"),
+        )
+        .expect("restored state"),
+    );
+    vcx.run_until_parked();
+    assert!(
+        !view.read_with(vcx, |ws, _| ws.sample_browser_state().has_queried_once),
+        "catalog update while closed must invalidate cached query state for next open"
+    );
+
+    click_selector(vcx, TOP_SAMPLES_BTN_SELECTOR);
+    assert_eq!(
+        view.read_with(vcx, |ws, _| ws.sample_browser_state().results.len()),
+        5,
+        "re-opening Sample Browser after a background catalog update must fetch fresh matches"
+    );
+}
+
+#[gpui::test]
+fn sample_browser_cancel_button_tracks_only_cancellable_jobs_without_stale_job_id_leak(
+    cx: &mut TestAppContext,
+) {
+    // 1. Direct state-machine test: acknowledged tracked rescan transitioning into queued
+    //    untracked AddSampleFolder scan clears `active_rescan_job_id` instead of leaking stale JobId.
+    let job_1 = JobId::new(11);
+    let mut state = SampleBrowserState::new();
+    state.mark_rescan_started(job_1);
+    assert_eq!(state.active_rescan_job_id, Some(job_1));
+
+    // Backend acknowledges job_1.
+    state.apply_catalog_state(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(true, Some(job_1), 1, 4, 1, 0, None).expect("acked status"),
+        )
+        .expect("acked state"),
+    );
+    assert!(state.is_scanning());
+    assert_eq!(state.active_rescan_job_id, Some(job_1));
+
+    // job_1 completes and backend immediately transitions to a queued untracked AddSampleFolder scan.
+    state.apply_catalog_state(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(true, None, 0, 3, 1, 0, None).expect("untracked status"),
+        )
+        .expect("untracked state"),
+    );
+    assert!(state.is_scanning());
+    assert_eq!(
+        state.active_rescan_job_id, None,
+        "transitioning from an acknowledged tracked scan to an untracked scan must clear stale active_rescan_job_id"
+    );
+
+    // 2. UI mounting test (Window A): untracked AddSampleFolder scan does NOT mount Danger Cancel button.
+    let initial = build_sample_browser_snapshot();
+    let (backend_a, view_a, vcx_a) = mount_workspace(cx, initial.clone());
+    view_a.update(vcx_a, |ws, cx| ws.open_sample_browser(cx));
+    vcx_a.run_until_parked();
+
+    backend_a.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(true, None, 1, 5, 1, 0, None).expect("untracked scan"),
+        )
+        .expect("untracked state"),
+    );
+    vcx_a.run_until_parked();
+    assert!(view_a.read_with(vcx_a, |ws, _| ws.sample_browser_state().is_scanning()));
+    assert!(view_a.read_with(vcx_a, |ws, _| {
+        ws.sample_browser_state().active_rescan_job_id.is_none()
+    }));
+    assert!(
+        vcx_a
+            .debug_bounds(SAMPLE_BROWSER_CANCEL_RESCAN_BTN_SELECTOR)
+            .is_none(),
+        "Danger Cancel button must NOT mount during an untracked scan with active_job_id == None"
+    );
+    assert!(!view_a.update(vcx_a, |ws, cx| ws.cancel_sample_rescan(cx)));
+
+    // 3. UI mounting test (Window B): tracked Rescan mounts Cancel button, then transitioning to
+    //    untracked scan clears active_rescan_job_id so cancel_sample_rescan does not emit stale CancelJob.
+    let (backend_b, view_b, vcx_b) = mount_workspace(cx, initial);
+    view_b.update(vcx_b, |ws, cx| ws.open_sample_browser(cx));
+    vcx_b.run_until_parked();
+
+    let tracked_job = JobId::new(22);
+    backend_b.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(true, Some(tracked_job), 2, 8, 2, 0, None)
+                .expect("tracked scan"),
+        )
+        .expect("tracked state"),
+    );
+    vcx_b.run_until_parked();
+    assert_eq!(
+        view_b.read_with(vcx_b, |ws, _| ws
+            .sample_browser_state()
+            .active_rescan_job_id),
+        Some(tracked_job)
+    );
+    assert!(
+        vcx_b
+            .debug_bounds(SAMPLE_BROWSER_CANCEL_RESCAN_BTN_SELECTOR)
+            .is_some(),
+        "Danger Cancel button must mount for a tracked cancellable rescan job"
+    );
+
+    // Transition directly into a queued untracked scan (`is_scanning: true, active_job_id: None`).
+    backend_b.emit_sample_catalog_updated(
+        SampleCatalogState::new(
+            Vec::new(),
+            CatalogIndexStatus::new(true, None, 0, 4, 2, 0, None).expect("queued untracked"),
+        )
+        .expect("queued untracked state"),
+    );
+    vcx_b.run_until_parked();
+    assert!(view_b.read_with(vcx_b, |ws, _| ws.sample_browser_state().is_scanning()));
+    assert_eq!(
+        view_b.read_with(vcx_b, |ws, _| ws
+            .sample_browser_state()
+            .active_rescan_job_id),
+        None
+    );
+    assert!(
+        !view_b.update(vcx_b, |ws, cx| ws.cancel_sample_rescan(cx)),
+        "cancel_sample_rescan must not emit a stale CancelJob once active_job_id transitions to None"
+    );
+    assert!(
+        !backend_b
+            .recorded_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, ProjectCommand::CancelJob { .. })),
+        "no stale CancelJob command may be dispatched after tracked scan transitions to untracked scan"
     );
 }

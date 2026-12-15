@@ -18,7 +18,7 @@ use isor_ui_kit::{
     MeterOrientation, PeakMeter, StudioButton, StudioButtonSize, StudioButtonVariant, StudioTheme,
 };
 
-use crate::actions::{Redo, ToggleCrewDock, Undo};
+use crate::actions::{Redo, ToggleCrewDock, ToggleSampleBrowser, Undo};
 use crate::export_dialog::TOP_EXPORT_BTN_SELECTOR;
 use crate::sample_browser::TOP_SAMPLES_BTN_SELECTOR;
 use crate::shell::IsorWorkspace;
@@ -1196,8 +1196,8 @@ pub(crate) fn render_zone1_transport_bar(
                         .variant(StudioButtonVariant::Ghost)
                         .active(ws.is_sample_browser_open())
                         .debug_selector(TOP_SAMPLES_BTN_SELECTOR)
-                        .on_click(cx.listener(|ws, _: &ClickEvent, _, cx| {
-                            ws.toggle_sample_browser(cx);
+                        .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                            ws.on_toggle_sample_browser_action(&ToggleSampleBrowser, window, cx);
                         })),
                 )
                 .child(

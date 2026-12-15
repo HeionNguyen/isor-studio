@@ -944,10 +944,12 @@ impl IsorWorkspace {
         &self.sample_browser
     }
 
-    /// Returns `true` if either the Sample Browser search or folder path text input is focused.
+    /// Returns `true` if the Sample Browser is open and either its search or folder path text input is focused.
     #[must_use]
     pub fn is_sample_browser_input_focused(&self, window: &Window) -> bool {
-        self.sample_search_focus.is_focused(window) || self.sample_folder_focus.is_focused(window)
+        self.sample_browser.is_open
+            && (self.sample_search_focus.is_focused(window)
+                || self.sample_folder_focus.is_focused(window))
     }
 
     /// Opens the Local Sample Browser panel and triggers an initial catalog query if none ran yet.
@@ -976,7 +978,8 @@ impl IsorWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.sample_browser.is_open {
-            let return_focus = self.is_sample_browser_input_focused(window);
+            let return_focus = self.sample_search_focus.is_focused(window)
+                || self.sample_folder_focus.is_focused(window);
             self.sample_browser.is_open = false;
             if return_focus {
                 self.workspace_focus.focus(window);
@@ -1499,10 +1502,25 @@ impl IsorWorkspace {
                 self.chat_feed.set_selected_harness(kind);
             }
             BackendEvent::SampleCatalogUpdated(state) => {
+                let was_scanning = self.sample_browser.is_scanning();
+                let catalog_changed = self.sample_browser.catalog.folders != state.folders
+                    || self.sample_browser.catalog.status.indexed_samples
+                        != state.status.indexed_samples;
                 self.sample_browser.apply_catalog_state(state);
+                if !self.sample_browser.catalog.status.is_scanning
+                    && (was_scanning || catalog_changed)
+                {
+                    if self.sample_browser.is_open {
+                        self.query_sample_catalog(cx);
+                    } else {
+                        self.sample_browser.has_queried_once = false;
+                    }
+                }
             }
             BackendEvent::SampleSearchResults(response) => {
-                self.sample_browser.apply_search_results(response);
+                if !self.sample_browser.apply_search_results(response) {
+                    return;
+                }
             }
             BackendEvent::SampleAuditionStateChanged(state) => {
                 self.sample_browser.apply_audition_state(state);
@@ -1716,7 +1734,7 @@ impl IsorWorkspace {
             return;
         }
         if self.sample_browser.is_open {
-            self.close_sample_browser(cx);
+            self.close_sample_browser_with_window(window, cx);
             return;
         }
         self.focus_workspace(window, cx);
@@ -1776,7 +1794,7 @@ impl IsorWorkspace {
         self.close_export_dialog(cx);
     }
 
-    fn on_toggle_sample_browser_action(
+    pub(crate) fn on_toggle_sample_browser_action(
         &mut self,
         _: &ToggleSampleBrowser,
         window: &mut Window,
@@ -2103,7 +2121,10 @@ impl IsorWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _: &MouseDownEvent, window, cx| {
-                    if ws.chat_input_focus.is_focused(window) {
+                    if ws.chat_input_focus.is_focused(window)
+                        || ws.sample_search_focus.is_focused(window)
+                        || ws.sample_folder_focus.is_focused(window)
+                    {
                         ws.workspace_focus.focus(window);
                         cx.notify();
                     }
