@@ -206,13 +206,23 @@ impl ActiveCatalogScanGuard {
         }
     }
 
-    /// Removes this scan from `active_catalog_scans` and returns `Some(next_job_id)` if another
-    /// scan is still queued behind it, or `None` if no scans remain active.
-    fn finish_and_peek_next(&mut self) -> Option<Option<JobId>> {
-        let mut guard = lock_unpoisoned(&self.state.active_catalog_scans);
-        let _ = guard.remove(&self.scan_seq);
+    /// Removes this scan from `active_catalog_scans` while the caller already holds the lock
+    /// (preserving strict `catalog_db` -> `active_catalog_scans` -> `session.inner` lock order)
+    /// and returns `Some(next_job_id)` if another scan is still queued behind it, or `None` if no
+    /// scans remain active.
+    fn finish_and_peek_next_in(
+        &mut self,
+        active: &mut BTreeMap<u64, ActiveCatalogScan>,
+    ) -> Option<Option<JobId>> {
+        let _ = active.remove(&self.scan_seq);
         self.removed = true;
-        guard.values().next().map(|entry| entry.job_id)
+        active.values().next().map(|first| {
+            active
+                .values()
+                .find(|entry| !entry.cancel.load(Ordering::Acquire))
+                .and_then(|entry| entry.job_id)
+                .or(first.job_id)
+        })
     }
 
     fn mark_terminal_emitted(&mut self) {
@@ -222,53 +232,57 @@ impl ActiveCatalogScanGuard {
 
 impl Drop for ActiveCatalogScanGuard {
     fn drop(&mut self) {
-        let has_remaining = {
-            let mut guard = lock_unpoisoned(&self.state.active_catalog_scans);
-            if !self.removed {
-                let _ = guard.remove(&self.scan_seq);
-                self.removed = true;
-            }
-            !guard.is_empty()
-        };
+        if self.removed && self.emitted_terminal {
+            return;
+        }
+        // Strict lock order: `catalog_db` -> `active_catalog_scans` -> `session.inner`.
+        let db = lock_unpoisoned(&self.state.catalog_db);
+        let mut active = lock_unpoisoned(&self.state.active_catalog_scans);
+        if !self.removed {
+            let _ = active.remove(&self.scan_seq);
+            self.removed = true;
+        }
         if !self.emitted_terminal
-            && !has_remaining
+            && active.is_empty()
             && !self.state.is_shut_down.load(Ordering::Acquire)
         {
-            let fallback = {
-                let db = lock_unpoisoned(&self.state.catalog_db);
-                let indexed = db.sample_count().unwrap_or(0);
-                let status = CatalogIndexStatus {
-                    is_scanning: false,
-                    active_job_id: None,
-                    scanned_files: 0,
-                    total_files: 0,
-                    indexed_samples: indexed,
-                    error_count: 0,
-                    last_error: None,
-                };
-                db.catalog_state(status).ok()
+            let indexed = db.sample_count().unwrap_or(0);
+            let status = CatalogIndexStatus {
+                is_scanning: false,
+                active_job_id: None,
+                scanned_files: 0,
+                total_files: 0,
+                indexed_samples: indexed,
+                error_count: 0,
+                last_error: None,
             };
-            if let Some(cat_state) = fallback {
+            if let Ok(cat_state) = db.catalog_state(status) {
                 self.state.session.emit_sample_catalog_updated(cat_state);
             }
         }
+        self.emitted_terminal = true;
     }
 }
 
 /// Non-cyclic inner orchestrator state shared via [`Weak`] with the background worker loops
 /// so dropping all external [`StudioCrewBackend`] / [`CrewOrchestrator`] handles closes channels
 /// and triggers full RAII subprocess, scan thread, and socket teardown without leaks.
+///
+/// Strict catalog lock hierarchy (never invert):
+/// `scan_tx` -> `scan_lifecycle_gate` -> `catalog_db` -> `active_catalog_scans` -> `session.inner`.
 struct CrewOrchestratorState {
     session: Arc<SessionBackend>,
     cluster: Mutex<Option<McpSocketCluster>>,
     sockets: [(CrewRole, PathBuf); 4],
     runtime_dir: PathBuf,
     cluster_active_turn: Arc<AtomicU64>,
+    scan_lifecycle_gate: Mutex<()>,
     catalog_db: Arc<Mutex<SampleCatalogDb>>,
     catalog_db_path: Option<PathBuf>,
     catalog_store: Arc<McpCatalogStore>,
     active_catalog_scans: Mutex<BTreeMap<u64, ActiveCatalogScan>>,
     next_scan_seq: AtomicU64,
+    latest_query_seq: AtomicU64,
     pool: Arc<AcpSessionPool>,
     router: Arc<CrewRouter>,
     staged_harness: Mutex<AcpHarnessKind>,
@@ -289,20 +303,33 @@ impl CrewOrchestratorState {
         matched
     }
 
-    fn cancel_all_catalog_scans(&self) {
+    /// Cancels every active/queued catalog scan and returns `true` if at least one previously
+    /// uncancelled scan was interrupted.
+    fn cancel_all_catalog_scans(&self) -> bool {
         let guard = lock_unpoisoned(&self.active_catalog_scans);
+        let mut interrupted_active = false;
         for entry in guard.values() {
-            entry.cancel.store(true, Ordering::Release);
+            if !entry.cancel.swap(true, Ordering::AcqRel) {
+                interrupted_active = true;
+            }
         }
+        interrupted_active
     }
 
-    fn current_catalog_status(&self, db: &SampleCatalogDb) -> CatalogIndexStatus {
-        let (is_scanning, active_job_id) = {
-            let guard = lock_unpoisoned(&self.active_catalog_scans);
-            match guard.values().next() {
-                Some(entry) => (true, entry.job_id),
-                None => (false, None),
+    fn current_catalog_status_locked(
+        db: &SampleCatalogDb,
+        active: &BTreeMap<u64, ActiveCatalogScan>,
+    ) -> CatalogIndexStatus {
+        let (is_scanning, active_job_id) = match active.values().next() {
+            Some(first) => {
+                let effective_job_id = active
+                    .values()
+                    .find(|entry| !entry.cancel.load(Ordering::Acquire))
+                    .and_then(|entry| entry.job_id)
+                    .or(first.job_id);
+                (true, effective_job_id)
             }
+            None => (false, None),
         };
         let indexed_samples = db.sample_count().unwrap_or(0);
         CatalogIndexStatus {
@@ -314,6 +341,11 @@ impl CrewOrchestratorState {
             error_count: 0,
             last_error: None,
         }
+    }
+
+    fn current_catalog_status(&self, db: &SampleCatalogDb) -> CatalogIndexStatus {
+        let active = lock_unpoisoned(&self.active_catalog_scans);
+        Self::current_catalog_status_locked(db, &active)
     }
 
     fn cancel_turn(&self, turn_id: Option<TurnId>) {
@@ -421,129 +453,55 @@ fn run_catalog_scan_worker(
     }
 }
 
-fn run_catalog_scan_request(state: Arc<CrewOrchestratorState>, req: CatalogScanRequest) {
-    let mut scan_guard = ActiveCatalogScanGuard::new(Arc::clone(&state), req.scan_seq);
-
-    if req.cancel.load(Ordering::Acquire) || state.is_shut_down.load(Ordering::Acquire) {
-        let next_queued = scan_guard.finish_and_peek_next();
-        if next_queued.is_none() && !state.is_shut_down.load(Ordering::Acquire) {
-            let cancelled_state = {
-                let db = lock_unpoisoned(&state.catalog_db);
-                let indexed = db.sample_count().unwrap_or(0);
-                let status = CatalogIndexStatus {
-                    is_scanning: false,
-                    active_job_id: None,
-                    scanned_files: 0,
-                    total_files: 0,
-                    indexed_samples: indexed,
-                    error_count: 0,
-                    last_error: None,
-                };
-                db.catalog_state(status).ok()
-            };
-            if let Some(cat_state) = cancelled_state {
-                state.session.emit_sample_catalog_updated(cat_state);
-            }
-        }
-        scan_guard.mark_terminal_emitted();
-        return;
-    }
-
-    let folders_snapshot = {
-        let db = lock_unpoisoned(&state.catalog_db);
-        db.list_folders().unwrap_or_default()
-    };
-
-    let indexer = SampleIndexer::new();
-    let scan_result: Result<
-        (Vec<isor_protocol::SampleFolderSpec>, CatalogIndexStatus),
-        CatalogError,
-    > = if let Some(ref db_path) = state.catalog_db_path {
-        // Open a dedicated WAL connection so concurrent FTS5 searches (`QuerySampleCatalog`
-        // and `@sound` `catalog.search_samples`) never block on the background scan.
-        match SampleCatalogDb::open(db_path) {
-            Ok(mut scan_db) => {
-                let report_res =
-                    indexer.scan_catalog(&mut scan_db, req.job_id, &req.cancel, |status| {
-                        if status.is_scanning
-                            && !state.is_shut_down.load(Ordering::Acquire)
-                            && let Ok(cat_state) =
-                                SampleCatalogState::new(folders_snapshot.clone(), status)
-                        {
-                            state.session.emit_sample_catalog_updated(cat_state);
-                        }
-                    });
-                let final_res = match report_res {
-                    Ok(report) => match scan_db.list_folders() {
-                        Ok(folders) => Ok((folders, report.status)),
-                        Err(err) => Err(err),
-                    },
-                    Err(err) => Err(err),
-                };
-                let _ = scan_db.close();
-                final_res
-            }
-            Err(err) => Err(err),
-        }
-    } else {
-        let mut db = lock_unpoisoned(&state.catalog_db);
-        let report_res = indexer.scan_catalog(&mut db, req.job_id, &req.cancel, |status| {
-            if status.is_scanning
-                && !state.is_shut_down.load(Ordering::Acquire)
-                && let Ok(cat_state) = SampleCatalogState::new(folders_snapshot.clone(), status)
-            {
-                state.session.emit_sample_catalog_updated(cat_state);
-            }
-        });
-        match report_res {
-            Ok(report) => match db.list_folders() {
-                Ok(folders) => Ok((folders, report.status)),
-                Err(err) => Err(err),
-            },
-            Err(err) => Err(err),
-        }
-    };
-
-    let next_queued = scan_guard.finish_and_peek_next();
+/// Atomically removes the finished scan from `active_catalog_scans`, reads the live folder list
+/// and sample count from `db`, and broadcasts `BackendEvent::SampleCatalogUpdated` while still
+/// holding `catalog_db` and `active_catalog_scans` (preserving strict critical-section ordering).
+fn emit_terminal_catalog_scan_locked(
+    state: &CrewOrchestratorState,
+    db: &SampleCatalogDb,
+    scan_guard: &mut ActiveCatalogScanGuard,
+    scan_result: Result<CatalogIndexStatus, CatalogError>,
+) {
+    let mut active = lock_unpoisoned(&state.active_catalog_scans);
+    let next_queued = scan_guard.finish_and_peek_next_in(&mut active);
     if !state.is_shut_down.load(Ordering::Acquire) {
+        let live_indexed = db.sample_count().unwrap_or(0);
         match (scan_result, next_queued) {
-            (Ok((folders, status)), None) => {
-                if let Ok(cat_state) = SampleCatalogState::new(folders, status) {
+            (Ok(mut status), None) => {
+                status.is_scanning = false;
+                status.active_job_id = None;
+                status.indexed_samples = live_indexed;
+                if let Ok(cat_state) = db.catalog_state(status) {
                     state.session.emit_sample_catalog_updated(cat_state);
                 }
             }
-            (Ok((folders, status)), Some(next_job_id)) => {
+            (Ok(status), Some(next_job_id)) => {
                 let ongoing = CatalogIndexStatus {
                     is_scanning: true,
                     active_job_id: next_job_id,
                     scanned_files: status.scanned_files,
                     total_files: status.total_files,
-                    indexed_samples: status.indexed_samples,
+                    indexed_samples: live_indexed,
                     error_count: status.error_count,
                     last_error: status.last_error,
                 };
-                if let Ok(cat_state) = SampleCatalogState::new(folders, ongoing) {
+                if let Ok(cat_state) = db.catalog_state(ongoing) {
                     state.session.emit_sample_catalog_updated(cat_state);
                 }
             }
             (Err(err), None) => {
                 let err_msg = err.to_string();
                 let err_arc = (!err_msg.trim().is_empty()).then(|| Arc::<str>::from(err_msg));
-                let err_state = {
-                    let db = lock_unpoisoned(&state.catalog_db);
-                    let indexed = db.sample_count().unwrap_or(0);
-                    let status = CatalogIndexStatus {
-                        is_scanning: false,
-                        active_job_id: None,
-                        scanned_files: 0,
-                        total_files: 0,
-                        indexed_samples: indexed,
-                        error_count: 1,
-                        last_error: err_arc,
-                    };
-                    db.catalog_state(status).ok()
+                let status = CatalogIndexStatus {
+                    is_scanning: false,
+                    active_job_id: None,
+                    scanned_files: 0,
+                    total_files: 0,
+                    indexed_samples: live_indexed,
+                    error_count: 1,
+                    last_error: err_arc,
                 };
-                if let Some(cat_state) = err_state {
+                if let Ok(cat_state) = db.catalog_state(status) {
                     state.session.emit_sample_catalog_updated(cat_state);
                 }
             }
@@ -551,6 +509,88 @@ fn run_catalog_scan_request(state: Arc<CrewOrchestratorState>, req: CatalogScanR
         }
     }
     scan_guard.mark_terminal_emitted();
+}
+
+fn run_catalog_scan_request(state: Arc<CrewOrchestratorState>, req: CatalogScanRequest) {
+    // Hold `scan_lifecycle_gate` across the full scan so concurrent `RemoveSampleFolder`
+    // coordinates cleanly instead of deleting parent folder rows mid-WAL-upsert (`FK` violation).
+    let _lifecycle_guard = lock_unpoisoned(&state.scan_lifecycle_gate);
+    let mut scan_guard = ActiveCatalogScanGuard::new(Arc::clone(&state), req.scan_seq);
+
+    if req.cancel.load(Ordering::Acquire) || state.is_shut_down.load(Ordering::Acquire) {
+        let db = lock_unpoisoned(&state.catalog_db);
+        let mut active = lock_unpoisoned(&state.active_catalog_scans);
+        let next_queued = scan_guard.finish_and_peek_next_in(&mut active);
+        if next_queued.is_none() && !state.is_shut_down.load(Ordering::Acquire) {
+            let indexed = db.sample_count().unwrap_or(0);
+            let status = CatalogIndexStatus {
+                is_scanning: false,
+                active_job_id: None,
+                scanned_files: 0,
+                total_files: 0,
+                indexed_samples: indexed,
+                error_count: 0,
+                last_error: None,
+            };
+            if let Ok(cat_state) = db.catalog_state(status) {
+                state.session.emit_sample_catalog_updated(cat_state);
+            }
+        }
+        scan_guard.mark_terminal_emitted();
+        return;
+    }
+
+    let indexer = SampleIndexer::new();
+    if let Some(ref db_path) = state.catalog_db_path {
+        // Open a dedicated WAL connection so concurrent FTS5 searches (`QuerySampleCatalog`
+        // and `@sound` `catalog.search_samples`) never block on the background scan.
+        let scan_result: Result<CatalogIndexStatus, CatalogError> =
+            match SampleCatalogDb::open(db_path) {
+                Ok(mut scan_db) => {
+                    let report_res =
+                        indexer.scan_catalog(&mut scan_db, req.job_id, &req.cancel, |status| {
+                            if status.is_scanning && !state.is_shut_down.load(Ordering::Acquire) {
+                                let db = lock_unpoisoned(&state.catalog_db);
+                                let active = lock_unpoisoned(&state.active_catalog_scans);
+                                if !req.cancel.load(Ordering::Acquire)
+                                    && active.contains_key(&req.scan_seq)
+                                {
+                                    let mut live_status = status;
+                                    live_status.indexed_samples =
+                                        db.sample_count().unwrap_or(live_status.indexed_samples);
+                                    if let Ok(cat_state) = db.catalog_state(live_status) {
+                                        state.session.emit_sample_catalog_updated(cat_state);
+                                    }
+                                }
+                            }
+                        });
+                    let _ = scan_db.close();
+                    report_res.map(|report| report.status)
+                }
+                Err(err) => Err(err),
+            };
+
+        let db = lock_unpoisoned(&state.catalog_db);
+        emit_terminal_catalog_scan_locked(&state, &db, &mut scan_guard, scan_result);
+    } else {
+        // In-memory DB (`:memory:`): hold `catalog_db` across the scan so folder mutations
+        // serialize cleanly, and read `folders_snapshot` strictly after acquiring `catalog_db`.
+        let mut db = lock_unpoisoned(&state.catalog_db);
+        let folders_snapshot = db.list_folders().unwrap_or_default();
+        let report_res = indexer.scan_catalog(&mut db, req.job_id, &req.cancel, |status| {
+            if status.is_scanning && !state.is_shut_down.load(Ordering::Acquire) {
+                let active = lock_unpoisoned(&state.active_catalog_scans);
+                if !req.cancel.load(Ordering::Acquire)
+                    && active.contains_key(&req.scan_seq)
+                    && let Ok(cat_state) = SampleCatalogState::new(folders_snapshot.clone(), status)
+                {
+                    state.session.emit_sample_catalog_updated(cat_state);
+                }
+            }
+        });
+        let scan_result = report_res.map(|report| report.status);
+        emit_terminal_catalog_scan_locked(&state, &db, &mut scan_guard, scan_result);
+    }
 }
 
 /// Runtime coordinator owning [`McpSocketCluster`], [`AcpSessionPool`], [`CrewRouter`],
@@ -646,11 +686,13 @@ impl CrewOrchestrator {
             sockets,
             runtime_dir,
             cluster_active_turn,
+            scan_lifecycle_gate: Mutex::new(()),
             catalog_db,
             catalog_db_path,
             catalog_store,
             active_catalog_scans: Mutex::new(BTreeMap::new()),
             next_scan_seq: AtomicU64::new(1),
+            latest_query_seq: AtomicU64::new(0),
             pool,
             router,
             staged_harness: Mutex::new(initial_kind),
@@ -776,8 +818,17 @@ impl CrewOrchestrator {
 
         let scan_seq = self.state.next_scan_seq.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
+        // Hold `catalog_db` -> `active_catalog_scans` across registration, non-blocking enqueue,
+        // and initial `is_scanning = true` broadcast so a racing worker completion cannot emit
+        // `is_scanning = false` out of order over this newer scan's start event.
         {
+            let db = lock_unpoisoned(&self.state.catalog_db);
             let mut active = lock_unpoisoned(&self.state.active_catalog_scans);
+            if self.state.is_shut_down.load(Ordering::Acquire) {
+                return Err(ProtocolError::BackendUnavailable(
+                    "Studio Crew backend is shut down".to_owned(),
+                ));
+            }
             if supersede_untracked {
                 for entry in active.values() {
                     if entry.job_id.is_none() {
@@ -792,67 +843,57 @@ impl CrewOrchestrator {
                     cancel: Arc::clone(&cancel),
                 },
             );
-        }
 
-        // Emit the initial `is_scanning = true` update strictly BEFORE releasing the request
-        // to the worker thread so a fast scan cannot emit `is_scanning = false` out of order.
-        let initial_state = {
-            let db = lock_unpoisoned(&self.state.catalog_db);
+            let effective_job_id = active
+                .values()
+                .find(|entry| !entry.cancel.load(Ordering::Acquire))
+                .and_then(|entry| entry.job_id)
+                .or(job_id);
             let indexed = db.sample_count().unwrap_or(0);
             let status = CatalogIndexStatus {
                 is_scanning: true,
-                active_job_id: job_id,
+                active_job_id: effective_job_id,
                 scanned_files: 0,
                 total_files: 0,
                 indexed_samples: indexed,
                 error_count: 0,
                 last_error: None,
             };
-            db.catalog_state(status)
-                .map_err(|err| ProtocolError::from(HarnessError::from(err)))
-        };
-
-        let initial_state = match initial_state {
-            Ok(state) => state,
-            Err(err) => {
-                let _ = lock_unpoisoned(&self.state.active_catalog_scans).remove(&scan_seq);
-                return Err(err);
-            }
-        };
-        self.state
-            .session
-            .emit_sample_catalog_updated(initial_state);
-
-        let send_res = match scan_tx_guard.as_ref() {
-            Some(tx) => tx.try_send(CatalogScanRequest {
-                scan_seq,
-                job_id,
-                cancel,
-            }),
-            None => Err(mpsc::TrySendError::Disconnected(CatalogScanRequest {
-                scan_seq,
-                job_id,
-                cancel,
-            })),
-        };
-        drop(scan_tx_guard);
-
-        if let Err(err) = send_res {
-            let has_remaining = {
-                let mut active = lock_unpoisoned(&self.state.active_catalog_scans);
-                let _ = active.remove(&scan_seq);
-                !active.is_empty()
+            let initial_state = match db.catalog_state(status) {
+                Ok(state) => state,
+                Err(err) => {
+                    let _ = active.remove(&scan_seq);
+                    return Err(ProtocolError::from(HarnessError::from(err)));
+                }
             };
-            if !has_remaining && let Ok(corrected) = self.catalog_state() {
-                self.state.session.emit_sample_catalog_updated(corrected);
+
+            let send_res = match scan_tx_guard.as_ref() {
+                Some(tx) => tx.try_send(CatalogScanRequest {
+                    scan_seq,
+                    job_id,
+                    cancel,
+                }),
+                None => Err(mpsc::TrySendError::Disconnected(CatalogScanRequest {
+                    scan_seq,
+                    job_id,
+                    cancel,
+                })),
+            };
+            if let Err(err) = send_res {
+                let _ = active.remove(&scan_seq);
+                return Err(match err {
+                    mpsc::TrySendError::Full(_) => ProtocolError::ChannelFull {
+                        capacity: CATALOG_SCAN_QUEUE_CAPACITY,
+                    },
+                    mpsc::TrySendError::Disconnected(_) => ProtocolError::ChannelClosed,
+                });
             }
-            return Err(match err {
-                mpsc::TrySendError::Full(_) => ProtocolError::ChannelFull {
-                    capacity: CATALOG_SCAN_QUEUE_CAPACITY,
-                },
-                mpsc::TrySendError::Disconnected(_) => ProtocolError::ChannelClosed,
-            });
+
+            self.state
+                .session
+                .emit_sample_catalog_updated(initial_state);
         }
+        drop(scan_tx_guard);
 
         Ok(())
     }
@@ -888,18 +929,42 @@ impl CrewOrchestrator {
                 "Studio Crew backend is shut down".to_owned(),
             ));
         }
-        let updated_state = {
+
+        // Cancel any active scan first so `scan_lifecycle_gate` drains promptly without racing a
+        // WAL upsert against `DELETE FROM folders` (`SQLITE_CONSTRAINT_FOREIGNKEY`).
+        let interrupted_scan = self.state.cancel_all_catalog_scans();
+
+        let has_remaining_folders = {
+            let _lifecycle_guard = lock_unpoisoned(&self.state.scan_lifecycle_gate);
             let db = lock_unpoisoned(&self.state.catalog_db);
+            let active = lock_unpoisoned(&self.state.active_catalog_scans);
+            if self.state.is_shut_down.load(Ordering::Acquire) {
+                return Err(ProtocolError::BackendUnavailable(
+                    "Studio Crew backend is shut down".to_owned(),
+                ));
+            }
             let _ = db
                 .remove_folder(&folder_id)
                 .map_err(|err| ProtocolError::from(HarnessError::from(err)))?;
-            let status = self.state.current_catalog_status(&db);
-            db.catalog_state(status)
-                .map_err(|err| ProtocolError::from(HarnessError::from(err)))?
+            let status = CrewOrchestratorState::current_catalog_status_locked(&db, &active);
+            let updated_state = db
+                .catalog_state(status)
+                .map_err(|err| ProtocolError::from(HarnessError::from(err)))?;
+            let has_remaining = !updated_state.folders.is_empty();
+            self.state
+                .session
+                .emit_sample_catalog_updated(updated_state);
+            has_remaining
         };
-        self.state
-            .session
-            .emit_sample_catalog_updated(updated_state);
+
+        // If an in-flight scan was interrupted to remove this folder and other folders remain,
+        // re-enqueue a fresh incremental scan so remaining folders complete indexing cleanly.
+        if interrupted_scan
+            && has_remaining_folders
+            && !self.state.is_shut_down.load(Ordering::Acquire)
+        {
+            let _ = self.enqueue_catalog_scan(None, true);
+        }
         Ok(())
     }
 
@@ -924,6 +989,41 @@ impl CrewOrchestrator {
                 "Studio Crew backend is shut down".to_owned(),
             ));
         }
+        let seq = self.state.latest_query_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let weak_state = Arc::downgrade(&self.state);
+        drop(self.rt_handle.spawn_blocking(move || {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            if state.is_shut_down.load(Ordering::Acquire)
+                || state.latest_query_seq.load(Ordering::Acquire) != seq
+            {
+                return;
+            }
+            let db = lock_unpoisoned(&state.catalog_db);
+            if state.is_shut_down.load(Ordering::Acquire)
+                || state.latest_query_seq.load(Ordering::Acquire) != seq
+            {
+                return;
+            }
+            if let Ok(response) = db.search(&query)
+                && !state.is_shut_down.load(Ordering::Acquire)
+                && state.latest_query_seq.load(Ordering::Acquire) == seq
+            {
+                // Emit while still holding `catalog_db` (strict `catalog_db` -> `session.inner`
+                // order) so an older query can never emit after a newer query.
+                state.session.emit_sample_search_results(response);
+            }
+        }));
+        Ok(())
+    }
+
+    /// Asynchronously hydrates persisted sample folders and scan status to event subscribers
+    /// without performing SQLite I/O on the caller's thread (`AGENTS.md §3.1`).
+    fn hydrate_catalog_state_async(&self) {
+        if self.state.is_shut_down.load(Ordering::Acquire) {
+            return;
+        }
         let weak_state = Arc::downgrade(&self.state);
         drop(self.rt_handle.spawn_blocking(move || {
             let Some(state) = weak_state.upgrade() else {
@@ -932,18 +1032,20 @@ impl CrewOrchestrator {
             if state.is_shut_down.load(Ordering::Acquire) {
                 return;
             }
-            let search_res = {
-                let db = lock_unpoisoned(&state.catalog_db);
-                db.search(&query)
-            };
+            let db = lock_unpoisoned(&state.catalog_db);
+            let active = lock_unpoisoned(&state.active_catalog_scans);
             if state.is_shut_down.load(Ordering::Acquire) {
                 return;
             }
-            if let Ok(response) = search_res {
-                state.session.emit_sample_search_results(response);
+            let status = CrewOrchestratorState::current_catalog_status_locked(&db, &active);
+            if let Ok(cat_state) = db.catalog_state(status)
+                && (!cat_state.folders.is_empty()
+                    || cat_state.status.indexed_samples > 0
+                    || cat_state.status.is_scanning)
+            {
+                state.session.emit_sample_catalog_updated(cat_state);
             }
         }));
-        Ok(())
     }
 
     #[must_use]
@@ -996,6 +1098,8 @@ impl CrewOrchestrator {
         if self.state.is_shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.cancel_turn(None);
+        let _ = self.state.cancel_all_catalog_scans();
         {
             let mut tx_guard = lock_unpoisoned(&self.op_tx);
             let _ = tx_guard.take();
@@ -1004,8 +1108,7 @@ impl CrewOrchestrator {
             let mut scan_tx_guard = lock_unpoisoned(&self.scan_tx);
             let _ = scan_tx_guard.take();
         }
-        self.cancel_turn(None);
-        self.state.cancel_all_catalog_scans();
+        let _ = self.state.cancel_all_catalog_scans();
 
         let worker_opt = {
             let mut guard = lock_unpoisoned(&self.worker_task);
@@ -1047,6 +1150,8 @@ impl CrewOrchestrator {
 impl Drop for CrewOrchestrator {
     fn drop(&mut self) {
         self.state.is_shut_down.store(true, Ordering::Release);
+        self.state.cancel_turn(None);
+        let _ = self.state.cancel_all_catalog_scans();
         {
             let mut tx_guard = lock_unpoisoned(&self.op_tx);
             let _ = tx_guard.take();
@@ -1055,8 +1160,7 @@ impl Drop for CrewOrchestrator {
             let mut scan_tx_guard = lock_unpoisoned(&self.scan_tx);
             let _ = scan_tx_guard.take();
         }
-        self.state.cancel_turn(None);
-        self.state.cancel_all_catalog_scans();
+        let _ = self.state.cancel_all_catalog_scans();
         if let Some(worker) = lock_unpoisoned(&self.worker_task).take() {
             worker.abort();
         }
@@ -1300,6 +1404,8 @@ impl StudioBackendHandle for StudioCrewBackend {
     }
 
     fn subscribe_events(&self) -> async_channel::Receiver<BackendEvent> {
-        self.session.subscribe_events()
+        let rx = self.session.subscribe_events();
+        self.orchestrator.hydrate_catalog_state_async();
+        rx
     }
 }
