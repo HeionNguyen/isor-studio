@@ -2712,28 +2712,37 @@ impl StudioBackendHandle for MockStudioBackend {
                         field: "sample_folder.path",
                     }));
                 }
-                if !guard.sample_folders.iter().any(|f| f.path == *path) {
-                    let seq = guard.next_folder_seq;
-                    guard.next_folder_seq = guard.next_folder_seq.saturating_add(1);
+                let mut next_folders = guard.sample_folders.clone();
+                let mut next_seq = guard.next_folder_seq;
+                if !next_folders.iter().any(|f| f.path == *path) {
+                    let (seq, folder_id) = loop {
+                        let seq = next_seq;
+                        next_seq = next_seq.saturating_add(1);
+                        let candidate = format!("folder-{seq:03}");
+                        if !next_folders.iter().any(|f| f.folder_id == candidate) {
+                            break (seq, candidate);
+                        }
+                    };
                     let folder = SampleFolderSpec::new(
-                        format!("folder-{seq:03}"),
+                        folder_id,
                         path.clone(),
                         true,
                         guard.mock_samples.len() as u64,
                         Some(1_700_000_000_000 + seq),
                     )?;
-                    guard.sample_folders.push(folder);
+                    next_folders.push(folder);
                 }
                 let total = guard.mock_samples.len() as u64;
-                guard.catalog_status.is_scanning = false;
-                guard.catalog_status.active_job_id = None;
-                guard.catalog_status.scanned_files = total;
-                guard.catalog_status.total_files = total;
-                guard.catalog_status.indexed_samples = total;
-                let state = SampleCatalogState {
-                    folders: guard.sample_folders.clone(),
-                    status: guard.catalog_status.clone(),
-                };
+                let mut next_status = guard.catalog_status.clone();
+                next_status.is_scanning = false;
+                next_status.active_job_id = None;
+                next_status.scanned_files = total;
+                next_status.total_files = total;
+                next_status.indexed_samples = total;
+                let state = SampleCatalogState::new(next_folders, next_status)?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
+                guard.next_folder_seq = next_seq;
                 guard.commands.push(cmd);
                 Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
                 return Ok(());
@@ -2745,32 +2754,38 @@ impl StudioBackendHandle for MockStudioBackend {
                     }));
                 }
                 let target = folder_id.trim();
-                guard.sample_folders.retain(|f| f.folder_id != target);
-                let state = SampleCatalogState {
-                    folders: guard.sample_folders.clone(),
-                    status: guard.catalog_status.clone(),
-                };
+                let mut next_folders = guard.sample_folders.clone();
+                next_folders.retain(|f| f.folder_id != target);
+                let state = SampleCatalogState::new(next_folders, guard.catalog_status.clone())?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
                 guard.commands.push(cmd);
                 Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
                 return Ok(());
             }
             ProjectCommand::RescanSampleCatalog { job_id } => {
+                if job_id.is_some_and(|id| id.as_u64() == 0) {
+                    return Err(ProtocolError::Format(FormatError::InvalidJobSpec(
+                        "rescan job_id must be >= 1",
+                    )));
+                }
                 let total = guard.mock_samples.len() as u64;
-                for folder in &mut guard.sample_folders {
+                let mut next_folders = guard.sample_folders.clone();
+                for folder in &mut next_folders {
                     if folder.enabled {
                         folder.indexed_count = total;
                         folder.last_scanned_epoch_ms = Some(1_700_000_100_000);
                     }
                 }
-                guard.catalog_status.is_scanning = false;
-                guard.catalog_status.active_job_id = *job_id;
-                guard.catalog_status.scanned_files = total;
-                guard.catalog_status.total_files = total;
-                guard.catalog_status.indexed_samples = total;
-                let state = SampleCatalogState {
-                    folders: guard.sample_folders.clone(),
-                    status: guard.catalog_status.clone(),
-                };
+                let mut next_status = guard.catalog_status.clone();
+                next_status.is_scanning = false;
+                next_status.active_job_id = None;
+                next_status.scanned_files = total;
+                next_status.total_files = total;
+                next_status.indexed_samples = total;
+                let state = SampleCatalogState::new(next_folders, next_status)?;
+                guard.sample_folders = state.folders.clone();
+                guard.catalog_status = state.status.clone();
                 guard.commands.push(cmd);
                 Self::broadcast(&mut guard, BackendEvent::SampleCatalogUpdated(state));
                 return Ok(());

@@ -6,11 +6,12 @@ use isor_core::{RevisionId, TrackId};
 use isor_protocol::{
     AbSlot, BackendEvent, CatalogIndexStatus, CoreInstrumentKind, CoreRackSpec,
     DEFAULT_AUDITION_GAIN_DB, DEFAULT_DRUM_PAD_LABELS, DRUM_PAD_BASE_MIDI_NOTE, DRUM_PAD_COUNT,
-    DrumPadBinding, DrumPadTomlDto, InstrumentTomlDto, JobId, MockStudioBackend, ProjectCommand,
-    RackInstrumentKind, RackInstrumentSpec, RackTomlDto, SampleAuditionState, SampleCatalogQuery,
-    SampleCatalogState, SampleCategory, SampleDragPayload, SampleFolderSpec, SampleMatch,
-    SampleSearchMatch, SampleSearchResponse, SessionViewSnapshot, SpectralBrightness,
-    StudioBackendHandle, TrackKind, TrackSnapshot, schemars, serde_json, validate_sha256_hex,
+    DrumPadBinding, DrumPadTomlDto, FormatError, InstrumentTomlDto, JobId, MockStudioBackend,
+    ProjectCommand, ProtocolError, RackInstrumentKind, RackInstrumentSpec, RackTomlDto,
+    SampleAuditionState, SampleCatalogQuery, SampleCatalogState, SampleCategory, SampleDragPayload,
+    SampleFolderSpec, SampleMatch, SampleSearchMatch, SampleSearchResponse, SessionViewSnapshot,
+    SpectralBrightness, StudioBackendHandle, TrackKind, TrackSnapshot, schemars, serde_json,
+    validate_sha256_hex,
 };
 
 #[test]
@@ -383,14 +384,20 @@ fn mock_studio_backend_handles_catalog_audition_and_drum_pad_commands() {
         other => panic!("expected SampleCatalogUpdated, got {other:?}"),
     };
 
-    // 2. RescanSampleCatalog -> SampleCatalogUpdated
+    // 2. RescanSampleCatalog -> SampleCatalogUpdated (clears active_job_id when is_scanning == false)
     backend
         .send_command(ProjectCommand::RescanSampleCatalog {
             job_id: Some(JobId::new(42)),
         })
         .expect("rescan");
     let ev = rx.try_recv().expect("rescan event");
-    assert!(matches!(ev, BackendEvent::SampleCatalogUpdated(s) if s.status.indexed_samples >= 5));
+    assert!(matches!(
+        ev,
+        BackendEvent::SampleCatalogUpdated(s)
+            if !s.status.is_scanning
+                && s.status.active_job_id.is_none()
+                && s.status.indexed_samples >= 5
+    ));
 
     // 3. QuerySampleCatalog -> SampleSearchResults (including category + half-time BPM)
     let query = SampleCatalogQuery::new("kick", Some(SampleCategory::Kick), Some(60.0), None, 8)
@@ -552,4 +559,141 @@ fn mock_studio_backend_handles_catalog_audition_and_drum_pad_commands() {
             .len(),
         1
     );
+}
+
+#[test]
+fn sample_category_serde_and_schema_match_canonical_as_str() {
+    for category in SampleCategory::ALL {
+        let canonical_json = format!("\"{}\"", category.as_str());
+        let serialized = serde_json::to_string(&category).expect("serialize SampleCategory");
+        assert_eq!(
+            serialized, canonical_json,
+            "SampleCategory::{category:?} serde wire tag must match as_str()"
+        );
+        let roundtrip: SampleCategory =
+            serde_json::from_str(&canonical_json).expect("deserialize canonical SampleCategory");
+        assert_eq!(roundtrip, category);
+    }
+
+    // Backward-compatible legacy alias `"hi_hat"` still deserializes to `SampleCategory::HiHat`.
+    let legacy_hihat: SampleCategory =
+        serde_json::from_str("\"hi_hat\"").expect("deserialize legacy hi_hat alias");
+    assert_eq!(legacy_hihat, SampleCategory::HiHat);
+
+    // Nested DTOs accept canonical `"hihat"` (and legacy `"hi_hat"`) and serialize `"hihat"`.
+    let query_from_canonical: SampleCatalogQuery = serde_json::from_value(serde_json::json!({
+        "query": "crisp",
+        "category": "hihat",
+        "limit": 8
+    }))
+    .expect("SampleCatalogQuery with canonical hihat");
+    assert_eq!(query_from_canonical.category, Some(SampleCategory::HiHat));
+    assert_eq!(
+        serde_json::to_value(&query_from_canonical).expect("serialize query")["category"],
+        serde_json::json!("hihat")
+    );
+
+    let drag_from_canonical: SampleDragPayload = serde_json::from_value(serde_json::json!({
+        "sample_id": "s-hihat-1",
+        "name": "Closed Hat",
+        "path": "/samples/closed_hat.wav",
+        "category": "hihat"
+    }))
+    .expect("SampleDragPayload with canonical hihat");
+    assert_eq!(drag_from_canonical.category, Some(SampleCategory::HiHat));
+    assert_eq!(
+        serde_json::to_value(&drag_from_canonical).expect("serialize drag")["category"],
+        serde_json::json!("hihat")
+    );
+
+    let drag_from_alias: SampleDragPayload = serde_json::from_value(serde_json::json!({
+        "sample_id": "s-hihat-2",
+        "name": "Open Hat",
+        "path": "/samples/open_hat.wav",
+        "category": "hi_hat"
+    }))
+    .expect("SampleDragPayload with legacy hi_hat alias");
+    assert_eq!(drag_from_alias.category, Some(SampleCategory::HiHat));
+
+    // Generated JSON Schema advertises `"hihat"` and never `"hi_hat"`.
+    let category_schema =
+        serde_json::to_string(&schemars::schema_for!(SampleCategory)).expect("category schema");
+    assert!(category_schema.contains("\"hihat\""));
+    assert!(!category_schema.contains("\"hi_hat\""));
+
+    let query_schema =
+        serde_json::to_string(&schemars::schema_for!(SampleCatalogQuery)).expect("query schema");
+    assert!(query_schema.contains("\"hihat\""));
+    assert!(!query_schema.contains("\"hi_hat\""));
+}
+
+#[test]
+fn mock_studio_backend_enforces_rescan_job_id_and_unique_folder_ids() {
+    let backend = MockStudioBackend::new(SessionViewSnapshot::default());
+    let rx = backend.subscribe_events();
+    let _ = rx.try_recv().expect("initial snapshot");
+
+    // 1. RescanSampleCatalog rejects JobId(0) matching production SessionStore / StudioCrewBackend.
+    let err = backend
+        .send_command(ProjectCommand::RescanSampleCatalog {
+            job_id: Some(JobId::new(0)),
+        })
+        .expect_err("JobId(0) must be rejected");
+    assert_eq!(
+        err,
+        ProtocolError::Format(FormatError::InvalidJobSpec("rescan job_id must be >= 1"))
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "rejected RescanSampleCatalog must not broadcast SampleCatalogUpdated"
+    );
+    assert!(backend.recorded_commands().is_empty());
+
+    // 2. Pre-install folders using `folder-001` and `folder-002` plus an active scanning job.
+    let f1 = SampleFolderSpec::new("folder-001", PathBuf::from("/samples/a"), true, 3, None)
+        .expect("f1");
+    let f2 = SampleFolderSpec::new("folder-002", PathBuf::from("/samples/b"), true, 4, None)
+        .expect("f2");
+    let scanning = CatalogIndexStatus::new(true, Some(JobId::new(7)), 2, 10, 7, 0, None)
+        .expect("scanning status");
+    let initial_state = SampleCatalogState::new(vec![f1, f2], scanning).expect("valid state");
+    backend.set_mock_catalog_state(initial_state);
+    let _ = rx.try_recv().expect("installed state event");
+
+    // 3. Synchronous RescanSampleCatalog finishes with is_scanning == false and active_job_id == None.
+    backend
+        .send_command(ProjectCommand::RescanSampleCatalog {
+            job_id: Some(JobId::new(99)),
+        })
+        .expect("valid rescan");
+    match rx.try_recv().expect("rescan updated") {
+        BackendEvent::SampleCatalogUpdated(state) => {
+            assert!(!state.status.is_scanning);
+            assert_eq!(state.status.active_job_id, None);
+            state.validate().expect("validated rescan state");
+        }
+        other => panic!("expected SampleCatalogUpdated, got {other:?}"),
+    }
+    let stored_after_rescan = backend.sample_catalog_state();
+    assert!(!stored_after_rescan.status.is_scanning);
+    assert_eq!(stored_after_rescan.status.active_job_id, None);
+
+    // 4. AddSampleFolder skips pre-installed folder-001/folder-002 and produces a valid unique state.
+    backend
+        .send_command(ProjectCommand::AddSampleFolder {
+            path: PathBuf::from("/samples/c"),
+        })
+        .expect("add folder without duplicate id");
+    match rx.try_recv().expect("add folder updated") {
+        BackendEvent::SampleCatalogUpdated(state) => {
+            assert_eq!(state.folders.len(), 3);
+            assert_eq!(state.folders[0].folder_id, "folder-001");
+            assert_eq!(state.folders[1].folder_id, "folder-002");
+            assert_eq!(state.folders[2].folder_id, "folder-003");
+            assert!(!state.status.is_scanning);
+            assert_eq!(state.status.active_job_id, None);
+            state.validate().expect("unique folder_ids");
+        }
+        other => panic!("expected SampleCatalogUpdated, got {other:?}"),
+    }
 }

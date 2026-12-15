@@ -139,6 +139,7 @@ pub fn validate_sha256_hex(raw: &str, field: &'static str) -> Result<String, For
 pub enum SampleCategory {
     Kick,
     Snare,
+    #[serde(rename = "hihat", alias = "hi_hat")]
     HiHat,
     Clap,
     Bass,
