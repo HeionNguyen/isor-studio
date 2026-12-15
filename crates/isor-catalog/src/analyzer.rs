@@ -127,24 +127,31 @@ pub fn analyze_pcm(buf: &OfflineRenderBuffer, path: &Path, sha256: String) -> An
 
     let mut mono = Vec::with_capacity(frame_count);
     let mut peak = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
+    let mut sum_sq_l = 0.0_f64;
+    let mut sum_sq_r = 0.0_f64;
     for (&raw_l, &raw_r) in buf.left[..frame_count]
         .iter()
         .zip(&buf.right[..frame_count])
     {
         let l = sanitize_f32(raw_l);
         let r = sanitize_f32(raw_r);
-        let m = 0.5 * (f64::from(l) + f64::from(r));
+        let lf = f64::from(l);
+        let rf = f64::from(r);
+        let m = 0.5 * (lf + rf);
         mono.push(m as f32);
-        let abs_lr = f64::from(l.abs().max(r.abs()));
+        let abs_lr = lf.abs().max(rf.abs());
         if abs_lr > peak {
             peak = abs_lr;
         }
-        sum_sq += m * m;
+        sum_sq_l += lf * lf;
+        sum_sq_r += rf * rf;
     }
 
     let rms = if frame_count > 0 {
-        (sum_sq / (frame_count as f64)).sqrt()
+        let frames_f64 = frame_count as f64;
+        let rms_l = (sum_sq_l / frames_f64).sqrt();
+        let rms_r = (sum_sq_r / frames_f64).sqrt();
+        rms_l.max(rms_r)
     } else {
         0.0
     };
@@ -152,13 +159,16 @@ pub fn analyze_pcm(buf: &OfflineRenderBuffer, path: &Path, sha256: String) -> An
     let spectral_centroid_hz = compute_spectral_centroid_hz(&mono, sample_rate);
 
     let (stem_tokens, parent_tokens) = tokenize_path(path);
-    let has_loop_hint = stem_tokens
-        .iter()
-        .chain(parent_tokens.iter())
-        .any(|t| matches!(t.as_str(), "loop" | "loops" | "break" | "groove" | "bpm"));
+    let has_loop_hint = stem_tokens.iter().chain(parent_tokens.iter()).any(|t| {
+        matches!(
+            t.as_str(),
+            "loop" | "loops" | "break" | "groove" | "drumloop" | "bpm"
+        )
+    });
     let filename_bpm_hint = extract_bpm_hint(&stem_tokens);
 
-    let bpm = if duration_ms >= MIN_LOOP_DURATION_MS || has_loop_hint {
+    let bpm = if duration_ms >= MIN_LOOP_DURATION_MS || has_loop_hint || filename_bpm_hint.is_some()
+    {
         detect_bpm_autocorr(&mono, sample_rate)
             .or(filename_bpm_hint)
             .map(round_bpm)
@@ -770,7 +780,7 @@ fn detect_root_pitch_yin(mono: &[f32], sample_rate: u32) -> (Option<u8>, Option<
 
 fn parabolic_peak_offset(left: f64, center: f64, right: f64) -> f64 {
     let denom = left - 2.0 * center + right;
-    if denom.abs() <= 1e-12 {
+    if denom >= -1e-12 {
         return 0.0;
     }
     (0.5 * (left - right) / denom).clamp(-0.5, 0.5)
@@ -778,7 +788,7 @@ fn parabolic_peak_offset(left: f64, center: f64, right: f64) -> f64 {
 
 fn parabolic_valley_offset(left: f64, center: f64, right: f64) -> f64 {
     let denom = left - 2.0 * center + right;
-    if denom.abs() <= 1e-12 {
+    if denom <= 1e-12 {
         return 0.0;
     }
     (0.5 * (left - right) / denom).clamp(-0.5, 0.5)
@@ -846,23 +856,62 @@ fn extract_bpm_hint(tokens: &[String]) -> Option<f64> {
 
 fn extract_key_hint(tokens: &[String]) -> Option<String> {
     for tok in tokens {
-        if tok.len() > 4 {
+        if tok.len() < 2 || tok.len() > 7 {
             continue;
         }
-        let cleaned = tok
-            .strip_suffix("min")
+        let (cleaned, has_explicit_mode, has_short_m) = if let Some(s) = tok
+            .strip_suffix("minor")
+            .or_else(|| tok.strip_suffix("major"))
+            .or_else(|| tok.strip_suffix("min"))
             .or_else(|| tok.strip_suffix("maj"))
-            .or_else(|| tok.strip_suffix('m'))
-            .unwrap_or(tok.as_str());
-        if let Some(pc) = parse_pitch_class_case_insensitive(cleaned) {
-            // Avoid matching single-letter noise like "a" unless accompanied by minor/major suffix
-            // or sharp/flat accidental.
-            if tok.len() >= 2 {
-                return Some(pc.sharp_name().to_owned());
-            }
+        {
+            (s, true, false)
+        } else if let Some(s) = tok.strip_suffix('m') {
+            (s, false, true)
+        } else {
+            (tok.as_str(), false, false)
+        };
+        if let Some(pc) = parse_filename_key_pitch_class(cleaned, has_explicit_mode, has_short_m) {
+            return Some(pc.sharp_name().to_owned());
         }
     }
     None
+}
+
+fn parse_filename_key_pitch_class(
+    cleaned: &str,
+    has_explicit_mode: bool,
+    has_short_m: bool,
+) -> Option<PitchClass> {
+    let mut chars = cleaned.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    if !matches!(first, 'A'..='G') {
+        return None;
+    }
+    let rest = chars.as_str();
+    let canonical = match rest {
+        "" => {
+            if !has_explicit_mode && !has_short_m {
+                return None;
+            }
+            first.to_string()
+        }
+        "#" => format!("{first}#"),
+        "s" => {
+            if !has_explicit_mode {
+                return None;
+            }
+            format!("{first}#")
+        }
+        "b" => {
+            if matches!(first, 'D' | 'C' | 'F') && !has_explicit_mode {
+                return None;
+            }
+            format!("{first}b")
+        }
+        _ => return None,
+    };
+    PitchClass::parse(&canonical).ok()
 }
 
 pub(crate) fn parse_pitch_class_case_insensitive(raw: &str) -> Option<PitchClass> {
@@ -1012,4 +1061,201 @@ fn build_semantic_tags(
     }
 
     tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unpitched_noise_buffer(sr: u32, duration_ms: u32) -> OfflineRenderBuffer {
+        let frames = ((u64::from(sr) * u64::from(duration_ms)) / 1000) as usize;
+        let mut left = Vec::with_capacity(frames);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for _ in 0..frames {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let raw = ((state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f64 / 16_777_216.0)
+                * 2.0
+                - 1.0;
+            left.push((raw * 0.4) as f32);
+        }
+        let right = left.clone();
+        OfflineRenderBuffer {
+            sample_rate: sr,
+            left,
+            right,
+        }
+    }
+
+    #[test]
+    fn parabolic_offset_enforces_concavity_and_convexity_signs() {
+        // Concave-down peak shifts toward the higher neighbor.
+        let peak_shift = parabolic_peak_offset(0.8, 1.0, 0.9);
+        assert!(
+            peak_shift > 0.0 && peak_shift <= 0.5,
+            "expected positive shift toward higher right neighbor, got {peak_shift}"
+        );
+        // Upward-opening triple (`denom > 0`) is not a peak -> must return 0.0.
+        assert_eq!(parabolic_peak_offset(1.2, 1.0, 1.1), 0.0);
+        assert_eq!(parabolic_peak_offset(1.0, 1.0, 1.0), 0.0);
+
+        // Concave-up valley shifts toward the lower neighbor.
+        let valley_shift = parabolic_valley_offset(0.2, 0.0, 0.1);
+        assert!(
+            valley_shift > 0.0 && valley_shift <= 0.5,
+            "expected positive shift toward lower right neighbor, got {valley_shift}"
+        );
+        // Downward-opening triple (`denom < 0`) is not a valley -> must return 0.0.
+        assert_eq!(parabolic_valley_offset(-0.2, 0.0, -0.1), 0.0);
+        assert_eq!(parabolic_valley_offset(0.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn extract_key_hint_handles_accidental_modes_and_rejects_non_key_tokens() {
+        let cases = [
+            ("pad_F#min.wav", Some("F#")),
+            ("pad_F#minor.wav", Some("F#")),
+            ("chord_Bbmaj.wav", Some("A#")),
+            ("chord_C#major.wav", Some("C#")),
+            ("synth_Ebmin.wav", Some("D#")),
+            ("pad_Aminor.wav", Some("A")),
+            ("pad_Cmajor.wav", Some("C")),
+            ("pad_fsmin.wav", Some("F#")),
+            ("chord_dbmaj.wav", Some("C#")),
+            ("kick_0_db.wav", None),
+            ("cb_perc.wav", None),
+            ("hit_as_is.wav", None),
+            ("es_perc.wav", None),
+            ("bs_drum.wav", None),
+            ("drum_fs.wav", None),
+        ];
+        let noise = unpitched_noise_buffer(44_100, 300);
+        for (filename, expected_key) in cases {
+            let analyzed = analyze_pcm(&noise, Path::new(filename), "0".repeat(64));
+            assert_eq!(
+                analyzed.key_name.as_deref(),
+                expected_key,
+                "unexpected key_name for {filename}"
+            );
+        }
+
+        // Explicit `parse_pitch_class_case_insensitive` remains permissive for search queries.
+        assert_eq!(
+            parse_pitch_class_case_insensitive("fs").map(PitchClass::sharp_name),
+            Some("F#")
+        );
+        assert_eq!(
+            parse_pitch_class_case_insensitive("db").map(PitchClass::sharp_name),
+            Some("C#")
+        );
+    }
+
+    #[test]
+    fn analyze_pcm_preserves_short_attached_bpm_and_drumloop_hints() {
+        let short_kick = unpitched_noise_buffer(44_100, 400);
+        let attached = analyze_pcm(&short_kick, Path::new("kick_120bpm.wav"), "1".repeat(64));
+        let spaced = analyze_pcm(&short_kick, Path::new("kick_120_bpm.wav"), "1".repeat(64));
+        assert_eq!(attached.bpm, Some(120.0));
+        assert_eq!(spaced.bpm, Some(120.0));
+
+        // 1-bar high-tempo drumloop (`~1412 ms < MIN_LOOP_DURATION_MS`) with no sharp onsets
+        // must preserve `filename_bpm_hint` instead of discarding it to `None`.
+        let sr = 44_100_u32;
+        let frames = ((u64::from(sr) * 1_412) / 1000) as usize;
+        // 500 Hz has exact integer cycles per 10ms hop (441 samples), yielding zero onset ripple.
+        let steady: Vec<f32> = (0..frames)
+            .map(|i| ((2.0 * PI * 500.0 * (i as f64) / f64::from(sr)).sin() * 0.5) as f32)
+            .collect();
+        let short_loop = OfflineRenderBuffer {
+            sample_rate: sr,
+            left: steady.clone(),
+            right: steady,
+        };
+        let analyzed_loop = analyze_pcm(
+            &short_loop,
+            Path::new("170bpm_drumloop.wav"),
+            "2".repeat(64),
+        );
+        assert_eq!(analyzed_loop.category, SampleCategory::Loop);
+        assert_eq!(analyzed_loop.bpm, Some(170.0));
+
+        // Short rhythmic `drumloop` without a filename BPM token also runs autocorr via `has_loop_hint`.
+        let beat_period = 60.0 / 170.0;
+        let mut pulse = vec![0.0_f32; frames];
+        let mut beat_t = 0.0_f64;
+        while beat_t < 1.412 {
+            let start = (beat_t * f64::from(sr)).round() as usize;
+            let hit_len = (sr as usize) / 10;
+            for j in 0..hit_len {
+                let idx = start + j;
+                if idx >= frames {
+                    break;
+                }
+                let local_t = (j as f64) / f64::from(sr);
+                let env = (-local_t / 0.020).exp();
+                pulse[idx] = ((2.0 * PI * 100.0 * local_t).sin() * env * 0.85) as f32;
+            }
+            beat_t += beat_period;
+        }
+        let rhythmic_short_loop = OfflineRenderBuffer {
+            sample_rate: sr,
+            left: pulse.clone(),
+            right: pulse,
+        };
+        let detected = analyze_pcm(
+            &rhythmic_short_loop,
+            Path::new("fast_drumloop.wav"),
+            "5".repeat(64),
+        );
+        assert_eq!(detected.category, SampleCategory::Loop);
+        let detected_bpm = detected.bpm.expect("drumloop should detect BPM < 1500ms");
+        assert!(
+            (detected_bpm - 170.0).abs() <= 5.0,
+            "expected ~170 BPM for short drumloop, got {detected_bpm}"
+        );
+    }
+
+    #[test]
+    fn analyze_pcm_stereo_crest_factor_avoids_hard_pan_and_antiphase_bias() {
+        let sr = 44_100_u32;
+        let frames = (sr as usize * 800) / 1000;
+
+        // Hard-panned sustained bass note (`L = 55 Hz sine, R = 0.0`).
+        let mut left = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(sr);
+            left.push(((2.0 * PI * 55.0 * t).sin() * 0.8) as f32);
+        }
+        let hard_panned = OfflineRenderBuffer {
+            sample_rate: sr,
+            left: left.clone(),
+            right: vec![0.0; frames],
+        };
+        let analyzed_pan = analyze_pcm(&hard_panned, Path::new("01_tone.wav"), "3".repeat(64));
+        assert!(
+            (analyzed_pan.crest_factor_db - 3.01).abs() < 0.5,
+            "hard-panned sine crest should be ~3.01 dB, got {}",
+            analyzed_pan.crest_factor_db
+        );
+        assert_eq!(
+            analyzed_pan.category,
+            SampleCategory::Bass,
+            "hard-panned sustained bass must not be misclassified as Kick"
+        );
+
+        // Anti-phase stereo sine (`L = +s, R = -s`): mono sum cancels to 0, stereo crest is ~3.01 dB.
+        let right_inv: Vec<f32> = left.iter().map(|s| -*s).collect();
+        let antiphase = OfflineRenderBuffer {
+            sample_rate: sr,
+            left,
+            right: right_inv,
+        };
+        let analyzed_anti = analyze_pcm(&antiphase, Path::new("02_wide.wav"), "4".repeat(64));
+        assert!(
+            (analyzed_anti.crest_factor_db - 3.01).abs() < 0.5,
+            "anti-phase sine crest should be ~3.01 dB, got {}",
+            analyzed_anti.crest_factor_db
+        );
+    }
 }

@@ -106,7 +106,8 @@ impl SampleIndexer {
         let mut scanned_files = 0_u64;
         let mut total_files = 0_u64;
         let mut pending_tasks: Vec<PendingFileTask> = Vec::new();
-        let mut scanned_folder_ids: Vec<String> = Vec::new();
+        let mut scanned_folders: Vec<(String, bool)> = Vec::new();
+        let mut claimed_paths: HashSet<String> = HashSet::new();
 
         for folder in folders.iter().filter(|f| f.enabled) {
             if cancel.load(Ordering::Relaxed) {
@@ -129,6 +130,7 @@ impl SampleIndexer {
                 &folder.folder_id,
                 cancel,
                 &existing_fps,
+                &mut claimed_paths,
                 &mut discovered_paths,
                 &mut pending_tasks,
                 &mut skipped_unchanged,
@@ -136,16 +138,18 @@ impl SampleIndexer {
                 &mut walk_errors,
             );
 
+            let had_walk_errors = !walk_errors.is_empty();
             for err_msg in walk_errors {
                 error_count += 1;
                 last_error = Some(Arc::from(err_msg));
             }
 
-            if walk_completed {
+            let clean_walk = walk_completed && !had_walk_errors;
+            if clean_walk {
                 let pruned = db.prune_folder_samples(&folder.folder_id, &discovered_paths)?;
                 pruned_deleted += pruned as u64;
-                scanned_folder_ids.push(folder.folder_id.clone());
             }
+            scanned_folders.push((folder.folder_id.clone(), clean_walk));
         }
 
         scanned_files += skipped_unchanged;
@@ -230,12 +234,16 @@ impl SampleIndexer {
                     match outcome {
                         WorkerOutcome::Indexed(record) => {
                             batch.push(record);
-                            newly_indexed += 1;
                             scanned_files += 1;
                             if batch.len() >= batch_size {
-                                if let Err(err) = db.upsert_samples(&batch) {
-                                    coordinator_err = Some(err);
-                                    break;
+                                match db.upsert_samples_for_existing_folders(&batch) {
+                                    Ok(upserted) => {
+                                        newly_indexed += upserted as u64;
+                                    }
+                                    Err(err) => {
+                                        coordinator_err = Some(err);
+                                        break;
+                                    }
                                 }
                                 batch.clear();
                                 let indexed_now = db
@@ -273,11 +281,15 @@ impl SampleIndexer {
                     }
                 }
 
-                if coordinator_err.is_none()
-                    && !batch.is_empty()
-                    && let Err(err) = db.upsert_samples(&batch)
-                {
-                    coordinator_err = Some(err);
+                if coordinator_err.is_none() && !batch.is_empty() {
+                    match db.upsert_samples_for_existing_folders(&batch) {
+                        Ok(upserted) => {
+                            newly_indexed += upserted as u64;
+                        }
+                        Err(err) => {
+                            coordinator_err = Some(err);
+                        }
+                    }
                 }
             });
 
@@ -291,11 +303,13 @@ impl SampleIndexer {
         }
 
         let scan_epoch_ms = current_epoch_ms();
-        for folder_id in &scanned_folder_ids {
-            let _ = db.update_folder_scan_stats(
-                folder_id,
-                if cancelled { None } else { Some(scan_epoch_ms) },
-            )?;
+        for (folder_id, clean_walk) in &scanned_folders {
+            let epoch = if cancelled || !*clean_walk {
+                None
+            } else {
+                Some(scan_epoch_ms)
+            };
+            let _ = db.update_folder_scan_stats(folder_id, epoch)?;
         }
 
         let final_indexed = db.sample_count().unwrap_or(initial_samples);
@@ -327,6 +341,7 @@ fn walk_folder_audio_files(
     folder_id: &str,
     cancel: &AtomicBool,
     existing_fps: &std::collections::HashMap<PathBuf, crate::db::FileFingerprint>,
+    claimed_paths: &mut HashSet<String>,
     discovered_paths: &mut HashSet<String>,
     pending_tasks: &mut Vec<PendingFileTask>,
     skipped_unchanged: &mut u64,
@@ -389,6 +404,10 @@ fn walk_folder_audio_files(
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
+            let path_str = path.to_string_lossy().into_owned();
+            if claimed_paths.contains(&path_str) {
+                continue;
+            }
             let meta = match std::fs::metadata(&path) {
                 Ok(m) => m,
                 Err(err) => {
@@ -398,7 +417,7 @@ fn walk_folder_audio_files(
             };
             let file_size = meta.len();
             let mtime_ms = file_mtime_ms(&meta);
-            let path_str = path.to_string_lossy().into_owned();
+            claimed_paths.insert(path_str.clone());
             discovered_paths.insert(path_str.clone());
             *total_files += 1;
 

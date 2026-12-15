@@ -717,3 +717,356 @@ fn folder_removal_cascades_samples_and_fts5_and_handles_corrupt_audio() {
 
     db.close().expect("close db");
 }
+
+#[test]
+fn concurrent_remove_folder_during_wal_scan_does_not_abort_sibling_folder() {
+    let tmp = TempDirGuard::new("concurrent_remove");
+    let folder_a_dir = tmp.path().join("a_remove_me");
+    let folder_b_dir = tmp.path().join("b_keep_me");
+    std::fs::create_dir_all(&folder_a_dir).expect("create folder a");
+    std::fs::create_dir_all(&folder_b_dir).expect("create folder b");
+
+    let sr = 44_100_u32;
+    let (kl, kr) = synth_deep_kick(sr);
+    let (hl, hr) = synth_bright_hihat(sr);
+    write_stereo_wav_pcm16(&folder_a_dir.join("a_kick_1.wav"), sr, &kl, &kr);
+    write_stereo_wav_pcm16(&folder_a_dir.join("a_kick_2.wav"), sr, &kl, &kr);
+    write_stereo_wav_pcm16(&folder_b_dir.join("b_hat_1.wav"), sr, &hl, &hr);
+    write_stereo_wav_pcm16(&folder_b_dir.join("b_hat_2.wav"), sr, &hl, &hr);
+
+    let db_path = tmp.path().join("catalog.db");
+    let mut primary_db = SampleCatalogDb::open(&db_path).expect("open primary db");
+    let folder_a = primary_db.add_folder(&folder_a_dir).expect("add folder a");
+    let folder_b = primary_db.add_folder(&folder_b_dir).expect("add folder b");
+
+    // Verify strict `upsert_samples` still rejects missing folder FK for direct callers,
+    // while `upsert_samples_for_existing_folders` filters them safely.
+    let dummy_sha = "c".repeat(64);
+    let missing_rec = SampleRecord {
+        sample_id: "smp_missing_fk".to_owned(),
+        folder_id: "fld_nonexistent0000".to_owned(),
+        path: "/tmp/nonexistent/sample.wav".to_owned(),
+        name: "missing_fk".to_owned(),
+        sha256: dummy_sha.clone(),
+        file_size: 128,
+        mtime_ms: 1_000,
+        duration_ms: 200,
+        sample_rate: sr,
+        bpm: None,
+        root_midi_note: None,
+        key_name: None,
+        integrated_lufs: Some(-12.0),
+        spectral_centroid_hz: Some(500.0),
+        crest_factor_db: Some(10.0),
+        category: SampleCategory::Kick,
+        tags: vec!["kick".to_owned()],
+    };
+    assert!(
+        primary_db
+            .upsert_samples(std::slice::from_ref(&missing_rec))
+            .is_err(),
+        "direct upsert_samples must remain strict on FK violations"
+    );
+    assert_eq!(
+        primary_db
+            .upsert_samples_for_existing_folders(&[missing_rec])
+            .expect("skip missing folder"),
+        0
+    );
+
+    // Run background scan on a dedicated WAL connection while primary removes `folder_a`
+    // after `scan_catalog` has already snapshotted & queued tasks for both folders.
+    let mut scan_db = SampleCatalogDb::open(&db_path).expect("open scan db");
+    let indexer = SampleIndexer::new()
+        .with_worker_threads(2)
+        .with_batch_size(64);
+    let cancel = AtomicBool::new(false);
+    let mut removed_once = false;
+    let report = indexer
+        .scan_catalog(&mut scan_db, Some(JobId::new(10)), &cancel, |st| {
+            if st.is_scanning && !removed_once {
+                removed_once = true;
+                let deleted = primary_db
+                    .remove_folder(&folder_a.folder_id)
+                    .expect("concurrent remove_folder");
+                assert!(deleted);
+            }
+        })
+        .expect("scan must survive concurrent remove_folder without FK abort");
+
+    assert!(removed_once);
+    assert!(!report.cancelled);
+    assert_eq!(report.error_count, 0);
+    assert_eq!(
+        primary_db.sample_count().expect("remaining sample count"),
+        2,
+        "all sibling folder_b samples must be persisted"
+    );
+    let remaining_folders = primary_db.list_folders().expect("list folders");
+    assert_eq!(remaining_folders.len(), 1);
+    assert_eq!(remaining_folders[0].folder_id, folder_b.folder_id);
+    assert_eq!(remaining_folders[0].indexed_count, 2);
+
+    scan_db.close().expect("close scan db");
+    primary_db.close().expect("close primary db");
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_error_preserves_existing_samples_and_last_scanned_timestamp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode {
+        path: PathBuf,
+    }
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let tmp = TempDirGuard::new("walk_err_preserve");
+    let root_dir = tmp.path().join("pack");
+    let readable_dir = root_dir.join("readable");
+    let locked_dir = root_dir.join("locked");
+    std::fs::create_dir_all(&readable_dir).expect("create readable dir");
+    std::fs::create_dir_all(&locked_dir).expect("create locked dir");
+
+    let sr = 44_100_u32;
+    let (kl, kr) = synth_deep_kick(sr);
+    let (hl, hr) = synth_bright_hihat(sr);
+    write_stereo_wav_pcm16(&readable_dir.join("kick.wav"), sr, &kl, &kr);
+    write_stereo_wav_pcm16(&locked_dir.join("hihat.wav"), sr, &hl, &hr);
+
+    let db_path = tmp.path().join("catalog.db");
+    let mut db = SampleCatalogDb::open(&db_path).expect("open db");
+    db.add_folder(&root_dir).expect("add root folder");
+
+    let indexer = SampleIndexer::new().with_worker_threads(2);
+    let cancel = AtomicBool::new(false);
+    let first = indexer
+        .scan_catalog(&mut db, None, &cancel, |_| {})
+        .expect("initial scan");
+    assert_eq!(first.newly_indexed, 2);
+    assert_eq!(first.error_count, 0);
+    let initial_epoch = db.list_folders().expect("list folders")[0]
+        .last_scanned_epoch_ms
+        .expect("initial last_scanned_epoch_ms");
+
+    // Remove read/execute permissions on `locked_dir` so `read_dir` fails during walk.
+    let _restore = RestoreDirMode {
+        path: locked_dir.clone(),
+    };
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 locked_dir");
+
+    // If running under a privileged user where chmod 000 is still readable, skip assertion.
+    if std::fs::read_dir(&locked_dir).is_ok() {
+        db.close().expect("close db");
+        return;
+    }
+
+    std::thread::sleep(Duration::from_millis(5));
+    let failed_walk = indexer
+        .scan_catalog(&mut db, None, &cancel, |_| {})
+        .expect("scan with walk error");
+    assert!(failed_walk.error_count >= 1);
+    assert_eq!(
+        failed_walk.pruned_deleted, 0,
+        "walk error must suppress prune_folder_samples"
+    );
+    assert_eq!(
+        db.sample_count().expect("sample count after walk error"),
+        2,
+        "existing sample in unreadable subtree must be preserved"
+    );
+    let after_err_epoch = db.list_folders().expect("list folders")[0].last_scanned_epoch_ms;
+    assert_eq!(
+        after_err_epoch,
+        Some(initial_epoch),
+        "last_scanned_epoch_ms must not advance when walk had errors"
+    );
+
+    drop(_restore);
+    db.close().expect("close db");
+}
+
+#[test]
+fn add_folder_normalizes_trailing_slashes_and_nested_folders_deduplicate_without_ping_pong() {
+    let tmp = TempDirGuard::new("nested_dedup");
+    let root_dir = tmp.path().join("samples");
+    let nested_dir = root_dir.join("drums");
+    std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+
+    let sr = 44_100_u32;
+    let (kl, kr) = synth_deep_kick(sr);
+    let (hl, hr) = synth_bright_hihat(sr);
+    write_stereo_wav_pcm16(&root_dir.join("root_hat.wav"), sr, &hl, &hr);
+    write_stereo_wav_pcm16(&nested_dir.join("nested_kick.wav"), sr, &kl, &kr);
+
+    let db_path = tmp.path().join("catalog.db");
+    let mut db = SampleCatalogDb::open(&db_path).expect("open db");
+
+    // Trailing slashes must normalize to the exact same folder_id and single row.
+    let f1 = db.add_folder(&root_dir).expect("add root");
+    let with_slash = PathBuf::from(format!("{}/", root_dir.display()));
+    let with_multi_slash = PathBuf::from(format!("{}///", root_dir.display()));
+    let f2 = db.add_folder(&with_slash).expect("add root with slash");
+    let f3 = db
+        .add_folder(&with_multi_slash)
+        .expect("add root with multi slash");
+    assert_eq!(f1.folder_id, f2.folder_id);
+    assert_eq!(f1.folder_id, f3.folder_id);
+    assert_eq!(f1.path, root_dir);
+    assert_eq!(db.list_folders().expect("list folders").len(), 1);
+
+    // Root `"/"` is preserved.
+    let root_slash = db.add_folder(Path::new("/")).expect("add root slash");
+    assert_eq!(root_slash.path, PathBuf::from("/"));
+    assert!(db.remove_folder(&root_slash.folder_id).expect("remove /"));
+
+    // Add overlapping nested folder `/samples/drums`.
+    let nested_spec = db.add_folder(&nested_dir).expect("add nested folder");
+    assert_eq!(db.list_folders().expect("list folders").len(), 2);
+
+    let indexer = SampleIndexer::new().with_worker_threads(2);
+    let cancel = AtomicBool::new(false);
+
+    // Scan 1: each physical file claimed & indexed exactly once.
+    let scan1 = indexer
+        .scan_catalog(&mut db, None, &cancel, |_| {})
+        .expect("scan 1");
+    assert_eq!(scan1.status.total_files, 2);
+    assert_eq!(scan1.newly_indexed, 2);
+    assert_eq!(scan1.skipped_unchanged, 0);
+    assert_eq!(db.sample_count().expect("count after scan 1"), 2);
+    let folders_after_1 = db.list_folders().expect("folders after scan 1");
+
+    // Scan 2: zero file changes -> 0 newly indexed, 2 skipped, no ping-pong!
+    let scan2 = indexer
+        .scan_catalog(&mut db, None, &cancel, |_| {})
+        .expect("scan 2");
+    assert_eq!(scan2.status.total_files, 2);
+    assert_eq!(scan2.newly_indexed, 0);
+    assert_eq!(scan2.skipped_unchanged, 2);
+    assert_eq!(scan2.pruned_deleted, 0);
+    let folders_after_2 = db.list_folders().expect("folders after scan 2");
+    assert_eq!(
+        folders_after_1[0].indexed_count,
+        folders_after_2[0].indexed_count
+    );
+    assert_eq!(
+        folders_after_1[1].indexed_count,
+        folders_after_2[1].indexed_count
+    );
+    assert_eq!(folders_after_2[0].folder_id, f1.folder_id);
+    assert_eq!(folders_after_2[0].indexed_count, 2);
+    assert_eq!(folders_after_2[1].folder_id, nested_spec.folder_id);
+    assert_eq!(folders_after_2[1].indexed_count, 0);
+
+    db.close().expect("close db");
+}
+
+#[test]
+fn mcp_search_validates_args_and_ranks_mixed_case_target_key_without_boosting_null_key() {
+    let mut db = SampleCatalogDb::open_in_memory().expect("open memory db");
+    let folder = db
+        .add_folder(Path::new("/samples/keys"))
+        .expect("add folder");
+    let dummy_sha = "d".repeat(64);
+
+    let records = vec![
+        SampleRecord {
+            sample_id: "smp_null_key".to_owned(),
+            folder_id: folder.folder_id.clone(),
+            path: "/samples/keys/pad_unkeyed.wav".to_owned(),
+            name: "warm pad".to_owned(),
+            sha256: dummy_sha.clone(),
+            file_size: 1024,
+            mtime_ms: 1_000,
+            duration_ms: 1_000,
+            sample_rate: 48_000,
+            bpm: None,
+            root_midi_note: None,
+            key_name: None,
+            integrated_lufs: Some(-14.0),
+            spectral_centroid_hz: Some(1200.0),
+            crest_factor_db: Some(6.0),
+            category: SampleCategory::Keys,
+            tags: vec!["keys".to_owned(), "warm".to_owned(), "pad".to_owned()],
+        },
+        SampleRecord {
+            sample_id: "smp_fsharp_key".to_owned(),
+            folder_id: folder.folder_id.clone(),
+            path: "/samples/keys/pad_fsharp.wav".to_owned(),
+            name: "warm pad".to_owned(),
+            sha256: dummy_sha,
+            file_size: 1024,
+            mtime_ms: 1_000,
+            duration_ms: 1_000,
+            sample_rate: 48_000,
+            bpm: None,
+            root_midi_note: Some(54), // F#3
+            key_name: Some("F#".to_owned()),
+            integrated_lufs: Some(-14.0),
+            spectral_centroid_hz: Some(1200.0),
+            crest_factor_db: Some(6.0),
+            category: SampleCategory::Keys,
+            tags: vec!["keys".to_owned(), "warm".to_owned(), "pad".to_owned()],
+        },
+    ];
+    db.upsert_samples(&records).expect("upsert records");
+
+    // Validation rejects invalid `CatalogSearchSamplesArgs` constructed directly via pub fields.
+    let zero_limit = CatalogSearchSamplesArgs {
+        query: "warm pad".to_owned(),
+        category: None,
+        target_bpm: None,
+        target_key: None,
+        limit: 0,
+    };
+    assert!(matches!(
+        db.search_mcp(&zero_limit),
+        Err(CatalogError::Format(_))
+    ));
+
+    let huge_limit = CatalogSearchSamplesArgs {
+        query: "warm pad".to_owned(),
+        category: None,
+        target_bpm: None,
+        target_key: None,
+        limit: 10_000,
+    };
+    assert!(matches!(
+        db.search_mcp(&huge_limit),
+        Err(CatalogError::Format(_))
+    ));
+
+    let blank_key = CatalogSearchSamplesArgs {
+        query: "warm pad".to_owned(),
+        category: None,
+        target_bpm: None,
+        target_key: Some("   ".to_owned()),
+        limit: 8,
+    };
+    assert!(matches!(
+        db.search_mcp(&blank_key),
+        Err(CatalogError::Format(_))
+    ));
+
+    // Mixed-case mode suffix (`"F#Minor"`) boosts the F# sample above the NULL-key sample.
+    let mcp_args = CatalogSearchSamplesArgs::new(
+        "warm pad",
+        Some("keys".to_owned()),
+        None,
+        Some("F#Minor".to_owned()),
+        8,
+    )
+    .expect("valid mcp args");
+    let mcp_res = db.search_mcp(&mcp_args).expect("mcp search");
+    assert_eq!(mcp_res.matches.len(), 2);
+    assert_eq!(mcp_res.matches[0].sample_id, "smp_fsharp_key");
+    assert!(mcp_res.matches[0].score > mcp_res.matches[1].score);
+
+    db.close().expect("close db");
+}

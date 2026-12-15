@@ -67,18 +67,25 @@ pub fn execute_mcp_search(
     conn: &Connection,
     args: &CatalogSearchSamplesArgs,
 ) -> Result<CatalogSearchSamplesResult, CatalogError> {
-    let category_filter = args.category.as_deref().map(|raw| {
+    let validated = CatalogSearchSamplesArgs::new(
+        args.query.clone(),
+        args.category.clone(),
+        args.target_bpm,
+        args.target_key.clone(),
+        args.limit,
+    )?;
+    let category_filter = validated.category.as_deref().map(|raw| {
         SampleCategory::parse(raw)
             .map(|c| c.as_str().to_owned())
             .unwrap_or_else(|| raw.trim().to_ascii_lowercase())
     });
     let matches = execute_ranked_query(
         conn,
-        &args.query,
+        &validated.query,
         category_filter.as_deref(),
-        args.target_bpm,
-        args.target_key.as_deref(),
-        args.limit,
+        validated.target_bpm,
+        validated.target_key.as_deref(),
+        validated.limit,
     )?;
     Ok(CatalogSearchSamplesResult { matches })
 }
@@ -111,7 +118,9 @@ fn execute_ranked_query(
 ) -> Result<Vec<SampleMatch>, CatalogError> {
     let fts_query = sanitize_fts5_query(raw_query);
     let parsed_key = target_key.and_then(parse_target_key);
-    let key_raw_lower = target_key.map(|k| k.trim().to_ascii_lowercase());
+    let key_raw_lower = target_key
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty());
     let key_canonical = parsed_key.as_ref().map(|(canon, _)| canon.as_str());
     let key_semitone = parsed_key.as_ref().map(|(_, semi)| i64::from(*semi));
     let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
@@ -151,8 +160,8 @@ fn execute_ranked_query(
                   END
                 - CASE
                     WHEN ?4 IS NOT NULL AND (
-                        LOWER(COALESCE(s.key_name, '')) = ?4
-                        OR (?5 IS NOT NULL AND LOWER(COALESCE(s.key_name, '')) = LOWER(?5))
+                        (s.key_name IS NOT NULL AND LOWER(s.key_name) = ?4)
+                        OR (?5 IS NOT NULL AND s.key_name IS NOT NULL AND LOWER(s.key_name) = LOWER(?5))
                         OR (?6 IS NOT NULL AND s.root_midi_note IS NOT NULL AND (s.root_midi_note % 12) = ?6)
                     ) THEN 2.5
                     ELSE 0.0
@@ -209,8 +218,8 @@ fn execute_ranked_query(
                   END
                 - CASE
                     WHEN ?3 IS NOT NULL AND (
-                        LOWER(COALESCE(s.key_name, '')) = ?3
-                        OR (?4 IS NOT NULL AND LOWER(COALESCE(s.key_name, '')) = LOWER(?4))
+                        (s.key_name IS NOT NULL AND LOWER(s.key_name) = ?3)
+                        OR (?4 IS NOT NULL AND s.key_name IS NOT NULL AND LOWER(s.key_name) = LOWER(?4))
                         OR (?5 IS NOT NULL AND s.root_midi_note IS NOT NULL AND (s.root_midi_note % 12) = ?5)
                     ) THEN 2.5
                     ELSE 0.0
@@ -358,14 +367,34 @@ fn parse_target_key(raw: &str) -> Option<(String, u8)> {
     if first.is_empty() {
         return None;
     }
-    let stripped = first
+    let lower = first.to_ascii_lowercase();
+    let stripped = lower
         .strip_suffix("minor")
-        .or_else(|| first.strip_suffix("major"))
-        .or_else(|| first.strip_suffix("min"))
-        .or_else(|| first.strip_suffix("maj"))
-        .or_else(|| first.strip_suffix('m'))
-        .or_else(|| first.strip_suffix('M'))
-        .unwrap_or(first);
+        .or_else(|| lower.strip_suffix("major"))
+        .or_else(|| lower.strip_suffix("min"))
+        .or_else(|| lower.strip_suffix("maj"))
+        .or_else(|| lower.strip_suffix('m'))
+        .unwrap_or(lower.as_str());
     let pc = parse_pitch_class_case_insensitive(stripped)?;
     Some((pc.sharp_name().to_owned(), pc.semitone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_key_handles_mixed_and_uppercase_mode_suffixes() {
+        assert_eq!(parse_target_key("AMin"), Some(("A".to_owned(), 9)));
+        assert_eq!(parse_target_key("AMinor"), Some(("A".to_owned(), 9)));
+        assert_eq!(parse_target_key("F#Minor"), Some(("F#".to_owned(), 6)));
+        assert_eq!(parse_target_key("CMaj"), Some(("C".to_owned(), 0)));
+        assert_eq!(parse_target_key("AMIN"), Some(("A".to_owned(), 9)));
+        assert_eq!(parse_target_key("CMAJ"), Some(("C".to_owned(), 0)));
+        assert_eq!(parse_target_key("BbMaj"), Some(("A#".to_owned(), 10)));
+        assert_eq!(parse_target_key("C#M"), Some(("C#".to_owned(), 1)));
+        assert_eq!(parse_target_key("A Minor"), Some(("A".to_owned(), 9)));
+        assert_eq!(parse_target_key("   "), None);
+        assert_eq!(parse_target_key("minor"), None);
+    }
 }

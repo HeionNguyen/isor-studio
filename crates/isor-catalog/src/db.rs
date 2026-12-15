@@ -351,8 +351,29 @@ impl SampleCatalogDb {
 
     /// Upserts a batch of [`SampleRecord`]s inside a single `BEGIN IMMEDIATE` transaction.
     ///
-    /// Automatic rollback occurs if any row fails prior to commit.
+    /// Automatic rollback occurs if any row fails prior to commit (including missing `folder_id`
+    /// foreign-key violations).
     pub fn upsert_samples(&mut self, records: &[SampleRecord]) -> Result<usize, CatalogError> {
+        self.upsert_samples_inner(records, false)
+    }
+
+    /// Upserts a batch of [`SampleRecord`]s inside a single `BEGIN IMMEDIATE` transaction,
+    /// skipping any records whose `folder_id` is no longer present in `folders`.
+    ///
+    /// Used by background WAL scans so concurrent `remove_folder` calls never abort the batch
+    /// with `SQLITE_CONSTRAINT_FOREIGNKEY` or discard sibling-folder records.
+    pub fn upsert_samples_for_existing_folders(
+        &mut self,
+        records: &[SampleRecord],
+    ) -> Result<usize, CatalogError> {
+        self.upsert_samples_inner(records, true)
+    }
+
+    fn upsert_samples_inner(
+        &mut self,
+        records: &[SampleRecord],
+        skip_missing_folders: bool,
+    ) -> Result<usize, CatalogError> {
         if records.is_empty() {
             return Ok(0);
         }
@@ -360,6 +381,19 @@ impl SampleCatalogDb {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_folders: Option<HashSet<String>> = if skip_missing_folders {
+            let mut folder_stmt = tx.prepare_cached("SELECT folder_id FROM folders")?;
+            let rows = folder_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for item in rows {
+                set.insert(item?);
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let mut upserted = 0_usize;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO samples (
@@ -393,6 +427,11 @@ impl SampleCatalogDb {
             )?;
 
             for rec in records {
+                if let Some(ref existing) = active_folders
+                    && !existing.contains(&rec.folder_id)
+                {
+                    continue;
+                }
                 let tags_text = serialize_tags(&rec.tags);
                 stmt.execute(params![
                     rec.sample_id,
@@ -413,10 +452,11 @@ impl SampleCatalogDb {
                     rec.category.as_str(),
                     tags_text,
                 ])?;
+                upserted += 1;
             }
         }
         tx.commit()?;
-        Ok(records.len())
+        Ok(upserted)
     }
 
     /// Removes database rows in `folder_id` whose paths no longer exist in `existing_paths`
@@ -547,7 +587,12 @@ fn normalize_folder_path_str(path: &Path) -> Result<String, CatalogError> {
             reason: "folder path must not be whitespace-only".to_owned(),
         });
     }
-    Ok(trimmed.to_owned())
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(normalized.to_owned())
+    }
 }
 
 fn read_folder_row(
