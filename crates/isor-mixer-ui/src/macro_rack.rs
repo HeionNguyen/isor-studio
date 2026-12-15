@@ -438,6 +438,7 @@ fn render_header(
     div()
         .flex()
         .flex_wrap()
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap(px(6.0))
@@ -460,6 +461,7 @@ fn render_macro_bank(
 ) -> gpui::Div {
     let mut row = div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap(px(4.0))
@@ -546,8 +548,10 @@ fn render_device_chain(
         .id("macro-rack-device-chain-scroll")
         .flex()
         .flex_1()
+        .min_h_0()
+        .items_start()
         .gap(px(6.0))
-        .overflow_x_scroll();
+        .overflow_scroll();
 
     strip = strip.child(render_instrument_card(rack, track_id, shared_cb, theme));
 
@@ -600,7 +604,14 @@ fn render_instrument_card(
         );
     }
 
-    let mut params_grid = div().flex().flex_wrap().items_center().gap(px(6.0));
+    let is_drum = rack.instrument.kind == RackInstrumentKind::Core(CoreInstrumentKind::Drum);
+    let knob_diameter = if is_drum { px(16.0) } else { px(22.0) };
+    let mut params_grid =
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(if is_drum { px(4.0) } else { px(6.0) });
     if let Some(core_kind) = rack.instrument.kind.as_core() {
         for (param_idx, desc) in featured_instrument_params(core_kind)
             .into_iter()
@@ -622,7 +633,7 @@ fn render_instrument_card(
                 norm_f32,
             )
             .default_value(default_norm)
-            .diameter(px(22.0))
+            .diameter(knob_diameter)
             .value_text(SharedString::from(format_rack_param_value(
                 desc,
                 current_val,
@@ -660,8 +671,6 @@ fn render_instrument_card(
         );
     }
 
-    let is_drum = rack.instrument.kind == RackInstrumentKind::Core(CoreInstrumentKind::Drum);
-
     if is_drum {
         let custom_count = rack.instrument.drum_pad_samples.len();
         let pad_summary = if custom_count > 0 {
@@ -691,8 +700,8 @@ fn render_instrument_card(
         let body = div()
             .flex()
             .items_start()
-            .gap(px(8.0))
-            .child(div().w(px(180.0)).flex_shrink_0().child(params_grid))
+            .gap(px(6.0))
+            .child(div().w(px(196.0)).flex_shrink_0().child(params_grid))
             .child(drum_grid);
 
         return div()
@@ -700,15 +709,16 @@ fn render_instrument_card(
             .debug_selector(|| INSTRUMENT_CARD_SELECTOR.to_owned())
             .flex()
             .flex_col()
-            .w(px(648.0))
+            .w(px(756.0))
             .flex_shrink_0()
-            .gap(px(4.0))
-            .p(px(6.0))
+            .gap(px(2.0))
+            .px(px(5.0))
+            .py(px(3.0))
             .rounded(px(5.0))
             .bg(theme.surface_elevated)
             .border_1()
             .border_color(theme.border_strong)
-            .child(header)
+            .child(header.h(px(14.0)))
             .child(body);
     }
 
@@ -743,11 +753,11 @@ fn render_drum_pad_grid(
         .debug_selector(|| DRUM_PAD_GRID_SELECTOR.to_owned())
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .flex_shrink_0();
 
     for row_idx in 0..GRID_ROWS {
-        let mut row = div().flex().items_center().gap(px(3.0));
+        let mut row = div().flex().items_center().gap(px(2.0));
         for col_idx in 0..GRID_COLUMNS {
             let pad = row_idx * GRID_COLUMNS + col_idx;
             row = row.child(render_drum_pad_cell(rack, pad, track_id, shared_cb, theme));
@@ -796,13 +806,13 @@ fn render_drum_pad_cell(
         .id(SharedString::from(format!(
             "macro-rack-drum-pad-audition-btn-{pad}"
         )))
-        .h(px(14.0))
-        .px(px(4.0))
-        .rounded(px(3.0))
+        .h(px(13.0))
+        .px(px(3.5))
+        .rounded(px(2.5))
         .border_1()
         .border_color(audition_border)
         .bg(audition_bg)
-        .text_size(px(8.0))
+        .text_size(px(7.5))
         .text_color(audition_fg)
         .flex()
         .items_center()
@@ -858,13 +868,13 @@ fn render_drum_pad_cell(
             .id(SharedString::from(format!(
                 "macro-rack-drum-pad-clear-btn-{pad}"
             )))
-            .h(px(14.0))
-            .px(px(4.0))
-            .rounded(px(3.0))
+            .h(px(13.0))
+            .px(px(3.5))
+            .rounded(px(2.5))
             .border_1()
             .border_color(danger_bg)
             .bg(theme.surface_chrome)
-            .text_size(px(8.0))
+            .text_size(px(7.5))
             .text_color(danger_bg)
             .flex()
             .items_center()
@@ -892,14 +902,17 @@ fn render_drum_pad_cell(
         controls = controls.child(clear_btn);
     }
 
-    let top_row = div()
+    let mut info_row = div()
         .flex()
+        .flex_1()
+        .min_w_0()
         .items_center()
-        .justify_between()
-        .gap(px(2.0))
+        .gap(px(3.0))
+        .overflow_hidden()
         .child(
             div()
-                .text_size(px(8.5))
+                .flex_shrink_0()
+                .text_size(px(8.0))
                 .text_color(if is_custom {
                     theme.text_secondary
                 } else {
@@ -908,20 +921,13 @@ fn render_drum_pad_cell(
                 .whitespace_nowrap()
                 .child(midi_header),
         )
-        .child(controls);
-
-    let mut bottom_row = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(3.0))
-        .overflow_hidden()
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(9.5))
+                .text_size(px(9.0))
                 .text_color(if is_custom {
                     theme.text_primary
                 } else {
@@ -931,13 +937,13 @@ fn render_drum_pad_cell(
         );
 
     if is_custom {
-        bottom_row = bottom_row.child(
+        info_row = info_row.child(
             div()
                 .flex_shrink_0()
-                .px(px(3.0))
+                .px(px(2.5))
                 .rounded(px(2.0))
                 .bg(theme.accent_primary)
-                .text_size(px(7.5))
+                .text_size(px(7.0))
                 .text_color(theme.text_on_accent)
                 .child("CUSTOM"),
         );
@@ -950,14 +956,15 @@ fn render_drum_pad_cell(
             "macro-rack-drum-pad-cell-{pad}"
         )))
         .flex()
-        .flex_col()
+        .flex_row()
+        .items_center()
         .justify_between()
-        .w(px(108.0))
+        .h(px(19.0))
+        .w(px(134.0))
         .flex_shrink_0()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .px(px(4.0))
-        .py(px(3.0))
-        .rounded(px(4.0))
+        .rounded(px(3.0))
         .bg(if is_custom {
             theme.panel_active
         } else {
@@ -972,8 +979,8 @@ fn render_drum_pad_cell(
         .drag_over::<SampleDragPayload>(move |style, _, _, _| {
             style.border_color(focus_border).bg(drag_hover_bg)
         })
-        .child(top_row)
-        .child(bottom_row);
+        .child(info_row)
+        .child(controls);
 
     if let Some(sel) = drum_pad_cell_selector(pad) {
         cell = cell.debug_selector(move || sel.to_owned());
